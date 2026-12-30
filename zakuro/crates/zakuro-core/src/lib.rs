@@ -1274,6 +1274,12 @@ impl System {
         self.queue_gx(Gx::SetTogetherState { menu_active, hud_active, sub, dialog_active }, None);
     }
 
+    /// Queues KIU Idol Toss state in-band on the GPU command stream so threaded
+    /// GPU execution always applies each frame's exact snapshot.
+    pub fn set_idol_toss_state(&mut self, active: bool, modal: bool, reveal: bool) {
+        self.queue_gx(Gx::SetIdolTossState { active, modal, reveal }, None);
+    }
+
     pub fn set_framebuffer(
         &mut self,
         screen: u32,

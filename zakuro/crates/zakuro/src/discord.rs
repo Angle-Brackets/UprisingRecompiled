@@ -167,6 +167,7 @@ pub fn build_kiu_activity(
             ScreenLayout::SoloHub => "Solo Mode",
             ScreenLayout::ChapterSelect => "Choosing a Chapter",
             ScreenLayout::FiendsCauldron => "Betting at Fiend's Cauldron",
+            ScreenLayout::IdolToss => "Tossing Eggs at Idol Toss",
             ScreenLayout::WeaponSelect => "Equipping Weapons & Powers",
             ScreenLayout::FuseSplitDeck => "Fusing Weapons",
             ScreenLayout::Together => "Together — Multiplayer",

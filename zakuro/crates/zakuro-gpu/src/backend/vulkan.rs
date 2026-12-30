@@ -140,6 +140,8 @@ pub struct VulkanPresenter {
     together_teams_anim_last: Option<std::time::Instant>,
     profile_sub: u8,
     file_modal: bool,
+    idol_toss_modal: bool,
+    idol_toss_reveal: bool,
     fmv_upscale: u8,
     hub_pipeline_layout: vk::PipelineLayout,
     hub_pipeline: vk::Pipeline,
@@ -594,6 +596,8 @@ impl VulkanPresenter {
             together_teams_anim_last: None,
             profile_sub: 1,
             file_modal: false,
+            idol_toss_modal: false,
+            idol_toss_reveal: false,
             fmv_upscale: 0,
             hub_pipeline_layout,
             hub_pipeline,
@@ -1529,6 +1533,7 @@ impl VulkanPresenter {
                     | ScreenLayout::Pause
                     | ScreenLayout::Together
                     | ScreenLayout::NewFileProfile
+                    | ScreenLayout::IdolToss
             ) {
                 if let (Some((_, left_top_area)), Some((_, bot_area))) = (
                     crop(0, [0.0, 0.0, 1.0, 1.0]),
@@ -1542,6 +1547,7 @@ impl VulkanPresenter {
                         ScreenLayout::Pause => 4,
                         ScreenLayout::NewFileProfile => 5,
                         ScreenLayout::Together => 6,
+                        ScreenLayout::IdolToss => 7,
                         _ => 0,
                     };
                     let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -1556,6 +1562,11 @@ impl VulkanPresenter {
                         (self.pause_sub as f32, 0.0)
                     } else if self.arrangement == ScreenLayout::NewFileProfile {
                         (self.profile_sub as f32, 0.0)
+                    } else if self.arrangement == ScreenLayout::IdolToss {
+                        (
+                            if self.idol_toss_modal { 1.0 } else { 0.0 },
+                            if self.idol_toss_reveal { 1.0 } else { 0.0 },
+                        )
                     } else if self.arrangement == ScreenLayout::FileSelect {
                         (if self.file_modal { 1.0 } else { 0.0 }, 0.0)
                     } else if self.arrangement == ScreenLayout::Together {
@@ -1897,6 +1908,7 @@ impl Presenter for VulkanPresenter {
                     | ScreenLayout::Pause
                     | ScreenLayout::Together
                     | ScreenLayout::NewFileProfile
+                    | ScreenLayout::IdolToss
             )
         {
             self.write_cauldron_set(&sources);
@@ -2061,6 +2073,11 @@ impl Presenter for VulkanPresenter {
 
     fn set_file_modal(&mut self, active: bool) {
         self.file_modal = active;
+    }
+
+    fn set_idol_toss_state(&mut self, modal: bool, reveal: bool) {
+        self.idol_toss_modal = modal;
+        self.idol_toss_reveal = reveal;
     }
 
     fn set_fmv_upscale(&mut self, scale: u8) {

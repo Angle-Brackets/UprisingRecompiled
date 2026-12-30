@@ -297,6 +297,15 @@ impl Backend {
         }
     }
 
+    pub fn set_idol_toss_state(&mut self, modal: bool, reveal: bool) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_idol_toss_state(modal, reveal),
+            Backend::Vulkan(presenter) => presenter.set_idol_toss_state(modal, reveal),
+            Backend::None => {}
+        }
+    }
+
     pub fn set_fmv_upscale(&mut self, scale: u8) {
         match self {
             #[cfg(not(target_os = "android"))]

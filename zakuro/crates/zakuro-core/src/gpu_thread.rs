@@ -38,6 +38,7 @@ pub(crate) enum Gx {
     Framebuffer { screen: u32, active: u32, left: u32, right: u32, stride: u32, format: u32 },
     Register { offset: u32, value: u32 },
     SetTogetherState { menu_active: bool, hud_active: bool, sub: u8, dialog_active: bool },
+    SetIdolTossState { active: bool, modal: bool, reveal: bool },
     EndFrame,
 }
 
@@ -54,6 +55,7 @@ impl Gx {
             Gx::Copy { .. } => 6,
             Gx::Dma { .. } => 7,
             Gx::SetTogetherState { .. } => 8,
+            Gx::SetIdolTossState { .. } => 9,
         }
     }
 }
@@ -140,6 +142,9 @@ fn execute_job(gpu: &mut Gpu, gx: Gx, guest: &mut GuestMemory<'_>, renderer: &mu
         Gx::Register { offset, value } => gpu.write_external(offset, value),
         Gx::SetTogetherState { menu_active, hud_active, sub, dialog_active } => {
             gpu.set_together_state(menu_active, hud_active, sub, dialog_active)
+        }
+        Gx::SetIdolTossState { active, modal, reveal } => {
+            gpu.set_idol_toss_state(active, modal, reveal)
         }
         Gx::EndFrame => renderer.end_frame(),
     }

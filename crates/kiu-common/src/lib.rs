@@ -77,6 +77,7 @@ pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_ti
                 | ScreenLayout::Pause
                 | ScreenLayout::Together
                 | ScreenLayout::NewFileProfile
+                | ScreenLayout::IdolToss
         );
     if is_scripted_menu {
         if clamped < TOP_WIDTH - 1.0 && layout != ScreenLayout::TopOnly {
@@ -235,7 +236,10 @@ pub const fn menu_hover_frontend_safe(layout: ScreenLayout, on_title: bool) -> b
     }
     !matches!(
         layout,
-        ScreenLayout::TopOnly | ScreenLayout::FiendsCauldron | ScreenLayout::Pause
+        ScreenLayout::TopOnly
+            | ScreenLayout::FiendsCauldron
+            | ScreenLayout::Pause
+            | ScreenLayout::IdolToss
     )
 }
 
@@ -637,6 +641,184 @@ pub fn read_guest_idol_toss_active(memory: &mut Memory) -> bool {
     (memory.peek32(menu_ptr + 0x72C) & 0xFF) as u8 == KIU_MENU_ID_IDOL_TOSS
 }
 
+/// Live state snapshot of KIU's `MenuCollectionVision` (`MenuID = 44`, Idol Toss).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestIdolTossState {
+    pub modal: bool,
+    pub reveal: bool,
+    pub exiting: bool,
+}
+
+const KIU_MENU_ACTOR_LIST_PTR: u32 = 0x00D6_3734;
+const KIU_MENU_ACTOR_LIST_GUARD: u32 = 0x00D6_3738;
+const KIU_MENU_ACTOR_LIST_FALLBACK_HEAD: u32 = 0x00F2_5AC8;
+const KIU_MENU_COLLECTION_VISION_KEY: u32 = 0x00D7_5238;
+const KIU_MENU_WORK_KEY: u32 = 0x00D7_681C;
+
+/// Looks up a component pointer by `TypeInfo*` key in a KIU menu actor's RB-tree (`actor + 0x1A4`).
+fn find_actor_component(memory: &mut Memory, actor: u32, target_key: u32) -> Option<u32> {
+    let valid_heap = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let sentinel = actor + 0x1A8;
+    let mut cur = memory.peek32(actor + 0x1AC);
+    let mut best = sentinel;
+    for _ in 0..32 {
+        if !valid_heap(cur) || cur == sentinel {
+            break;
+        }
+        let non_nil = (memory.peek32(cur + 0x10) & 0xFF) != 0;
+        if !non_nil {
+            break;
+        }
+        let key = memory.peek32(cur + 0x14);
+        if key < target_key {
+            cur = memory.peek32(cur + 0x0C);
+        } else {
+            best = cur;
+            cur = memory.peek32(cur + 0x08);
+        }
+    }
+    if best == sentinel || !valid_heap(best) || memory.peek32(best + 0x14) != target_key {
+        return None;
+    }
+    let comp = memory.peek32(best);
+    valid_heap(comp).then_some(comp)
+}
+
+/// Reads Idol Toss's live `MenuCollectionVision` state flags via `SceneManager -> MenuFlow ->
+/// MenuManager -> MenuActorList -> actor component RB-tree`.
+///
+/// Returns `Some(GuestIdolTossState::default())` if `MenuID == 44` is active before the actor list
+/// populates on the very first frame so entry never flashes `LargeTop`.
+pub fn read_guest_idol_toss_state(memory: &mut Memory) -> Option<GuestIdolTossState> {
+    if !read_guest_idol_toss_active(memory) {
+        return None;
+    }
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let valid_heap = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let scene_mgr = memory.peek32(kiu_bss(KIU_SCENE_MGR_GLOBAL));
+    let flow_ptr = if valid_ptr(scene_mgr) {
+        memory.peek32(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET)
+    } else {
+        memory.peek32(0x00E6_F98C)
+    };
+    let menu_mgr = if valid_heap(flow_ptr) {
+        memory.peek32(flow_ptr + 0x0C)
+    } else {
+        0
+    };
+    if !valid_heap(menu_mgr) {
+        return Some(GuestIdolTossState::default());
+    }
+    if (memory.peek32(kiu_bss(KIU_MENU_ACTOR_LIST_GUARD)) & 1) == 0 {
+        return Some(GuestIdolTossState::default());
+    }
+    let cached_head = memory.peek32(kiu_bss(KIU_MENU_ACTOR_LIST_PTR));
+    let head = if valid_ptr(cached_head) {
+        cached_head
+    } else {
+        KIU_MENU_ACTOR_LIST_FALLBACK_HEAD
+    };
+    let vision_key = kiu_bss(KIU_MENU_COLLECTION_VISION_KEY);
+    let work_key = kiu_bss(KIU_MENU_WORK_KEY);
+
+    let mut node = memory.peek32(head + 0x04);
+    for _ in 0..64 {
+        if !valid_ptr(node) || node == head {
+            break;
+        }
+        let actor = memory.peek32(node);
+        if valid_heap(actor) {
+            if let Some(comp) = find_actor_component(memory, actor, vision_key) {
+                let owner_ok = memory.peek32(comp + 0x30) == actor;
+                let work_ok = find_actor_component(memory, actor, work_key)
+                    .is_some_and(|w| memory.peek32(w + 0x20) == menu_mgr);
+                if owner_ok && work_ok {
+                    let flags34 = (memory.peek32(comp + 0x34) & 0xFF) as u8;
+                    let flags35 = ((memory.peek32(comp + 0x34) >> 8) & 0xFF) as u8;
+                    let exiting38 = (memory.peek32(comp + 0x38) & 0xFF) as u8;
+                    return Some(GuestIdolTossState {
+                        modal: (flags35 & 0x10) != 0,
+                        reveal: (flags34 & 0x04) != 0,
+                        exiting: exiting38 != 0 || (flags34 & 0x80) != 0,
+                    });
+                }
+            }
+        }
+        node = memory.peek32(node + 0x04);
+    }
+    Some(GuestIdolTossState::default())
+}
+
+/// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
+/// onto KIU's 3DS bottom screen (`320 x 240`) for `ScreenLayout::IdolToss`.
+#[allow(clippy::too_many_arguments)]
+pub fn touch_on_bottom_idol_toss(
+    win_w: u32,
+    win_h: u32,
+    top_width: f32,
+    integer: bool,
+    modal: bool,
+    reveal: bool,
+    x: f32,
+    y: f32,
+) -> Option<(u16, u16)> {
+    use zakuro_gpu::raster::{
+        IDOL_DETAILS_SHIFT_Y, IDOL_DISH_SHIFT_X, IDOL_MODAL_SCALE, IDOL_MODAL_X0, IDOL_MODAL_Y0,
+        IDOL_STACK_SHIFT_X,
+    };
+    let (_, bottom_vp) =
+        zakuro_gpu::layout(win_w, win_h, ScreenLayout::IdolToss, top_width, integer);
+    let bottom = bottom_vp?;
+    let u = (x - bottom.x) / bottom.width;
+    let v = (y - bottom.y) / bottom.height;
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return None;
+    }
+    let wx = u * 426.66666;
+    let wy = v * 240.0;
+    if modal {
+        let sx = (wx - IDOL_MODAL_X0) / IDOL_MODAL_SCALE;
+        let sy = (wy - IDOL_MODAL_Y0) / IDOL_MODAL_SCALE;
+        if (0.0..320.0).contains(&sx) && (0.0..240.0).contains(&sy) {
+            return Some((sx.round().clamp(0.0, 319.0) as u16, sy.round().clamp(0.0, 239.0) as u16));
+        }
+        return None;
+    }
+    if reveal {
+        if wx <= 145.0 && (190.0..=232.0).contains(&wy) {
+            return Some((
+                wx.round().clamp(2.0, 142.0) as u16,
+                (wy - IDOL_DETAILS_SHIFT_Y).round().clamp(43.0, 77.0) as u16,
+            ));
+        }
+        return Some((240, 120));
+    }
+    if wx <= 56.0 && wy >= 194.0 {
+        return Some((
+            (wx - 3.0).round().clamp(2.0, 52.0) as u16,
+            wy.round().clamp(196.0, 238.0) as u16,
+        ));
+    }
+    if wx <= 152.0 && wy <= 72.0 {
+        return Some((wx.round().clamp(0.0, 150.0) as u16, wy.round().clamp(0.0, 72.0) as u16));
+    }
+    let dish_wx_max = 255.0 + IDOL_DISH_SHIFT_X;
+    let stack_wx_min = 262.0 + IDOL_STACK_SHIFT_X;
+    let sx = if wx <= dish_wx_max {
+        wx - IDOL_DISH_SHIFT_X
+    } else if wx >= stack_wx_min {
+        wx - IDOL_STACK_SHIFT_X
+    } else {
+        let t = (wx - dish_wx_max) / (stack_wx_min - dish_wx_max);
+        255.0 + t * 7.0
+    };
+    if (0.0..320.0).contains(&sx) {
+        Some((sx.round().clamp(0.0, 319.0) as u16, wy.round().clamp(0.0, 239.0) as u16))
+    } else {
+        None
+    }
+}
+
 /// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
 /// onto KIU's 3DS bottom screen (`320 x 240`) for `ScreenLayout::Together`,
 /// inverting `present_hub.frag` (`layout_kind == 6`) for each sub-state `0..=11`.
@@ -1031,6 +1213,10 @@ pub fn touch_on_bottom(
         return touch_on_profile(win_w, win_h, top_width, integer, pause_sub.max(1), x, y);
     }
 
+    if layout == ScreenLayout::IdolToss {
+        return touch_on_bottom_idol_toss(win_w, win_h, top_width, integer, false, false, x, y);
+    }
+
     if layout == ScreenLayout::Pause {
         let bottom = bottom_vp?;
         let u = (x - bottom.x) / bottom.width;
@@ -1345,6 +1531,10 @@ pub struct PreFrame {
     pub together_hud: bool,
     pub together_sub: u8,
     pub together_dialog: bool,
+    /// In-band Idol Toss state snapshot for `System::set_idol_toss_state(...)` before `run_frame()`.
+    pub idol_toss_active: bool,
+    pub idol_toss_modal: bool,
+    pub idol_toss_reveal: bool,
 }
 
 impl PreFrame {
@@ -1392,6 +1582,9 @@ impl PreFrame {
         if self.needs_together_gpu_sync(prev_layout, prev_sub, memory) {
             return true;
         }
+        if self.idol_toss_active || prev_layout == ScreenLayout::IdolToss {
+            return true;
+        }
         !self.in_battle && !self.in_play && !self.res_battle && !self.on_pause
     }
 }
@@ -1412,6 +1605,7 @@ pub struct PostFrame {
     pub weapon_state: Option<u8>,
     pub cauldron_state: Option<(f32, f32, u32)>,
     pub together_state: Option<(u8, u8)>,
+    pub idol_toss_state: Option<(bool, bool)>,
 }
 
 /// Full KIU 16:9 merged-screen UI state machine shared between Switch and PC.
@@ -1424,6 +1618,8 @@ pub struct KiuUiState {
     pub on_title: bool,
     pub file_modal: bool,
     pub profile_sub: u8,
+    pub idol_toss_modal: bool,
+    pub idol_toss_reveal: bool,
     pub how_to_play: Option<HowToPlayMode>,
     /// Remaining frames of pulsed `START` injection requested to skip the How-to-Play video.
     pub how_to_play_skip_frames: u16,
@@ -1480,6 +1676,8 @@ impl KiuUiState {
             on_title: false,
             file_modal: false,
             profile_sub: 1,
+            idol_toss_modal: false,
+            idol_toss_reveal: false,
             how_to_play: None,
             how_to_play_skip_frames: 0,
             weapon_sub: 0,
@@ -1704,6 +1902,12 @@ impl KiuUiState {
         let in_frontend_menu = gpu_flags.on_frontend_menu.swap(false, Ordering::Relaxed) && !in_battle;
         let on_file_pre = gpu_flags.on_file_select.load(Ordering::Relaxed) && !in_battle;
         let on_profile_pre = gpu_flags.on_profile.load(Ordering::Acquire) && !in_battle;
+        let idol_toss_pre = if !in_battle && !on_pause {
+            read_guest_idol_toss_state(memory)
+        } else {
+            None
+        };
+        let on_idol_toss_pre = idol_toss_pre.is_some();
         self.title_quiet = if on_file_pre || on_profile_pre {
             u32::MAX
         } else if on_title && !in_battle {
@@ -1721,7 +1925,8 @@ impl KiuUiState {
             || gpu_flags.on_weapon.load(Ordering::Relaxed)
             || on_together_menu_pre
             || on_file_pre
-            || on_profile_pre)
+            || on_profile_pre
+            || on_idol_toss_pre)
             && !in_battle;
 
         let effective_said = if said != 0 {
@@ -1775,6 +1980,9 @@ impl KiuUiState {
             together_hud: on_together_hud,
             together_sub,
             together_dialog,
+            idol_toss_active: on_idol_toss_pre,
+            idol_toss_modal: idol_toss_pre.is_some_and(|s| s.modal),
+            idol_toss_reveal: idol_toss_pre.is_some_and(|s| s.reveal),
         }
     }
 
@@ -1852,6 +2060,11 @@ impl KiuUiState {
 
         let guest_pause_post = read_guest_pause_state(memory);
         let on_pause_post = pre.on_pause && guest_pause_post.is_some();
+        let guest_idol_toss_post = if !in_battle && !on_title_active && !on_pause_post {
+            read_guest_idol_toss_state(memory)
+        } else {
+            None
+        };
         let guest_together_post = read_guest_together_state(memory);
         let how_to_play_post = read_guest_how_to_play(memory);
         self.how_to_play = how_to_play_post;
@@ -1881,7 +2094,8 @@ impl KiuUiState {
             || on_mode_post
             || on_weapon_post
             || on_profile_post
-            || on_file_post;
+            || on_file_post
+            || guest_idol_toss_post.is_some();
         let together_live =
             (guest_together_post.is_some() || gpu_rendered_active) && !on_title_active && !other_merged_post;
         let together_holding = if together_live {
@@ -1917,6 +2131,8 @@ impl KiuUiState {
             merged(ScreenLayout::NewFileProfile)
         } else if on_file_post {
             merged(ScreenLayout::FileSelect)
+        } else if guest_idol_toss_post.is_some() {
+            merged(ScreenLayout::IdolToss)
         } else if together_live || together_holding {
             merged(ScreenLayout::Together)
         } else if on_title_active {
@@ -2109,6 +2325,20 @@ impl KiuUiState {
             && desired_layout == ScreenLayout::FileSelect
             && gpu_flags.on_file_modal.load(Ordering::Relaxed);
 
+        let idol_toss_state = if let Some(st) =
+            guest_idol_toss_post.filter(|_| desired_layout == ScreenLayout::IdolToss)
+        {
+            let modal = st.modal || gpu_flags.on_idol_toss_modal_gpu.load(Ordering::Relaxed);
+            let reveal = st.reveal || gpu_flags.on_idol_toss_curtain_gpu.load(Ordering::Relaxed);
+            self.idol_toss_modal = modal;
+            self.idol_toss_reveal = reveal;
+            Some((modal, reveal))
+        } else {
+            self.idol_toss_modal = false;
+            self.idol_toss_reveal = false;
+            None
+        };
+
         PostFrame {
             layout: desired_layout,
             layout_changed,
@@ -2123,6 +2353,7 @@ impl KiuUiState {
             weapon_state,
             cauldron_state,
             together_state,
+            idol_toss_state,
         }
     }
 
@@ -2151,6 +2382,18 @@ impl KiuUiState {
         }
         if self.layout == ScreenLayout::NewFileProfile {
             return touch_on_profile(win_w, win_h, top_width, integer, self.profile_sub, x, y);
+        }
+        if self.layout == ScreenLayout::IdolToss {
+            return touch_on_bottom_idol_toss(
+                win_w,
+                win_h,
+                top_width,
+                integer,
+                self.idol_toss_modal,
+                self.idol_toss_reveal,
+                x,
+                y,
+            );
         }
         if self.layout == ScreenLayout::FileSelect && self.file_modal {
             let (_, bottom_vp) = zakuro_gpu::layout(win_w, win_h, self.layout, top_width, integer);
@@ -2319,6 +2562,7 @@ mod tests {
             ScreenLayout::Pause,
             ScreenLayout::NewFileProfile,
             ScreenLayout::FuseSplitDeck,
+            ScreenLayout::IdolToss,
         ] {
             assert!((effective_top_width(w4x3, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
             assert!((effective_top_width(w16x10, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
@@ -3143,6 +3387,7 @@ mod tests {
         assert!(!menu_hover_frontend_safe(ScreenLayout::TopOnly, false));
         assert!(!menu_hover_frontend_safe(ScreenLayout::FiendsCauldron, false));
         assert!(!menu_hover_frontend_safe(ScreenLayout::Pause, false));
+        assert!(!menu_hover_frontend_safe(ScreenLayout::IdolToss, false));
         assert!(!menu_hover_frontend_safe(ScreenLayout::LargeTop, true));
         assert!(!menu_hover_frontend_safe(ScreenLayout::ModeSelect, true));
 
@@ -3714,5 +3959,130 @@ mod tests {
         assert!(!read_guest_idol_toss_active(&mut mem));
         mem.write_bytes(scene_ptr + 0x0C, &0u32.to_le_bytes());
         assert!(!read_guest_idol_toss_active(&mut mem));
+    }
+
+    #[test]
+    fn idol_toss_state_reader_touch_roundtrip_and_layout_transition() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D7_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2004_0000, 0x0002_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes());
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes());
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        let scene_mgr: u32 = 0x0800_1000;
+        let menu_flow: u32 = 0x0800_2000;
+        let menu_mgr: u32 = 0x0800_3000;
+        let list_head: u32 = 0x00D6_4000;
+        let actor: u32 = 0x0800_4000;
+        let node: u32 = actor + 0x20C;
+        let sentinel: u32 = actor + 0x1A8;
+        let rb_vision: u32 = 0x0800_5000;
+        let rb_work: u32 = 0x0800_5040;
+        let comp: u32 = 0x0800_6000;
+        let work: u32 = 0x0800_6100;
+
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+        mem.write_bytes(menu_flow + 0x0C, &menu_mgr.to_le_bytes());
+        mem.write_bytes(menu_mgr + 0x72C, &(KIU_MENU_ID_IDOL_TOSS as u32).to_le_bytes());
+
+        // Before MenuActorList initializes, still returns default state so entry never flashes LargeTop.
+        assert_eq!(read_guest_idol_toss_state(&mut mem), Some(GuestIdolTossState::default()));
+
+        mem.write_bytes(KIU_MENU_ACTOR_LIST_GUARD, &1u32.to_le_bytes());
+        mem.write_bytes(KIU_MENU_ACTOR_LIST_PTR, &list_head.to_le_bytes());
+        mem.write_bytes(list_head, &list_head.to_le_bytes());
+        mem.write_bytes(list_head + 4, &node.to_le_bytes());
+        mem.write_bytes(node, &actor.to_le_bytes());
+        mem.write_bytes(node + 4, &list_head.to_le_bytes());
+
+        // RB-tree with MenuCollectionVision (`0x00D7_5238`) and MenuWork (`0x00D7_681C`).
+        mem.write_bytes(actor + 0x1AC, &rb_vision.to_le_bytes());
+        mem.write_bytes(rb_vision, &comp.to_le_bytes());
+        mem.write_bytes(rb_vision + 0x08, &sentinel.to_le_bytes());
+        mem.write_bytes(rb_vision + 0x0C, &rb_work.to_le_bytes());
+        mem.write_bytes(rb_vision + 0x10, &1u32.to_le_bytes());
+        mem.write_bytes(rb_vision + 0x14, &KIU_MENU_COLLECTION_VISION_KEY.to_le_bytes());
+
+        mem.write_bytes(rb_work, &work.to_le_bytes());
+        mem.write_bytes(rb_work + 0x08, &sentinel.to_le_bytes());
+        mem.write_bytes(rb_work + 0x0C, &sentinel.to_le_bytes());
+        mem.write_bytes(rb_work + 0x10, &1u32.to_le_bytes());
+        mem.write_bytes(rb_work + 0x14, &KIU_MENU_WORK_KEY.to_le_bytes());
+
+        mem.write_bytes(comp + 0x30, &actor.to_le_bytes());
+        mem.write_bytes(work + 0x20, &menu_mgr.to_le_bytes());
+
+        // Idle -> Modal -> Reveal -> Exiting.
+        assert_eq!(read_guest_idol_toss_state(&mut mem), Some(GuestIdolTossState::default()));
+        mem.write_bytes(comp + 0x34, &((0x10u32 << 8) | 0x08).to_le_bytes());
+        assert_eq!(
+            read_guest_idol_toss_state(&mut mem),
+            Some(GuestIdolTossState { modal: true, reveal: false, exiting: false })
+        );
+        mem.write_bytes(comp + 0x34, &0x04u32.to_le_bytes());
+        mem.write_bytes(comp + 0x38, &1u32.to_le_bytes());
+        assert_eq!(
+            read_guest_idol_toss_state(&mut mem),
+            Some(GuestIdolTossState { modal: false, reveal: true, exiting: true })
+        );
+
+        // Stale MenuWork owner ignores stale component and falls back to default.
+        mem.write_bytes(work + 0x20, &0x0800_9999u32.to_le_bytes());
+        assert_eq!(read_guest_idol_toss_state(&mut mem), Some(GuestIdolTossState::default()));
+
+        // Restore valid state and confirm KiuUiState enters ScreenLayout::IdolToss without LargeTop flash.
+        mem.write_bytes(work + 0x20, &menu_mgr.to_le_bytes());
+        mem.write_bytes(comp + 0x34, &0x08u32.to_le_bytes());
+        mem.write_bytes(comp + 0x38, &0u32.to_le_bytes());
+        let flags = Flags::default();
+        let mut ui = KiuUiState::new();
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre.idol_toss_active && pre.needs_frontend_gpu_sync(ui.layout, 0, &mut mem));
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::IdolToss);
+        assert_eq!(post.idol_toss_state, Some((false, false)));
+
+        // Touch round-trip at 1280x720 (3x scale of 426.66666 x 240).
+        let px = |wx: f32, wy: f32| (wx * 3.0, wy * 3.0);
+        // Play Coin pill center (38, 46).
+        let (x, y) = px(38.0, 46.0);
+        assert_eq!(touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, false, false, x, y), Some((38, 46)));
+        // Back arrow (27, 219) -> shifted +3 in wide space -> wx = 30.
+        let (x, y) = px(30.0, 219.0);
+        assert_eq!(touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, false, false, x, y), Some((27, 219)));
+        // Golden dish center (bx=150, by=110) shifted by IDOL_DISH_SHIFT_X.
+        let (x, y) = px(150.0 + zakuro_gpu::raster::IDOL_DISH_SHIFT_X, 110.0);
+        let dish = touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, false, false, x, y).unwrap();
+        assert!((dish.0 as i32 - 150).abs() <= 1 && (dish.1 as i32 - 110).abs() <= 1);
+        // All 5 egg stack slots (bx=295, by=20, 67, 114, 161, 208).
+        for ey in [20.0, 67.0, 114.0, 161.0, 208.0] {
+            let (x, y) = px(295.0 + zakuro_gpu::raster::IDOL_STACK_SHIFT_X, ey);
+            let got = touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, false, false, x, y).unwrap();
+            assert!((got.0 as i32 - 295).abs() <= 1 && (got.1 as i32 - ey as i32).abs() <= 1);
+        }
+        // Modal Yes/No buttons map back through IDOL_MODAL_X0/Y0/SCALE.
+        let (x, y) = px(
+            zakuro_gpu::raster::IDOL_MODAL_X0 + 230.0 * zakuro_gpu::raster::IDOL_MODAL_SCALE,
+            zakuro_gpu::raster::IDOL_MODAL_Y0 + 178.0 * zakuro_gpu::raster::IDOL_MODAL_SCALE,
+        );
+        let got = touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, true, false, x, y).unwrap();
+        assert!((got.0 as i32 - 230).abs() <= 1 && (got.1 as i32 - 178).abs() <= 1);
+        // Reveal L/R: Details pill (wy = 210) -> by = 60, outside tap -> (240, 120).
+        let (x, y) = px(60.0, 210.0);
+        assert_eq!(touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, false, true, x, y), Some((60, 60)));
+        let (x, y) = px(250.0, 120.0);
+        assert_eq!(touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, false, true, x, y), Some((240, 120)));
     }
 }

@@ -273,6 +273,8 @@ pub struct Flags {
     pub on_solo: std::sync::atomic::AtomicBool,
     pub on_file_select: std::sync::atomic::AtomicBool,
     pub on_file_modal: std::sync::atomic::AtomicBool,
+    pub on_idol_toss_modal_gpu: std::sync::atomic::AtomicBool,
+    pub on_idol_toss_curtain_gpu: std::sync::atomic::AtomicBool,
     pub on_profile: std::sync::atomic::AtomicBool,
     pub profile_sub: std::sync::atomic::AtomicU8,
     pub on_weapon: std::sync::atomic::AtomicBool,
@@ -666,7 +668,8 @@ impl Gpu {
                 && !p.chapter_active
                 && !p.cauldron_active
                 && !p.file_active
-                && !p.profile_active)
+                && !p.profile_active
+                && !p.idol_toss_active)
                 || p.together_hud_active
         };
         if top {
@@ -710,6 +713,16 @@ impl Gpu {
             self.resources.portraits.file_bot_home_seen = false;
             self.resources.portraits.file_modal_seen = false;
             self.resources.portraits.profile_bot_painted = false;
+            let idol_modal_now =
+                self.resources.portraits.idol_toss_active && self.resources.portraits.idol_toss_modal_seen;
+            let idol_curtain_now =
+                self.resources.portraits.idol_toss_active && self.resources.portraits.idol_toss_curtain_seen;
+            self.flags.on_idol_toss_modal_gpu.store(idol_modal_now, Relaxed);
+            self.flags.on_idol_toss_curtain_gpu.store(idol_curtain_now, Relaxed);
+            self.resources.portraits.idol_toss_bot_painted = false;
+            self.resources.portraits.idol_toss_fg_seen = false;
+            self.resources.portraits.idol_toss_modal_seen = false;
+            self.resources.portraits.idol_toss_curtain_seen = false;
             let c2h_modal_now = if self.resources.portraits.weapon_active
                 && self.resources.portraits.weapon_sub == 5
             {
@@ -740,6 +753,7 @@ impl Gpu {
             && !self.resources.portraits.solo_active
             && !self.resources.portraits.file_active
             && !self.resources.portraits.profile_active
+            && !self.resources.portraits.idol_toss_active
             && !self.resources.portraits.weapon_active
             && !self.resources.portraits.pause_active
             && !(self.resources.portraits.together_menu_active && !self.resources.portraits.together_suppressed)
@@ -1176,6 +1190,22 @@ impl Gpu {
             } else {
                 p.power_bot_latched = false;
             }
+        }
+    }
+
+    /// Sets Idol Toss (`MenuCollectionVision`, MenuID 44) state in-band on the GPU
+    /// command stream so threaded GPU execution never races with out-of-band atomics.
+    pub fn set_idol_toss_state(&mut self, active: bool, modal: bool, reveal: bool) {
+        let p = &mut self.resources.portraits;
+        p.idol_toss_inband = true;
+        p.idol_toss_active = active;
+        p.idol_toss_modal = modal;
+        p.idol_toss_reveal = reveal;
+        if !active {
+            p.idol_toss_bot_painted = false;
+            p.idol_toss_fg_seen = false;
+            p.idol_toss_modal_seen = false;
+            p.idol_toss_curtain_seen = false;
         }
     }
 

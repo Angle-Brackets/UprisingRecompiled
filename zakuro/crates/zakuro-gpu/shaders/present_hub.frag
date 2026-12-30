@@ -24,6 +24,9 @@
 //     on the left (`wx ≈ 6..228`) and either chroma-keyed `#00FFFF` `YES / NO` pills +
 //     bottom-left `Back` (`pad0 < 1.5`) or a gilded 4:3 framed card (`180x135` at
 //     `(238, 37)`) for Birthday Entry (`pad0 == 2`) & Notice dialogs (`pad0 == 3`).
+//   layout_kind == 7 (IdolToss — Unified 16:9 Idol Toss):
+//     Full-bleed 16:9 sky/reveal view with bottom layer chroma-keyed from `#00FF00`
+//     (preserving interior warm yellow-green eggs/leaves and de-spilling magenta edges).
 // Compiled via naga (glsl-in -> spv-out):
 //   binding 0: top_screen (SAMPLED_IMAGE)
 //   binding 1: bot_screen (SAMPLED_IMAGE)
@@ -405,6 +408,68 @@ void main() {
             col = mix(col, card_col, card_mask);
         }
 
+        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    if (crop.layout_kind == 7) {
+        // IdolToss (Unified 16:9 Idol Toss):
+        //   pad0 > 0.5 -> Play Coin modal open (dim backdrop to 0.55x)
+        //   pad1 > 0.5 -> 3D Idol Reveal active (curtain wiped to #00FF00 + L/R: Details pill)
+        vec2 top_uv = vec2(max(uv.x, 0.003), uv.y);
+        vec3 col = sample_top(top_uv, duv);
+        bool modal_open = crop.pad0 > 0.5;
+        bool reveal_active = crop.pad1 > 0.5;
+        if (modal_open) {
+            col *= 0.55;
+        }
+
+        vec3 ref_bg = sample_bot_fast(vec2(160.0 / W, 12.0 / H));
+        float ref_green = ref_bg.g - max(ref_bg.r, ref_bg.b);
+        const vec2 probes[3] = vec2[3](
+            vec2(340.0 / W, 12.0 / H),
+            vec2(8.0 / W, 120.0 / H),
+            vec2(340.0 / W, 120.0 / H)
+        );
+        for (int i = 0; i < 3; i++) {
+            vec3 cand = sample_bot_fast(probes[i]);
+            float g = cand.g - max(cand.r, cand.b);
+            if (g > ref_green) {
+                ref_bg = cand;
+                ref_green = g;
+            }
+        }
+        if (ref_green > 0.05) {
+            vec3 b_col = sample_bot(uv, duv);
+            vec3 c_norm = clamp((b_col - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
+            vec2 bot_size = max(vec2(textureSize(sampler2D(bot_screen, screen_sampler), 0)), vec2(1.0));
+            vec2 step_uv = vec2(0.75) / bot_size;
+            vec3 n0 = clamp((sample_bot_fast(uv + vec2(step_uv.x, 0.0)) - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
+            vec3 n1 = clamp((sample_bot_fast(uv - vec2(step_uv.x, 0.0)) - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
+            vec3 n2 = clamp((sample_bot_fast(uv + vec2(0.0, step_uv.y)) - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
+            vec3 n3 = clamp((sample_bot_fast(uv - vec2(0.0, step_uv.y)) - ref_bg) / ref_green + vec3(0.0, 1.0, 0.0), 0.0, 1.0);
+            bool near_chroma =
+                (n0.g - max(n0.r, n0.b) > 0.72) ||
+                (n1.g - max(n1.r, n1.b) > 0.72) ||
+                (n2.g - max(n2.r, n2.b) > 0.72) ||
+                (n3.g - max(n3.r, n3.b) > 0.72);
+            bool in_new_bar = (p.x < 150.0 && p.y < 28.0 && !reveal_active);
+            bool protect_warm_green = !in_new_bar && !near_chroma && (c_norm.r > c_norm.b + 0.06);
+            float bg_amt = protect_warm_green
+                ? 0.0
+                : clamp(c_norm.g - max(c_norm.r, c_norm.b), 0.0, 1.0);
+            float fg_a = (1.0 - bg_amt) * clamp(ref_green, 0.0, 1.0);
+            vec3 premul_fg = clamp(c_norm - bg_amt * vec3(0.0, 1.0, 0.0), 0.0, 1.0) * clamp(ref_green, 0.0, 1.0);
+            if (modal_open) {
+                float mx = smoothstep(97.0, 100.0, p.x) * (1.0 - smoothstep(326.5, 329.5, p.x));
+                float my = smoothstep(35.5, 38.5, p.y) * (1.0 - smoothstep(193.0, 195.0, p.y));
+                float in_modal = mx * my;
+                bool in_coin_pill = (p.x <= 78.0 && p.y >= 28.0 && p.y <= 64.0);
+                float dim = in_coin_pill ? 1.0 : mix(0.55, 1.0, in_modal);
+                premul_fg *= dim;
+            }
+            col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
+        }
         colour = vec4(clamp(col, 0.0, 1.0), 1.0);
         return;
     }

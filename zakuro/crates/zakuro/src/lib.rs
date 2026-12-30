@@ -9267,6 +9267,11 @@ impl App {
                         pre.together_sub,
                         pre.together_dialog,
                     );
+                    game.system.set_idol_toss_state(
+                        pre.idol_toss_active,
+                        pre.idol_toss_modal,
+                        pre.idol_toss_reveal,
+                    );
                     if pre.reset_interpolation {
                         game.system.reset_interpolation();
                     }
@@ -9274,6 +9279,7 @@ impl App {
                 } else {
                     if game.is_kiu {
                         game.system.set_together_state(false, false, 0, false);
+                        game.system.set_idol_toss_state(false, false, false);
                         // Non-Auto screen layouts (TopOnly, LargeTop, SideBySide, Stacked, BottomOnly)
                         // and physical dual-screen mode do not run merged 16:9 hub presenters, so
                         // bypass KIU merged-menu vertex warps and chroma-key canvas rewrites.
@@ -9374,6 +9380,7 @@ impl App {
                             | zakuro_gpu::ScreenLayout::ModeSelect
                             | zakuro_gpu::ScreenLayout::SoloHub
                             | zakuro_gpu::ScreenLayout::ChapterSelect
+                            | zakuro_gpu::ScreenLayout::IdolToss
                     )
                 {
                     game.detected_stage = None;
@@ -10119,6 +10126,9 @@ impl App {
                     }
                     if let Some((sub, flags)) = post.together_state {
                         backend.set_together_state(sub, flags);
+                    }
+                    if let Some((modal, reveal)) = post.idol_toss_state {
+                        backend.set_idol_toss_state(modal, reveal);
                     }
                     if post.layout_changed {
                         let target_layout = match self.android_secondary_active {

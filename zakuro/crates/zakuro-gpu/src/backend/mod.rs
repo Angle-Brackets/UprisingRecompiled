@@ -353,6 +353,11 @@ pub enum ScreenLayout {
     /// the Profile Card on the left and interactive Yes/No pills or framed 4:3
     /// Birthday Entry / Notice card on the right.
     NewFileProfile,
+    /// Kid Icarus: Uprising's Idol Toss merged onto a single 16:9 screen:
+    /// full-bleed 16:9 sky/reveal view with top-center helper caption, centered
+    /// golden dish & fountain, right-flush 5-egg stack, top-left NEW % & Play Coin
+    /// pill, bottom-left Back arrow / Reveal L/R: Details pill, and centered modal.
+    IdolToss,
 }
 
 /// how the screens' pixels are drawn when scaled to the window.
@@ -403,7 +408,8 @@ impl ScreenLayout {
             | ScreenLayout::WeaponSelect
             | ScreenLayout::Pause
             | ScreenLayout::Together
-            | ScreenLayout::NewFileProfile => (FUSE_DECK_WIDTH, 240.0),
+            | ScreenLayout::NewFileProfile
+            | ScreenLayout::IdolToss => (FUSE_DECK_WIDTH, 240.0),
         }
     }
 }
@@ -491,6 +497,7 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             | ScreenLayout::Pause
             | ScreenLayout::Together
             | ScreenLayout::NewFileProfile
+            | ScreenLayout::IdolToss
     ) {
         let stage = Viewport {
             x: offset_x,
@@ -560,7 +567,8 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
         | ScreenLayout::WeaponSelect
         | ScreenLayout::Pause
         | ScreenLayout::Together
-        | ScreenLayout::NewFileProfile => unreachable!(),
+        | ScreenLayout::NewFileProfile
+        | ScreenLayout::IdolToss => unreachable!(),
     };
     (top, bottom)
 }
@@ -1012,6 +1020,10 @@ pub trait Presenter {
     /// (such as `"Delete this file?"`), unclipping `p.y >= 114.0` and dimming the backdrop.
     fn set_file_modal(&mut self, _active: bool) {}
 
+    /// live state for `ScreenLayout::IdolToss`: whether a Play Coin modal is open
+    /// (`modal`) and whether the 3D Idol Reveal phase is active (`reveal`).
+    fn set_idol_toss_state(&mut self, _modal: bool, _reveal: bool) {}
+
     /// fraction (`0.80..=1.0`) of the window/swapchain used for the active
     /// display area, centering it inside black overscan borders on TVs.
     fn set_safe_area(&mut self, _factor: f32) {}
@@ -1255,6 +1267,7 @@ mod tests {
             ScreenLayout::WeaponSelect,
             ScreenLayout::Pause,
             ScreenLayout::NewFileProfile,
+            ScreenLayout::IdolToss,
         ];
         for arrangement in merged {
             // Off / Anaglyph / Interlaced: single centered viewport, left eye only

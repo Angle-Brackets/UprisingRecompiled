@@ -1772,6 +1772,22 @@ pub(crate) struct Portraits {
     /// latched presenter sub-mode for `ScreenLayout::NewFileProfile` (`1` = Yes/No / blank,
     /// `2` = Birthday Entry framed card, `3` = Notice dialog framed card).
     pub(crate) profile_sub: u8,
+    /// whether Idol Toss (`MenuCollectionVision`, MenuID 44) single-screen mode is active.
+    pub(crate) idol_toss_active: bool,
+    /// whether a Play Coin modal is open on Idol Toss (guest flag).
+    pub(crate) idol_toss_modal: bool,
+    /// whether the 3D Idol Reveal phase is active on Idol Toss (guest flag).
+    pub(crate) idol_toss_reveal: bool,
+    /// whether Idol Toss state is delivered in-band via `Gx::SetIdolTossState`.
+    pub(crate) idol_toss_inband: bool,
+    /// whether the `#00FF00` chroma-key clear has been painted on Idol Toss's bottom buffer this pass.
+    pub(crate) idol_toss_bot_painted: bool,
+    /// whether any Idol Toss foreground mesh (dish/fountain/eggs/HUD) was drawn before a backdrop quad.
+    pub(crate) idol_toss_fg_seen: bool,
+    /// whether `MenCmnWindowBt0000` (`BG` `128x64 Etc1A4`, 54 verts) was seen in this bottom pass.
+    pub(crate) idol_toss_modal_seen: bool,
+    /// whether the Reveal sky curtain wiped the bottom buffer to `#00FF00` in this pass.
+    pub(crate) idol_toss_curtain_seen: bool,
     /// state machine step (`0..=2`) matching Weapon Select / Category Select's top pass.
     weapon_step: u8,
     /// state machine step (`0..=2`) matching Convert to Hearts top pass (`128x64 Etc1A4` bowl -> `256x256 Etc1` parchment).
@@ -5580,7 +5596,277 @@ fn draw_weapon_top<M: GpuMemory>(
     res
 }
 
-/// Paints opaque solid-color exterior/well/scroll-clip mask geometry on bottom chroma menus.
+/// Horizontal shift (in 426.67x240 logical wide space) centering Idol Toss's dish (`bx=150`).
+pub const IDOL_DISH_SHIFT_X: f32 = 63.33333;
+/// Horizontal shift flushing Idol Toss's right-side egg stack (`bx=320`) to the 16:9 right edge.
+pub const IDOL_STACK_SHIFT_X: f32 = 106.66666;
+/// Uniform scale for Idol Toss's centered Play Coin modal (`MenCmnWindowBt0000`).
+pub const IDOL_MODAL_SCALE: f32 = 0.80;
+/// Top-left X origin (in 426.67x240 logical wide space) of the centered Play Coin modal.
+pub const IDOL_MODAL_X0: f32 = (426.66666 - 320.0 * IDOL_MODAL_SCALE) * 0.5;
+/// Top-left Y origin (in 426.67x240 logical wide space) of the centered Play Coin modal.
+pub const IDOL_MODAL_Y0: f32 = 22.0;
+/// Vertical shift relocating Reveal's `"L/R: Details"` pill (`by=43..77` -> `wy=193..227`).
+pub const IDOL_DETAILS_SHIFT_Y: f32 = 150.0;
+
+fn needs_idol_toss_top_adjust(registers: &[u32]) -> bool {
+    if registers[REG_TEXTURE_CONFIG] & 1 == 0 {
+        return false;
+    }
+    let base = TEXTURE_UNIT_BASES[0];
+    registers[base + 1] == (256 << 16 | 256)
+        && TextureFormat::from_raw(registers[base + 13]) == TextureFormat::A4
+}
+
+fn adjust_idol_toss_top(
+    registers: &[u32],
+    mut shaded: Vec<Vertex>,
+    modal_open: bool,
+) -> Option<Vec<Vertex>> {
+    if shaded.iter().any(|v| !v.clip[3].is_finite() || v.clip[3] <= 1e-4) {
+        return Some(shaded);
+    }
+    if !needs_idol_toss_top_adjust(registers) {
+        return Some(shaded);
+    }
+    let to_top_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+        [400.0 - by, 240.0 - bx]
+    };
+    let set_wide_top = |v: &mut Vertex, wx: f32, wy: f32| {
+        let nx = wx * 0.9375;
+        let w = v.clip[3];
+        v.clip[0] = ((240.0 - wy) / 120.0 - 1.0) * w;
+        v.clip[1] = ((400.0 - nx) / 200.0 - 1.0) * w;
+    };
+    let mut upper = f32::MAX;
+    for v in &shaded {
+        upper = upper.min(to_top_xy(v)[1]);
+    }
+    // Leave `DollName` banner (`y <= 70`) and other upper text untouched.
+    if upper < 150.0 {
+        return Some(shaded);
+    }
+    // Omit helper caption once `ShotBG` slides it off-screen below or while the Play Coin modal is open.
+    if upper >= 245.0 || modal_open {
+        return None;
+    }
+    // Relocate bottom-left helper caption cleanly to top-center above the dish.
+    for v in &mut shaded {
+        let [sx, sy] = to_top_xy(v);
+        set_wide_top(v, 164.0 + (sx - 38.0) * 0.78, 8.0 + (sy - 180.0) * 0.78);
+    }
+    Some(shaded)
+}
+
+fn draw_idol_toss_bot<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    mut shaded: Vec<Vertex>,
+) -> Option<u32> {
+    let paint_green_clear = |regs: &[u32], mem: &mut M, res: &mut Resources| -> Option<u32> {
+        let mut cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
+            clip: [x, y, 0.0, 1.0],
+            color: [0.0, 1.0, 0.0, 1.0],
+            quaternion: [0.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        rasterize_solid_mask(regs, mem, res, &mut cover, 0xFF00_FF00)
+    };
+    if !resources.portraits.idol_toss_bot_painted {
+        resources.portraits.idol_toss_bot_painted = true;
+        resources.portraits.idol_toss_fg_seen = false;
+        resources.portraits.idol_toss_modal_seen = false;
+        resources.portraits.idol_toss_curtain_seen = false;
+        let _ = paint_green_clear(registers, memory, resources);
+    }
+    if shaded.iter().any(|v| !v.clip[3].is_finite() || v.clip[3] <= 1e-4) {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    let textured = registers[REG_TEXTURE_CONFIG] & 1 != 0;
+    let base = TEXTURE_UNIT_BASES[0];
+    let dims = registers[base + 1];
+    let fmt = TextureFormat::from_raw(registers[base + 13]);
+
+    let to_bot_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * 320.0;
+        [320.0 - by, 240.0 - bx]
+    };
+    let set_wide_xy = |v: &mut Vertex, wx: f32, wy: f32| {
+        let nx = wx * 0.75;
+        let w = v.clip[3];
+        v.clip[0] = ((240.0 - wy) / 120.0 - 1.0) * w;
+        v.clip[1] = ((320.0 - nx) / 160.0 - 1.0) * w;
+    };
+
+    let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in &shaded {
+        let [sx, sy] = to_bot_xy(v);
+        left = left.min(sx);
+        upper = upper.min(sy);
+        right = right.max(sx);
+        lower = lower.max(sy);
+    }
+
+    // Pass full-screen untextured screen fades through unmodified so `ref_bg` fades cleanly.
+    if !textured && shaded.len() == 6 && (right - left) >= 300.0 && (lower - upper) >= 220.0 {
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // Backdrop (`nn` / `NN_B0002`) vs Reveal curtain (`nn_1` / `NN_B00010`).
+    if textured && dims == (256 << 16 | 256) && fmt == TextureFormat::Etc1 {
+        let covers_screen = left <= 0.0 && right >= 320.0 && upper <= 10.0 && lower >= 230.0;
+        if resources.portraits.idol_toss_reveal
+            || (resources.portraits.idol_toss_fg_seen && covers_screen)
+        {
+            resources.portraits.idol_toss_curtain_seen = true;
+            return paint_green_clear(registers, memory, resources);
+        }
+        return Some(0);
+    }
+    // Scrolling backdrop/curtain cloud pillars (`NN_B0000`, `NN_B0009`, `NN_B000_1`, `NN_B000_2`).
+    if textured && dims == (256 << 16 | 256) && fmt == TextureFormat::La4 && shaded.len() == 33 {
+        return Some(0);
+    }
+    // Translucent pink/rose dish rim (`mdl/02 NN_B0003`) bakes `#00FF00` clear green where RGB keying cannot un-blend it.
+    if textured && dims == (256 << 16 | 256) && fmt == TextureFormat::La4 && shaded.len() == 552 {
+        return Some(0);
+    }
+    // Omit completely off-screen draws and slid-off left HUD elements.
+    if left > 350.0 || right < -10.0 || upper > 260.0 || lower < -20.0 {
+        return Some(0);
+    }
+    if right <= 5.0 && upper < 90.0 {
+        return Some(0);
+    }
+
+    // Back arrow (`prio=253`, drawn after modal `BG` `prio=252`): handle before modal latch.
+    let is_back_arrow = textured
+        && dims == (64 << 16 | 32)
+        && fmt == TextureFormat::La4
+        && shaded.len() == 6
+        && right <= 65.0
+        && upper >= 185.0;
+    if is_back_arrow {
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, sx + 3.0, sy);
+        }
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // Play Coin modal (`MenCmnWindowBt0000`): center at `IDOL_MODAL_SCALE` with depth test off.
+    if textured && dims == (128 << 16 | 64) && fmt == TextureFormat::Etc1A4 {
+        if right <= 0.0 || left >= 320.0 || lower <= 0.0 || upper >= 240.0 {
+            return Some(0);
+        }
+        resources.portraits.idol_toss_modal_seen = true;
+    }
+    if resources.portraits.idol_toss_modal_seen {
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(
+                v,
+                IDOL_MODAL_X0 + sx * IDOL_MODAL_SCALE,
+                IDOL_MODAL_Y0 + sy * IDOL_MODAL_SCALE,
+            );
+        }
+        let mut regs_buf = copy_regs(registers);
+        let regs = &mut regs_buf[..registers.len()];
+        regs[REG_DEPTH_COLOR_MASK] &= !1;
+        resources.portraits.adding = true;
+        let res = rasterize(regs, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // Reveal `"L/R: Details"` pill drawn after the curtain wipe.
+    if resources.portraits.idol_toss_curtain_seen {
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, sx, sy + IDOL_DETAILS_SHIFT_Y);
+        }
+        resources.portraits.adding = true;
+        let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return res;
+    }
+
+    // Idle / charging / flying foreground elements.
+    resources.portraits.idol_toss_fg_seen = true;
+    let is_lower_wave = textured
+        && dims == (256 << 16 | 256)
+        && fmt == TextureFormat::La4
+        && shaded.len() == 36
+        && upper >= 120.0;
+    let is_fountain_floor = textured
+        && dims == (64 << 16 | 64)
+        && fmt == TextureFormat::Rgba4
+        && shaded.len() == 162
+        && upper >= 175.0;
+    let is_right_tray = textured
+        && dims == (256 << 16 | 256)
+        && fmt == TextureFormat::La4
+        && shaded.len() == 18
+        && left >= 230.0;
+    let is_egg = textured
+        && ((dims == (64 << 16 | 64) && fmt == TextureFormat::Etc1A4)
+            || (dims == (32 << 16 | 64) && fmt == TextureFormat::L4));
+    let is_top_left_hud = right <= 165.0 && lower <= 80.0 && !is_egg;
+
+    if is_lower_wave || is_fountain_floor {
+        const SX: f32 = 426.66666 / 320.0;
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, sx * SX, sy);
+        }
+    } else if is_right_tray {
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, sx + IDOL_STACK_SHIFT_X, sy);
+        }
+    } else if is_top_left_hud {
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, sx, sy);
+        }
+    } else {
+        let cx = (left + right) * 0.5;
+        let shift = if cx <= 228.0 {
+            IDOL_DISH_SHIFT_X
+        } else if cx >= 262.0 {
+            IDOL_STACK_SHIFT_X
+        } else {
+            let t = (cx - 228.0) / 34.0;
+            IDOL_DISH_SHIFT_X + t * (IDOL_STACK_SHIFT_X - IDOL_DISH_SHIFT_X)
+        };
+        for v in &mut shaded {
+            let [sx, sy] = to_bot_xy(v);
+            set_wide_xy(v, sx + shift, sy);
+        }
+    }
+
+    resources.portraits.adding = true;
+    let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+    resources.portraits.adding = false;
+    res
+}
+
 fn rasterize_solid_mask<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
@@ -7883,6 +8169,13 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.profile_sub_seen = 0;
         portraits.profile_sub = 0;
         portraits.profile_missed = 0;
+        portraits.idol_toss_active = false;
+        portraits.idol_toss_modal = false;
+        portraits.idol_toss_reveal = false;
+        portraits.idol_toss_bot_painted = false;
+        portraits.idol_toss_fg_seen = false;
+        portraits.idol_toss_modal_seen = false;
+        portraits.idol_toss_curtain_seen = false;
         portraits.weapon_step = 0;
         portraits.c2h_step = 0;
         portraits.gear_step = 0;
@@ -11070,6 +11363,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         || resources.portraits.solo_pending_active
         || resources.portraits.file_active
         || resources.portraits.profile_active
+        || resources.portraits.idol_toss_active
     {
         resources.portraits.weapon_active = false;
         resources.portraits.weapon_sub = 0;
@@ -13477,6 +13771,7 @@ fn looks_at_vertices(registers: &[u32], portraits: &Portraits) -> bool {
             || portraits.solo_active
             || portraits.file_active
             || portraits.profile_active
+            || portraits.idol_toss_active
             || portraits.weapon_active
             || together_menu_live(portraits)
             || is_subtitle(registers)
@@ -13598,6 +13893,7 @@ pub fn draw<M: GpuMemory>(
         && !resources.portraits.solo_active
         && !resources.portraits.file_active
         && !resources.portraits.profile_active
+        && !resources.portraits.idol_toss_active
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
         && !together_menu_live(&resources.portraits)
@@ -13915,6 +14211,7 @@ pub fn draw_immediate<M: GpuMemory>(
         && !resources.portraits.solo_active
         && !resources.portraits.file_active
         && !resources.portraits.profile_active
+        && !resources.portraits.idol_toss_active
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
         && !together_menu_live(&resources.portraits)
@@ -14308,7 +14605,28 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                     return draw_weapon_top(registers, memory, resources, shaded);
                 }
             }
+            if resources.portraits.idol_toss_active
+                && !resources.portraits.menu_override
+                && needs_idol_toss_top_adjust(registers)
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    if let Some(adjusted) =
+                        adjust_idol_toss_top(registers, shaded, resources.portraits.idol_toss_modal)
+                    {
+                        resources.portraits.adding = true;
+                        let res = rasterize(registers, memory, resources, Vertices::Shaded(&adjusted));
+                        resources.portraits.adding = false;
+                        return res;
+                    }
+                    return Some(0);
+                }
+            }
             if together_menu_live(&resources.portraits)
+                && !resources.portraits.idol_toss_active
                 && !resources.portraits.weapon_active
                 && !resources.portraits.fuse_active
                 && !resources.portraits.mode_active
@@ -14637,7 +14955,21 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                     return draw_weapon_bot(registers, memory, resources, shaded);
                 }
             }
+            if resources.portraits.idol_toss_active
+                && !resources.portraits.menu_override
+                && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
+                && read_float24(registers, REG_VIEWPORT_HEIGHT) == 160.0
+            {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices) {
+                    return draw_idol_toss_bot(registers, memory, resources, shaded);
+                }
+            }
             if together_menu_live(&resources.portraits)
+                && !resources.portraits.idol_toss_active
                 && !resources.portraits.weapon_active
                 && !resources.portraits.fuse_active
                 && !resources.portraits.mode_active
@@ -14670,6 +15002,7 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                 }
             }
             if resources.portraits.together_menu_active
+                && !resources.portraits.idol_toss_active
                 && !resources.portraits.weapon_active
                 && !resources.portraits.fuse_active
                 && !resources.portraits.mode_active
@@ -14714,6 +15047,7 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                 || resources.portraits.solo_active
                 || resources.portraits.file_active
                 || resources.portraits.profile_active
+                || resources.portraits.idol_toss_active
                 || resources.portraits.weapon_active
                 || together_menu_live(&resources.portraits)
                 || resources.portraits.together_hud_active;
@@ -22488,6 +22822,7 @@ pub(crate) mod tests {
             ("solo_active", |q| q.solo_active = true),
             ("file_active", |q| q.file_active = true),
             ("profile_active", |q| q.profile_active = true),
+            ("idol_toss_active", |q| q.idol_toss_active = true),
             ("weapon_active", |q| q.weapon_active = true),
             ("together_menu_active", |q| {
                 q.together_menu_active = true;
@@ -22564,7 +22899,125 @@ pub(crate) mod tests {
     #[test]
     fn pack_tev_const_abgr_encodes_cyan_and_pastel_correctly() {
         assert_eq!(pack_tev_const_abgr([0.0, 1.0, 1.0, 1.0]), 0xFFFF_FF00);
+        assert_eq!(pack_tev_const_abgr([0.0, 1.0, 0.0, 1.0]), 0xFF00_FF00);
         assert_eq!(pack_tev_const_abgr([0.92, 0.94, 0.97, 1.0]), 0xFFF7_F0EB);
+    }
+
+    #[test]
+    fn idol_toss_top_and_bot_transforms_isolate_and_position_elements() {
+        let mut regs = target_registers();
+        sized(&mut regs, 240, 400);
+        regs[REG_TEXTURE_CONFIG] = 1;
+        regs[TEXTURE_UNIT_BASES[0] + 1] = 256 << 16 | 256;
+        regs[TEXTURE_UNIT_BASES[0] + 13] = raw_tex_fmt(TextureFormat::A4);
+
+        let top_xy = |v: &Vertex| {
+            let w = v.clip[3];
+            let bx = (v.clip[0] / w * 0.5 + 0.5) * 240.0;
+            let by = (v.clip[1] / w * 0.5 + 0.5) * 400.0;
+            [(400.0 - by) / 0.9375, 240.0 - bx]
+        };
+
+        // Helper caption (`y = 180..220`) relocates to top-center (`wy >= 8`).
+        let cap = adjust_idol_toss_top(&regs, top_quad_vertices(40.0, 180.0, 390.0, 220.0), false).unwrap();
+        let [wx0, wy0] = top_xy(&cap[0]);
+        assert!((wx0 - 165.56).abs() < 0.2 && (wy0 - 8.0).abs() < 0.2, "unexpected caption origin ({wx0}, {wy0})");
+
+        // DollName (`y = 10..45`) stays untouched.
+        let name = adjust_idol_toss_top(&regs, top_quad_vertices(40.0, 10.0, 320.0, 45.0), false).unwrap();
+        let [nx0, ny0] = top_xy(&name[0]);
+        assert!((nx0 * 0.9375 - 40.0).abs() < 0.1 && (ny0 - 10.0).abs() < 0.1);
+
+        // Off-screen caption (`y >= 245`) and caption while modal is open are omitted.
+        assert!(adjust_idol_toss_top(&regs, top_quad_vertices(40.0, 250.0, 390.0, 290.0), false).is_none());
+        assert!(adjust_idol_toss_top(&regs, top_quad_vertices(40.0, 180.0, 390.0, 220.0), true).is_none());
+
+        // Bottom clear paints pure `#00FF00`, omits 256x256 Etc1 backdrop, and wipes on reveal curtain.
+        let color_paddr = 0x1808_0000u32;
+        let mut bot_regs = target_registers();
+        sized(&mut bot_regs, 240, 320);
+        bot_regs[REG_COLOR_BUFFER_ADDRESS] = color_paddr >> 3;
+        bot_regs[REG_TEXTURE_CONFIG] = 1;
+        bot_regs[TEXTURE_UNIT_BASES[0] + 1] = 256 << 16 | 256;
+        bot_regs[TEXTURE_UNIT_BASES[0] + 13] = raw_tex_fmt(TextureFormat::Etc1);
+        let mk_bot = |sx: f32, sy: f32| Vertex {
+            clip: [(240.0 - sy) / 120.0 - 1.0, (320.0 - sx) / 160.0 - 1.0, 0.0, 1.0],
+            color: [1.0, 1.0, 1.0, 1.0],
+            quaternion: [0.0, 0.0, 0.0, 1.0],
+            ..Vertex::default()
+        };
+        let screen_quad = vec![
+            mk_bot(-5.0, -5.0), mk_bot(325.0, -5.0), mk_bot(325.0, 245.0),
+            mk_bot(-5.0, -5.0), mk_bot(325.0, 245.0), mk_bot(-5.0, 245.0),
+        ];
+        let mut memory = ConsoleMemory::default();
+        let mut resources = Resources::default();
+        resources.portraits.idol_toss_active = true;
+        assert_eq!(draw_idol_toss_bot(&bot_regs, &mut memory, &mut resources, screen_quad.clone()), Some(0));
+        assert!(!resources.portraits.idol_toss_curtain_seen);
+
+        let sample_bot = |mem: &mut ConsoleMemory, sx: u32, sy: u32| -> [u8; 4] {
+            let bx = 239 - sy;
+            let by = 319 - sx;
+            let at = mem.translate(color_paddr) + crate::format::morton_offset(bx, 319 - by, 240, 4);
+            let mut raw = [0u8; 4];
+            mem.read(at, &mut raw);
+            ColorFormat::Rgba8.decode(&raw)
+        };
+        assert_eq!(sample_bot(&mut memory, 160, 120), [0, 255, 0, 255]);
+
+        // Once foreground is seen, a full-screen 256x256 Etc1 curtain wipes and latches curtain_seen.
+        resources.portraits.idol_toss_fg_seen = true;
+        let _ = draw_idol_toss_bot(&bot_regs, &mut memory, &mut resources, screen_quad);
+        assert!(resources.portraits.idol_toss_curtain_seen);
+        assert_eq!(sample_bot(&mut memory, 160, 120), [0, 255, 0, 255]);
+
+        // Translucent pink/rose DishRim (`256x256 La4`, 552 verts) is omitted.
+        let mut rim_regs = bot_regs.clone();
+        rim_regs[TEXTURE_UNIT_BASES[0] + 13] = raw_tex_fmt(TextureFormat::La4);
+        let rim_verts = vec![mk_bot(100.0, 100.0); 552];
+        assert_eq!(draw_idol_toss_bot(&rim_regs, &mut memory, &mut resources, rim_verts), Some(0));
+
+        // On-screen `128x64 Etc1A4` modal draw at `sx=[18..302], sy=[13..216]` latches `idol_toss_modal_seen`,
+        // while a subsequent `64x32 La4` Back arrow stays unshifted at bottom-left (`sx+3, sy`).
+        resources.portraits.idol_toss_curtain_seen = false;
+        resources.portraits.idol_toss_modal_seen = false;
+        let mut modal_regs = bot_regs.clone();
+        modal_regs[TEXTURE_UNIT_BASES[0] + 1] = 128 << 16 | 64;
+        modal_regs[TEXTURE_UNIT_BASES[0] + 13] = raw_tex_fmt(TextureFormat::Etc1A4);
+        let modal_quad = vec![
+            mk_bot(18.0, 13.0), mk_bot(302.0, 13.0), mk_bot(302.0, 216.0),
+            mk_bot(18.0, 13.0), mk_bot(302.0, 216.0), mk_bot(18.0, 216.0),
+        ];
+        let _ = draw_idol_toss_bot(&modal_regs, &mut memory, &mut resources, modal_quad);
+        assert!(resources.portraits.idol_toss_modal_seen);
+
+        let mut back_regs = bot_regs.clone();
+        back_regs[TEXTURE_UNIT_BASES[0] + 1] = 64 << 16 | 32;
+        back_regs[TEXTURE_UNIT_BASES[0] + 13] = raw_tex_fmt(TextureFormat::La4);
+        back_regs[REG_TEXTURE_CONFIG] = 1;
+        for (stage, &stage_base) in TEV_STAGES.iter().enumerate() {
+            let vals = match stage {
+                0 => [0x000E_000E, 0, 0, 0xFFFF_00FF, 0],
+                _ => [0x000F_000F, 0, 0, 0, 0],
+            };
+            back_regs[stage_base..stage_base + 5].copy_from_slice(&vals);
+        }
+        back_regs[REG_ALPHA_TEST] = 0;
+        back_regs[REG_STENCIL_TEST] = 0;
+        back_regs[REG_COLOR_OPERATION] = 0x00E4_0100;
+        back_regs[REG_BLEND_FUNC] = 0x0101_0000;
+        back_regs[REG_COLOR_BUFFER_WRITE] = 0xF;
+        back_regs[REG_DEPTH_COLOR_MASK] = 0xF << 8;
+        let back_quad = vec![
+            mk_bot(3.0, 198.0), mk_bot(50.0, 198.0), mk_bot(50.0, 239.0),
+            mk_bot(3.0, 198.0), mk_bot(50.0, 239.0), mk_bot(3.0, 239.0),
+        ];
+        let _ = draw_idol_toss_bot(&back_regs, &mut memory, &mut resources, back_quad);
+        // Back arrow at bottom-left (`sx+3 = 6..53` logical wide -> `0.75x = 4.5..39.75` native) paints magenta.
+        assert_eq!(sample_bot(&mut memory, 20, 220), [255, 0, 255, 255]);
+        // Modal-scaled location `(IDOL_MODAL_X0 + 3*0.80) * 0.75` is NOT hit.
+        assert_ne!(sample_bot(&mut memory, 60, 200), [255, 0, 255, 255]);
     }
 
     #[test]
