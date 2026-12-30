@@ -7,13 +7,15 @@
 //! presentation transitions stay in lockstep across platforms.
 
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::Arc;
 
 use zakuro_core::memory::Memory;
 use zakuro_gpu::backend::{FUSE_DECK_WIDTH, TOP_WIDTH};
-use zakuro_gpu::{Flags, ScreenLayout};
+use zakuro_gpu::{Flags, MenuBoardPresentParams, MenuBoardSpec, ScreenLayout};
 
 pub mod aot_overrides;
 pub mod hints;
+pub mod menu_board;
 pub mod releases;
 pub mod rom;
 
@@ -81,6 +83,7 @@ pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_ti
                 | ScreenLayout::MidstageProgress
                 | ScreenLayout::Continue
                 | ScreenLayout::Restart
+                | ScreenLayout::MenuBoard
         );
     if is_scripted_menu {
         if clamped < TOP_WIDTH - 1.0 && layout != ScreenLayout::TopOnly {
@@ -625,7 +628,7 @@ const KIU_MENU_CONTINUE_KEY: u32 = 0x00D7_482C;
 const KIU_MENU_RESTART_KEY: u32 = 0x00D7_4BC8;
 
 /// Returns `(menu_mgr, menu_id)` strictly while KIU is in an offline `MenuFlow`.
-fn read_active_menu_id(memory: &mut Memory) -> Option<(u32, u8)> {
+pub fn read_active_menu_id(memory: &mut Memory) -> Option<(u32, u8)> {
     if matches!(
         read_guest_flow_kind(memory),
         Some(GuestFlowKind::Stage | GuestFlowKind::Transition)
@@ -1765,7 +1768,7 @@ impl BottomToggle {
 }
 
 /// Snapshot computed before `run_frame()` to feed into `post_frame()`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct PreFrame {
     pub on_title: bool,
     pub on_pause: bool,
@@ -1789,6 +1792,8 @@ pub struct PreFrame {
     pub midstage_progress: bool,
     pub continue_active: bool,
     pub restart_active: bool,
+    /// In-band declarative `MenuBoardSpec` snapshot for `System::set_menu_board(...)`.
+    pub menu_board_spec: Option<Arc<MenuBoardSpec>>,
 }
 
 impl PreFrame {
@@ -1840,12 +1845,14 @@ impl PreFrame {
             || self.midstage_progress
             || self.continue_active
             || self.restart_active
+            || self.menu_board_spec.is_some()
             || matches!(
                 prev_layout,
                 ScreenLayout::IdolToss
                     | ScreenLayout::MidstageProgress
                     | ScreenLayout::Continue
                     | ScreenLayout::Restart
+                    | ScreenLayout::MenuBoard
             )
         {
             return true;
@@ -1872,6 +1879,7 @@ pub struct PostFrame {
     pub together_state: Option<(u8, u8)>,
     pub idol_toss_state: Option<(bool, bool)>,
     pub continue_phase: Option<u8>,
+    pub menu_board_present: Option<MenuBoardPresentParams>,
 }
 
 /// Full KIU 16:9 merged-screen UI state machine shared between Switch and PC.
@@ -1925,6 +1933,12 @@ pub struct KiuUiState {
     pub cauldron_cursor_x: f32,
     pub cauldron_opacity: f32,
     pub cauldron_hold: u8,
+    /// Active declarative `MenuBoardSpec` (when `layout == ScreenLayout::MenuBoard`).
+    pub menu_board: Option<Arc<MenuBoardSpec>>,
+    /// True when the active `MenuBoard` latched a non-parked modal on the previous GPU frame.
+    pub menu_board_modal: bool,
+    menu_board_gen: u64,
+    menu_board_last_id: Option<u8>,
     /// Snapshot of the save file's UTF-16LE profile name loaded into `OnlineManager+0xCC`
     /// when Together Mode initialized, so clearing the Multiplayer nickname restores it
     /// without touching `00.SAV` on disk.
@@ -1968,6 +1982,10 @@ impl KiuUiState {
             cauldron_cursor_x: 0.0,
             cauldron_opacity: 0.48,
             cauldron_hold: 0,
+            menu_board: None,
+            menu_board_modal: false,
+            menu_board_gen: 0,
+            menu_board_last_id: None,
             mp_orig_save_name: None,
         }
     }
@@ -2051,6 +2069,14 @@ impl KiuUiState {
         (self.together_sub, flags)
     }
 
+    /// Whether frontend `MenuTouchController` hover dispatch is safe on the current screen,
+    /// including the active `MenuBoardSpec::hover_safe` flag.
+    #[inline]
+    pub fn is_menu_hover_frontend_safe(&self) -> bool {
+        menu_hover_frontend_safe(self.layout, self.on_title)
+            && self.menu_board.as_ref().is_none_or(|b| b.hover_safe)
+    }
+
     /// Resets battle-quiet tracking after loading a savestate.
     pub fn on_state_loaded(&mut self) {
         self.out_of_play = u32::MAX;
@@ -2059,6 +2085,11 @@ impl KiuUiState {
         self.together_dialog_active = false;
         self.together_drawer = false;
         self.together_bonus_choice = false;
+        self.menu_board = None;
+        self.menu_board_modal = false;
+        self.menu_board_last_id = None;
+        aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
+        aot_overrides::set_menu_board_tagging_active(false);
         self.mp_orig_save_name = None;
     }
 
@@ -2197,7 +2228,7 @@ impl KiuUiState {
             self.title_quiet.saturating_add(1)
         };
         let on_title_pre = self.title_quiet <= 15 && !in_battle && !on_file_pre && !on_profile_pre;
-        let on_special_pre = (on_title_pre
+        let on_bespoke_pre = on_title_pre
             || gpu_flags.on_fuse.load(Ordering::Relaxed)
             || gpu_flags.on_cauldron.load(Ordering::Relaxed)
             || gpu_flags.on_chapter.load(Ordering::Relaxed)
@@ -2208,9 +2239,31 @@ impl KiuUiState {
             || on_file_pre
             || on_profile_pre
             || on_idol_toss_pre
+            || on_midstage_pre
             || on_continue_pre
-            || on_restart_pre)
-            && !in_battle;
+            || on_restart_pre;
+        let menu_board_spec = if !in_battle && !on_pause && !on_bespoke_pre && !self.bottom.menu_override {
+            read_active_menu_id(memory).and_then(|(_, id)| menu_board::lookup_board(id))
+        } else {
+            None
+        };
+        let on_menu_board_pre = menu_board_spec.is_some();
+        aot_overrides::set_menu_board_tagging_active(on_menu_board_pre);
+        let board_id_now = menu_board_spec.as_ref().map(|b| b.menu_id);
+        let board_gen_now = menu_board::registry_generation();
+        if board_id_now != self.menu_board_last_id || board_gen_now != self.menu_board_gen {
+            if let Some(spec) = &menu_board_spec {
+                aot_overrides::set_menu_board_blocked_hover_bodies(&spec.blocked_hover_bodies);
+            } else {
+                aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
+            }
+            self.menu_board_last_id = board_id_now;
+            self.menu_board_gen = board_gen_now;
+        }
+        if on_menu_board_pre || aot_overrides::is_menu_board_dump_armed() {
+            aot_overrides::begin_frame_command_tags();
+        }
+        let on_special_pre = (on_bespoke_pre || on_menu_board_pre) && !in_battle;
 
         let effective_said = if said != 0 {
             said
@@ -2270,6 +2323,7 @@ impl KiuUiState {
             midstage_progress: on_midstage_pre,
             continue_active: on_continue_pre,
             restart_active: on_restart_pre,
+            menu_board_spec,
         }
     }
 
@@ -2385,6 +2439,25 @@ impl KiuUiState {
         } else {
             None
         };
+        let on_bespoke_merged_post = on_pause_post
+            || midstage_post
+            || guest_continue_post.is_some()
+            || continue_holding
+            || on_restart_ready
+            || on_fuse_post
+            || on_cauldron_post
+            || on_chapter_post
+            || on_solo_post
+            || on_mode_post
+            || on_weapon_post
+            || on_profile_post
+            || on_file_post
+            || guest_idol_toss_post.is_some();
+        let menu_board_post = if !in_battle && !on_title_active && !on_pause_post && !on_bespoke_merged_post {
+            read_active_menu_id(memory).and_then(|(_, id)| menu_board::lookup_board(id))
+        } else {
+            None
+        };
         let guest_together_post = read_guest_together_state(memory);
         let how_to_play_post = read_guest_how_to_play(memory);
         self.how_to_play = how_to_play_post;
@@ -2406,20 +2479,7 @@ impl KiuUiState {
             }
         };
 
-        let other_merged_post = on_pause_post
-            || midstage_post
-            || guest_continue_post.is_some()
-            || continue_holding
-            || on_restart_ready
-            || on_fuse_post
-            || on_cauldron_post
-            || on_chapter_post
-            || on_solo_post
-            || on_mode_post
-            || on_weapon_post
-            || on_profile_post
-            || on_file_post
-            || guest_idol_toss_post.is_some();
+        let other_merged_post = on_bespoke_merged_post || menu_board_post.is_some();
         let together_live =
             (guest_together_post.is_some() || gpu_rendered_active) && !on_title_active && !other_merged_post;
         let together_holding = if together_live {
@@ -2465,6 +2525,8 @@ impl KiuUiState {
             merged(ScreenLayout::IdolToss)
         } else if together_live || together_holding {
             merged(ScreenLayout::Together)
+        } else if menu_board_post.is_some() {
+            merged(ScreenLayout::MenuBoard)
         } else if on_title_active {
             if self.bottom.menu_override {
                 ScreenLayout::LargeTop
@@ -2684,6 +2746,24 @@ impl KiuUiState {
             None
         };
 
+        let menu_board_present = if let Some(spec) =
+            menu_board_post.filter(|_| desired_layout == ScreenLayout::MenuBoard)
+        {
+            let modal = gpu_flags.on_menu_board_modal_gpu.load(Ordering::Relaxed);
+            self.menu_board_modal = modal;
+            let params = MenuBoardPresentParams {
+                bot_rect: spec.bot_rect,
+                chroma_mode: spec.chroma_key.shader_code(),
+                modal_dim: if modal { spec.modal_dim } else { 0.0 },
+            };
+            self.menu_board = Some(spec);
+            Some(params)
+        } else {
+            self.menu_board = None;
+            self.menu_board_modal = false;
+            None
+        };
+
         PostFrame {
             layout: desired_layout,
             layout_changed,
@@ -2700,6 +2780,7 @@ impl KiuUiState {
             together_state,
             idol_toss_state,
             continue_phase,
+            menu_board_present,
         }
     }
 
@@ -2743,6 +2824,20 @@ impl KiuUiState {
         }
         if self.layout == ScreenLayout::Continue {
             return touch_on_continue(win_w, win_h, top_width, integer, self.continue_phase, x, y);
+        }
+        if self.layout == ScreenLayout::MenuBoard {
+            return self.menu_board.as_deref().and_then(|spec| {
+                menu_board::touch_on_menu_board(
+                    win_w,
+                    win_h,
+                    top_width,
+                    integer,
+                    spec,
+                    self.menu_board_modal,
+                    x,
+                    y,
+                )
+            });
         }
         if self.layout == ScreenLayout::FileSelect && self.file_modal {
             let (_, bottom_vp) = zakuro_gpu::layout(win_w, win_h, self.layout, top_width, integer);
@@ -2915,6 +3010,7 @@ mod tests {
             ScreenLayout::MidstageProgress,
             ScreenLayout::Continue,
             ScreenLayout::Restart,
+            ScreenLayout::MenuBoard,
         ] {
             assert!((effective_top_width(w4x3, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
             assert!((effective_top_width(w16x10, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
@@ -4591,5 +4687,43 @@ mod tests {
                 "expected ({body}, {entry}) to be blocked from hover auto-click"
             );
         }
+    }
+
+    #[test]
+    fn menu_board_enters_for_poc_menus_emits_present_params_and_routes_touch() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        let flow = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        let menu = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x0820_0000, flow.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        mem.map(0x0821_0000, menu.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        let scene_p = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x00D6_3000, scene_p.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        let scene_obj_p = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x0822_0000, scene_obj_p.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        mem.write_bytes(kiu_bss(KIU_SCENE_MGR_GLOBAL), &0x0822_0000u32.to_le_bytes());
+        mem.write_bytes(0x0822_0000 + KIU_SCENE_MGR_FLOW_OFFSET, &0x0820_0000u32.to_le_bytes());
+        mem.write_bytes(0x0820_0000 + 0x0C, &0x0821_0000u32.to_le_bytes());
+
+        let flags = Flags::default();
+        for menu_id in [17u8, 16, 36] {
+            mem.write_bytes(0x0821_0000 + 0x72C, &(menu_id as u32).to_le_bytes());
+            let mut ui = KiuUiState::new();
+            let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+            assert_eq!(pre.menu_board_spec.as_ref().map(|b| b.menu_id), Some(menu_id));
+            assert!(pre.needs_frontend_gpu_sync(ScreenLayout::LargeTop, 0, &mut mem));
+            let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+            assert_eq!(post.layout, ScreenLayout::MenuBoard);
+            let params = post.menu_board_present.expect("menu_board_present");
+            let want_chroma = if menu_id == 17 { 3 } else { 1 }; // green for Options, magenta for Vault/Records
+            assert_eq!(params.chroma_mode, want_chroma);
+            assert_eq!(params.modal_dim, 0.0);
+            assert!(ui.is_menu_hover_frontend_safe());
+            // Bottom-left pinned Back button maps to native bottom coords.
+            assert!(ui.touch(1280, 720, FUSE_DECK_WIDTH, false, 72.0, 660.0).is_some());
+        }
+        aot_overrides::set_menu_board_tagging_active(false);
+        aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
     }
 }

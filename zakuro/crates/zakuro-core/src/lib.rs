@@ -371,6 +371,9 @@ pub struct System {
     pub(crate) shared_font_generated: bool,
     /// Active input device & bindings for Dolphin-style `dynamic_input_textures/`.
     pub(crate) dynamic_input_state: zakuro_gpu::pack::DynamicInputState,
+    /// Optional provider returning the current frame's immutable `CommandTagTable` snapshot
+    /// for in-band attachment to every `Gx::List` submitted while a `MenuBoard` is active.
+    pub menu_board_tag_snapshot: Option<fn() -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>>>,
 }
 
 /// UprisingNX diagnostics: whether a title drawing every other refresh does
@@ -516,6 +519,7 @@ impl System {
             prompt_backup: None,
             shared_font_generated: true,
             dynamic_input_state: zakuro_gpu::pack::DynamicInputState::default(),
+            menu_board_tag_snapshot: None,
         }
     }
 
@@ -1280,6 +1284,11 @@ impl System {
         self.queue_gx(Gx::SetIdolTossState { active, modal, reveal }, None);
     }
 
+    /// Queues a declarative `MenuBoardSpec` in-band on the GPU command stream.
+    pub fn set_menu_board(&mut self, spec: Option<std::sync::Arc<zakuro_gpu::MenuBoardSpec>>) {
+        self.queue_gx(Gx::SetMenuBoard(spec), None);
+    }
+
     pub fn set_framebuffer(
         &mut self,
         screen: u32,
@@ -1364,7 +1373,8 @@ impl System {
         if interrupt == Some(services::gsp::InterruptId::P3d) {
             self.p3d_submits.push_back((self.cpu.cycles, self.frames));
         }
-        self.queue_gx(Gx::List { paddr, size }, interrupt);
+        let tags = self.menu_board_tag_snapshot.and_then(|f| f());
+        self.queue_gx(Gx::List { paddr, size, tags }, interrupt);
     }
 
     /// makes guest memory hold what the host GPU drew over a range, before

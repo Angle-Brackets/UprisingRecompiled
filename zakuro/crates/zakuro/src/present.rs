@@ -315,6 +315,15 @@ impl Backend {
         }
     }
 
+    pub fn set_menu_board_state(&mut self, params: zakuro_gpu::MenuBoardPresentParams) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_menu_board_state(params),
+            Backend::Vulkan(presenter) => presenter.set_menu_board_state(params),
+            Backend::None => {}
+        }
+    }
+
     pub fn set_fmv_upscale(&mut self, scale: u8) {
         match self {
             #[cfg(not(target_os = "android"))]

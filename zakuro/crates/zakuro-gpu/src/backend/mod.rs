@@ -371,6 +371,9 @@ pub enum ScreenLayout {
     /// merged onto a single 16:9 screen: full-bleed top stage with screen-blended
     /// cauldron & roaring flames and top-right Intensity badge.
     Restart,
+    /// Generic, data-driven 16:9 single-screen menu board driven by `(model, node)`
+    /// command-buffer tags and declarative TOML rules (`MenuBoardSpec`).
+    MenuBoard,
 }
 
 /// how the screens' pixels are drawn when scaled to the window.
@@ -425,7 +428,8 @@ impl ScreenLayout {
             | ScreenLayout::IdolToss
             | ScreenLayout::MidstageProgress
             | ScreenLayout::Continue
-            | ScreenLayout::Restart => (FUSE_DECK_WIDTH, 240.0),
+            | ScreenLayout::Restart
+            | ScreenLayout::MenuBoard => (FUSE_DECK_WIDTH, 240.0),
         }
     }
 }
@@ -517,6 +521,7 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
             | ScreenLayout::MidstageProgress
             | ScreenLayout::Continue
             | ScreenLayout::Restart
+            | ScreenLayout::MenuBoard
     ) {
         let stage = Viewport {
             x: offset_x,
@@ -590,7 +595,8 @@ pub fn layout(window_width: u32, window_height: u32, arrangement: ScreenLayout, 
         | ScreenLayout::IdolToss
         | ScreenLayout::MidstageProgress
         | ScreenLayout::Continue
-        | ScreenLayout::Restart => unreachable!(),
+        | ScreenLayout::Restart
+        | ScreenLayout::MenuBoard => unreachable!(),
     };
     (top, bottom)
 }
@@ -1050,6 +1056,9 @@ pub trait Presenter {
     /// `1` = Phase B main choice menu, `2` = Phase C recovered loot list).
     fn set_continue_state(&mut self, _phase: u8) {}
 
+    /// live presenter parameters for generic `ScreenLayout::MenuBoard`.
+    fn set_menu_board_state(&mut self, _params: crate::MenuBoardPresentParams) {}
+
     /// fraction (`0.80..=1.0`) of the window/swapchain used for the active
     /// display area, centering it inside black overscan borders on TVs.
     fn set_safe_area(&mut self, _factor: f32) {}
@@ -1297,6 +1306,7 @@ mod tests {
             ScreenLayout::MidstageProgress,
             ScreenLayout::Continue,
             ScreenLayout::Restart,
+            ScreenLayout::MenuBoard,
         ];
         for arrangement in merged {
             // Off / Anaglyph / Interlaced: single centered viewport, left eye only

@@ -1085,6 +1085,8 @@ impl Running {
         let mut kiu_save_tracker = recomp_ach::KiuSaveTracker::new();
         #[cfg(not(target_os = "horizon"))]
         if is_kiu {
+            system.menu_board_tag_snapshot =
+                Some(kiu_common::aot_overrides::snapshot_frame_command_tags);
             kiu_save_tracker.seed_existing_slots(&system.services.fs.user_dir, system.kernel.program_id);
         }
         #[cfg(not(target_os = "horizon"))]
@@ -5985,10 +5987,46 @@ impl App {
                     self.apply_layout();
                 }
                 #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                KeyCode::F9
+                    if self.modifiers.shift_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                        && !self.modifiers.super_key()
+                        && !keyboard_open
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
+                {
+                    match kiu_common::menu_board::reload_from_disk() {
+                        Ok(count) => {
+                            let msg = format!("[DEV] Reloaded {count} MenuBoard specs");
+                            log::info!("{msg}");
+                            self.menus.toast = Some((msg, Instant::now()));
+                        }
+                        Err(err) => {
+                            let msg = format!("[DEV] MenuBoard reload failed: {err}");
+                            log::warn!("{msg}");
+                            self.menus.toast = Some((msg, Instant::now()));
+                        }
+                    }
+                }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
                 KeyCode::F10 if no_mods && !keyboard_open && self.settings.layout.other_screen() != self.settings.layout => {
                     self.settings.layout = self.settings.layout.other_screen();
                     self.settings.save();
                     self.apply_layout();
+                }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                KeyCode::F10
+                    if self.modifiers.shift_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                        && !self.modifiers.super_key()
+                        && !keyboard_open
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
+                {
+                    kiu_common::aot_overrides::arm_menu_board_tag_dump();
+                    let msg = "[DEV] Armed MenuBoard tag dump for next frame";
+                    log::info!("{msg}");
+                    self.menus.toast = Some((msg.to_owned(), Instant::now()));
                 }
                 KeyCode::F11 if no_mods => {
                     self.toggle_fullscreen();
@@ -9285,6 +9323,7 @@ impl App {
                         pre.idol_toss_modal,
                         pre.idol_toss_reveal,
                     );
+                    game.system.set_menu_board(pre.menu_board_spec.clone());
                     if pre.reset_interpolation {
                         game.system.reset_interpolation();
                     }
@@ -9293,6 +9332,10 @@ impl App {
                     if game.is_kiu {
                         game.system.set_together_state(false, false, 0, false);
                         game.system.set_idol_toss_state(false, false, false);
+                        game.system.set_menu_board(None);
+                        kiu_common::aot_overrides::disarm_menu_board_tag_dump();
+                        kiu_common::aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
+                        kiu_common::aot_overrides::set_menu_board_tagging_active(false);
                         // Non-Auto screen layouts (TopOnly, LargeTop, SideBySide, Stacked, BottomOnly)
                         // and physical dual-screen mode do not run merged 16:9 hub presenters, so
                         // bypass KIU merged-menu vertex warps and chroma-key canvas rewrites.
@@ -9314,7 +9357,7 @@ impl App {
             None => (0, false, None),
         };
 
-        let kiu_paused = kiu_pre.is_some_and(|pre| pre.on_pause);
+        let kiu_paused = kiu_pre.as_ref().is_some_and(|pre| pre.on_pause);
         if kiu_paused {
             self.keyboard.clear_game();
             self.gamepads.clear_kiu_game();
@@ -9396,6 +9439,7 @@ impl App {
                             | zakuro_gpu::ScreenLayout::IdolToss
                             | zakuro_gpu::ScreenLayout::Continue
                             | zakuro_gpu::ScreenLayout::Restart
+                            | zakuro_gpu::ScreenLayout::MenuBoard
                     )
                 {
                     game.detected_stage = None;
@@ -9620,7 +9664,7 @@ impl App {
                     on_foot,
                 ),
             };
-            if kiu_pre.is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
+            if kiu_pre.as_ref().is_some_and(|pre| pre.on_title) && (!input.buttons.is_empty() || self.mouse_down) {
                 input.buttons |= PadState::A;
             }
             game.frame += 1;
@@ -9629,7 +9673,7 @@ impl App {
             }
             // Simultaneous gamepad (right-stick + gyro) AND mouse/trackpad aiming for KIU:
             // both sources contribute to the same MLK1/MAM1 mailbox write on every battle frame.
-            if is_kiu && game.replay.is_none() && kiu_pre.is_none_or(|pre| pre.in_battle) {
+            if is_kiu && game.replay.is_none() && kiu_pre.as_ref().is_none_or(|pre| pre.in_battle) {
                 // Consume the 3DS Circle Pad Pro C-stick in battle so KIU's
                 // left-handed Circle Pad Pro handler never moves Pit on right-stick input,
                 // while keeping right-stick C-stick free for Idol/Weapon orbit in menus.
@@ -9702,7 +9746,7 @@ impl App {
                     || kb_contrib.is_some()
                     || touch_out.aim.is_some()
                     || game.out_of_play <= IN_PLAY_QUIET
-                    || kiu_pre.is_some_and(|pre| pre.in_battle));
+                    || kiu_pre.as_ref().is_some_and(|pre| pre.in_battle));
             if is_kiu && (pad_contrib.is_some() || kb_contrib.is_some() || touch_out.aim.is_some()) {
                 // R (Z-target / level camera) and Y (reticle center) are driven through the
                 // host mailbox so native KIU button handlers do not fight them.
@@ -9839,8 +9883,7 @@ impl App {
                             input.touch = gyro_touch;
                         }
                         let eligible = self.focused && !self.paused && !game.kiu.pause_hidden;
-                        let frontend_safe =
-                            kiu_common::menu_hover_frontend_safe(game.kiu.layout, game.kiu.on_title);
+                        let frontend_safe = game.kiu.is_menu_hover_frontend_safe();
                         game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] =
                             self.menu_hover.mailbox_word(eligible, tap, frontend_safe);
                     }
@@ -9862,8 +9905,7 @@ impl App {
                         && self.focused
                         && !self.paused
                         && !game.kiu.pause_hidden;
-                    let frontend_safe =
-                        kiu_common::menu_hover_frontend_safe(game.kiu.layout, game.kiu.on_title);
+                    let frontend_safe = game.kiu.is_menu_hover_frontend_safe();
                     let clicking = self.mouse_down || input.touch.is_some();
                     game.system.memory.host_mailbox[kiu_common::MAILBOX_MENU_HOVER_WORD] =
                         self.menu_hover.mailbox_word(eligible, clicking, frontend_safe);
@@ -10100,6 +10142,7 @@ impl App {
                     // receive the exact layout and sub-state rasterized into Frame N.
                     game.system.gpu.wait_idle();
                 }
+                let pre_res_battle = pre.res_battle;
                 let flags = game.system.gpu.flags();
                 let post = game.kiu.post_frame(
                     &flags,
@@ -10148,6 +10191,9 @@ impl App {
                     if let Some(phase) = post.continue_phase {
                         backend.set_continue_state(phase);
                     }
+                    if let Some(params) = post.menu_board_present {
+                        backend.set_menu_board_state(params);
+                    }
                     if post.layout_changed {
                         let target_layout = match self.android_secondary_active {
                             Some(Screen::Bottom) => zakuro_gpu::ScreenLayout::TopOnly,
@@ -10165,6 +10211,17 @@ impl App {
                     self.menu_hover.on_non_mouse_nav();
                     kiu_common::aot_overrides::reset_menu_hover_override_state();
                 }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                if let Some(lines) = kiu_common::aot_overrides::take_menu_board_tag_dump() {
+                    log::info!("kiu: MenuBoard tag dump ({} spans):", lines.len());
+                    for line in &lines {
+                        log::info!("  {line}");
+                    }
+                    self.menus.toast = Some((
+                        format!("[DEV] Dumped {} MenuBoard draw tags to log", lines.len()),
+                        Instant::now(),
+                    ));
+                }
                 // Allow both TopOnly and LargeTop during active battle so toggling the
                 // bottom screen (F2) or playing sections/practice with bottom-screen UI
                 // never drops interpolation back to 30 fps. Also give `out_of_play`
@@ -10177,7 +10234,7 @@ impl App {
                     now_native_60,
                 ) && !mp_throttled;
                 let effective_smooth = interp_allowed
-                    && pre.res_battle
+                    && pre_res_battle
                     && game.kiu.out_of_play <= 8
                     && !post.on_pause
                     && (matches!(

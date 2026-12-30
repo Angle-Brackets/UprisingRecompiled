@@ -57,6 +57,7 @@ layout(push_constant) uniform HubCrop {
     float pad1;
     int layout_kind;
     int mode;
+    vec4 bot_rect;
 } crop;
 
 vec3 sample_top(vec2 local_uv, vec2 local_duv) {
@@ -650,6 +651,98 @@ void main() {
             col = mix(col, b_col, ba);
         }
 
+        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    if (crop.layout_kind == 11) {
+        // MenuBoard (generic declarative 16:9 single-screen menu board):
+        //   crop.pad0     = chroma mode (0=opaque rect, 1=magenta, 2=cyan, 3=green, 4=blue)
+        //   crop.pad1     = modal top-screen dimming (0.0..1.0)
+        //   crop.bot_rect = placement rectangle (x, y, w, h) inside 426.66666 x 240.0
+        vec3 col = sample_top(uv, duv);
+        float dim = clamp(crop.pad1, 0.0, 1.0);
+        col *= (1.0 - dim);
+
+        vec2 b_min = crop.bot_rect.xy;
+        vec2 b_size = max(crop.bot_rect.zw, vec2(1.0));
+        vec2 b_max = b_min + b_size;
+        if (p.x >= b_min.x && p.x <= b_max.x && p.y >= b_min.y && p.y <= b_max.y) {
+            vec2 local_uv = (p - b_min) / b_size;
+            vec2 local_duv = dp / b_size;
+            int cmode = int(floor(crop.pad0 + 0.5));
+            if (cmode == 0) {
+                col = sample_bot(local_uv, local_duv);
+            } else {
+                const vec2 probes[8] = vec2[8](
+                    vec2(318.0 / 320.0, 2.0 / 240.0),
+                    vec2(2.0 / 320.0, 2.0 / 240.0),
+                    vec2(318.0 / 320.0, 238.0 / 240.0),
+                    vec2(72.0 / 320.0, 236.0 / 240.0),
+                    vec2(160.0 / 320.0, 2.0 / 240.0),
+                    vec2(160.0 / 320.0, 238.0 / 240.0),
+                    vec2(2.0 / 320.0, 120.0 / 240.0),
+                    vec2(318.0 / 320.0, 120.0 / 240.0)
+                );
+                vec3 ref_bg = vec3(0.0);
+                float ref_amt = 0.0;
+                for (int i = 0; i < 8; i++) {
+                    vec3 cand = sample_bot_fast(probes[i]);
+                    float amt = 0.0;
+                    if (cmode == 1) {
+                        amt = min(cand.r, cand.b) - cand.g;
+                    } else if (cmode == 2) {
+                        amt = min(cand.g, cand.b) - cand.r;
+                    } else if (cmode == 3) {
+                        amt = cand.g - max(cand.r, cand.b);
+                    } else {
+                        amt = cand.b - max(cand.r, cand.g);
+                    }
+                    if (amt > ref_amt) {
+                        ref_bg = cand;
+                        ref_amt = amt;
+                    }
+                }
+                if (ref_amt > 0.04) {
+                    vec3 b_col = sample_bot(local_uv, local_duv);
+                    vec3 key_rgb = vec3(1.0, 0.0, 1.0);
+                    if (cmode == 2) {
+                        key_rgb = vec3(0.0, 1.0, 1.0);
+                    } else if (cmode == 3) {
+                        key_rgb = vec3(0.0, 1.0, 0.0);
+                    } else if (cmode == 4) {
+                        key_rgb = vec3(0.0, 0.0, 1.0);
+                    }
+                    vec3 cn = clamp((b_col - ref_bg) / ref_amt + key_rgb, 0.0, 1.0);
+                    float raw_key = 0.0;
+                    if (cmode == 1) {
+                        raw_key = min(cn.r, cn.b) - cn.g - 1.8 * abs(cn.r - cn.b);
+                    } else if (cmode == 2) {
+                        raw_key = min(cn.g, cn.b) - cn.r - 1.2 * abs(cn.g - cn.b);
+                    } else if (cmode == 3) {
+                        raw_key = cn.g - max(cn.r, cn.b);
+                    } else {
+                        raw_key = cn.b - max(1.45 * cn.r, 1.65 * cn.g);
+                    }
+                    float bg_amt = clamp((raw_key - 0.01) / 0.99, 0.0, 1.0);
+                    float ref_clamped = clamp(ref_amt, 0.0, 1.0);
+                    float fg_a = (1.0 - bg_amt) * ref_clamped;
+                    vec3 fg_unpremul = clamp(cn - bg_amt * key_rgb, 0.0, 1.0);
+                    if (bg_amt > 0.01) {
+                        if (cmode == 1) {
+                            float sp = max(min(fg_unpremul.r, fg_unpremul.b) - fg_unpremul.g, 0.0);
+                            fg_unpremul.r -= sp * 0.65;
+                            fg_unpremul.b -= sp * 0.65;
+                        } else if (cmode == 3) {
+                            float sp = max(fg_unpremul.g - max(fg_unpremul.r, fg_unpremul.b), 0.0);
+                            fg_unpremul.g -= sp;
+                        }
+                    }
+                    vec3 premul_fg = clamp(fg_unpremul, 0.0, 1.0) * ref_clamped;
+                    col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
+                }
+            }
+        }
         colour = vec4(clamp(col, 0.0, 1.0), 1.0);
         return;
     }

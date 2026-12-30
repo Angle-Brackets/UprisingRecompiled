@@ -30,7 +30,7 @@ use crate::GuestMemory;
 
 /// what the GPU is asked to do, in the order it is asked.
 pub(crate) enum Gx {
-    List { paddr: u32, size: u32 },
+    List { paddr: u32, size: u32, tags: Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> },
     Fill { start: u32, end: u32, value: u32, width: u32 },
     Display { input: u32, output: u32, input_dimensions: u32, output_dimensions: u32, flags: u32 },
     Copy { input: u32, output: u32, size: u32, input_gap: u32, output_gap: u32 },
@@ -39,6 +39,7 @@ pub(crate) enum Gx {
     Register { offset: u32, value: u32 },
     SetTogetherState { menu_active: bool, hud_active: bool, sub: u8, dialog_active: bool },
     SetIdolTossState { active: bool, modal: bool, reveal: bool },
+    SetMenuBoard(Option<std::sync::Arc<zakuro_gpu::MenuBoardSpec>>),
     EndFrame,
 }
 
@@ -56,6 +57,7 @@ impl Gx {
             Gx::Dma { .. } => 7,
             Gx::SetTogetherState { .. } => 8,
             Gx::SetIdolTossState { .. } => 9,
+            Gx::SetMenuBoard(_) => 10,
         }
     }
 }
@@ -112,7 +114,9 @@ pub(crate) fn execute(gpu: &mut Gpu, job: Job) -> Option<InterruptId> {
 
 fn execute_job(gpu: &mut Gpu, gx: Gx, guest: &mut GuestMemory<'_>, renderer: &mut dyn Renderer) {
     match gx {
-        Gx::List { paddr, size } => gpu.process_command_list(guest, renderer, paddr, size),
+        Gx::List { paddr, size, tags } => {
+            gpu.process_command_list_tagged(guest, renderer, paddr, size, tags.as_ref())
+        }
         Gx::Fill { start, end, value, width } => gpu.memory_fill(guest, start, end, value, width),
         Gx::Display { input, output, input_dimensions, output_dimensions, flags } => {
             gpu.display_transfer(guest, input, output, input_dimensions, output_dimensions, flags)
@@ -146,6 +150,7 @@ fn execute_job(gpu: &mut Gpu, gx: Gx, guest: &mut GuestMemory<'_>, renderer: &mu
         Gx::SetIdolTossState { active, modal, reveal } => {
             gpu.set_idol_toss_state(active, modal, reveal)
         }
+        Gx::SetMenuBoard(spec) => gpu.set_menu_board(spec),
         Gx::EndFrame => renderer.end_frame(),
     }
 }

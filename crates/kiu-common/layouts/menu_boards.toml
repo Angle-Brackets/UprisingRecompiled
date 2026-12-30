@@ -1,0 +1,171 @@
+# Declarative, region-independent 16:9 single-screen MenuBoard specs for
+# Kid Icarus: Uprising submenus (`ScreenLayout::MenuBoard`).
+#
+# Coordinates:
+# - Canvas: logical 426.66666 x 240.0 (16:9).
+# - Native Top screen: 400.0 x 240.0; Native Bottom screen: 320.0 x 240.0.
+# - Hot-reload in dev builds with Shift+F9; dump live (model, node, mat, text)
+#   command-buffer tags for the active frame with Shift+F10.
+#
+# Rules match in declaration order (`first match wins`). Untouched models keep
+# their native draw behavior (`Keep`). Bottom buffers are cleared with
+# `chroma_key` once per frame so painter's-order clip masks (`paint_chroma`)
+# and hidden backdrops (`hide`) expose the live 3D top screen cleanly.
+
+# ---------------------------------------------------------------------------
+# MenuID 17 — Options Hub (170.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 17
+name = "Options"
+# Options Hub is purple/magenta-themed; green chroma key avoids spilling onto purple flip-cards.
+chroma_key = "green"
+# Full 16:9 canvas so Back can sit in the bottom-left corner without clipping
+# while centered cards use scale_x = 0.75 for crisp 4:3 square pixels.
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+blocked_hover_bodies = ["music", "se", "voice", "*barhandle*"]
+
+# Keep the Options chrome & footer untouched on Top, while moving swappable 3D
+# previews (`MenOptionTopUp0001..0004`) to the left showcase column.
+[[boards.rules]]
+screen = "top"
+model = "MenOptionTopUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionTopUp000*"
+action = { type = "transform", scale_x = 0.64, scale_y = 0.64, offset_x = -112.0, offset_y = 16.0, pivot = { kind = "center" } }
+
+# Hide the flat bottom backdrop so the live top-screen Options scene shows behind the cards.
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionTopBt0000"
+action = { type = "hide" }
+
+# Pin Back button into the bottom-left corner of the 16:9 canvas (square 1:1 pixels).
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionTopBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Place the 3 flip-cards, labels, and cursor cleanly in the right column at exact 1:1 square
+# pixels (`0.54 * 4/3 / 0.72 = 1.0`), clear of both the right edge and bottom footer wave.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 50.0, offset_y = -24.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 16 — Vault Hub (160.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 16
+name = "Vault"
+chroma_key = "magenta"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+blocked_hover_bodies = ["icon"]
+
+# Keep Vault top chrome (`0000`, `0005`) untouched; shift swappable preview icons left beneath "VAULT".
+[[boards.rules]]
+screen = "top"
+model = "MenCollectionTopUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenCollectionTopUp0005"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenCollectionTopUp*"
+action = { type = "transform", scale_x = 0.82, scale_y = 0.82, offset_x = -114.0, offset_y = 14.0, pivot = { kind = "center" } }
+
+# Hide the flat Vault bottom backdrop model.
+[[boards.rules]]
+screen = "bottom"
+model = "MenCmnBg0000"
+action = { type = "hide" }
+
+# Pin Back button into the bottom-left corner of the 16:9 canvas (square 1:1 pixels).
+[[boards.rules]]
+screen = "bottom"
+model = "CmnBack0000"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Place the 7 Vault tiles, labels, and cursor cleanly in the right column at exact 1:1 square
+# pixels (`0.54 * 4/3 / 0.72 = 1.0`), clear of the quill feather and footer wave/text.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 58.0, offset_y = -26.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 36 — Records (360.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 36
+name = "Records"
+chroma_key = "magenta"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+blocked_hover_bodies = ["icon"]
+
+# Keep Vault/Records top chrome untouched; shift swappable Records preview icon left.
+[[boards.rules]]
+screen = "top"
+model = "MenCollectionTopUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenCollectionTopUp0005"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenCollectionTopUp*"
+action = { type = "transform", scale_x = 0.82, scale_y = 0.82, offset_x = -114.0, offset_y = 14.0, pivot = { kind = "center" } }
+
+# Hide the full Records bottom backdrop (`MenColRecordBt0001`) and full-width color bars (`MenColRecordBt0000`)
+# so the live top-screen Records header and animated notebook/pen icon shine cleanly on the left.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColRecordBt0001"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenColRecordBt0000"
+action = { type = "hide" }
+
+# Repaint painter's-order scroll clip masks (`mask_U` y<=5.7, `mask_B` y>=207.1)
+# with the board's chroma key transformed in 1:1 lockstep with the Records list rows
+# so scrolled rows vanish cleanly above the footer wave without touching Back.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColRecordBt0005"
+node = "mask_*"
+action = { type = "paint_chroma", scale_x = 0.57, scale_y = 0.76, offset_x = 67.0, offset_y = -20.0, pivot = { kind = "center" } }
+
+# Pin Back button into the bottom-left corner of the 16:9 canvas (square 1:1 pixels).
+[[boards.rules]]
+screen = "bottom"
+model = "CmnBack0000"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [8.0, 208.0, 48.0, 240.0] }
+
+# Place Records list rows, scrollbar, arrows, and text in the right column at exact 1:1 square
+# pixels (`0.57 * 4/3 / 0.76 = 1.0`), lifted cleanly above the black footer wave and text.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.57, scale_y = 0.76, offset_x = 67.0, offset_y = -20.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }

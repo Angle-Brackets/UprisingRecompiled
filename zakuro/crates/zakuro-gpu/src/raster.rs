@@ -1776,6 +1776,16 @@ pub(crate) struct Portraits {
     pub(crate) idol_toss_active: bool,
     /// whether the Midstage Progress loading screen is active (blocks battle HUD culling).
     pub(crate) midstage_active: bool,
+    /// Active declarative `MenuBoardSpec` (set in-band via `Gx::SetMenuBoard`).
+    pub(crate) menu_board: Option<std::sync::Arc<crate::MenuBoardSpec>>,
+    /// Per-list command-buffer tag table active during `run_command_list`.
+    pub(crate) active_tag_table: Option<std::sync::Arc<crate::CommandTagTable>>,
+    /// Tag resolved for the current PICA draw command.
+    pub(crate) active_draw_tag: Option<crate::DrawTag>,
+    /// Whether the bottom chroma-key clear has been painted for the current `MenuBoard` pass.
+    pub(crate) menu_board_bot_painted: bool,
+    /// Whether a non-parked `ModalLatch` draw was seen in the current `MenuBoard` bottom pass.
+    pub(crate) menu_board_modal_seen: bool,
     /// whether a Play Coin modal is open on Idol Toss (guest flag).
     pub(crate) idol_toss_modal: bool,
     /// whether the 3D Idol Reveal phase is active on Idol Toss (guest flag).
@@ -2556,6 +2566,7 @@ pub(crate) fn is_capturing_title(portraits: &Portraits) -> bool {
         && !portraits.file_active
         && !portraits.weapon_active
         && !portraits.midstage_active
+        && portraits.menu_board.is_none()
 }
 
 /// Kid Icarus Uprising's real-time title screen sky layer on the top screen
@@ -5664,6 +5675,305 @@ fn adjust_idol_toss_top(
         set_wide_top(v, 164.0 + (sx - 38.0) * 0.78, 8.0 + (sy - 180.0) * 0.78);
     }
     Some(shaded)
+}
+
+/// Evaluates the active declarative `MenuBoardSpec` for a single Top or Bottom draw.
+///
+/// Returns:
+/// - `None`: let the caller continue with normal rasterization (`Vertices::Raw` stays fast).
+/// - `Some(None)`: `Vertices::Raw` needs CPU shading so vertex transforms/bbox/chroma mask can run.
+/// - `Some(Some(n))`: draw was handled (hidden, chroma-masked, or transformed & rasterized).
+fn apply_menu_board_draw<M: GpuMemory>(
+    registers: &[u32],
+    memory: &mut M,
+    resources: &mut Resources,
+    vertices: Vertices<'_>,
+    screen: crate::BoardScreen,
+) -> Option<Option<u32>> {
+    use crate::{BoardScreen, ChromaKey, NodeAction, PivotKind};
+
+    let spec = resources.portraits.menu_board.clone()?;
+    if screen == BoardScreen::Top
+        && !(read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
+            && read_float24(registers, REG_VIEWPORT_HEIGHT) == 200.0)
+    {
+        return None;
+    }
+    let is_bottom_vp = screen == BoardScreen::Bottom
+        && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
+        && read_float24(registers, REG_VIEWPORT_HEIGHT) == 160.0;
+    if screen == BoardScreen::Bottom && !is_bottom_vp {
+        return None;
+    }
+
+    let textured = (registers[REG_TEXTURE_CONFIG] & 1) != 0;
+    let tag = resources.portraits.active_draw_tag;
+    let modal_seen = resources.portraits.menu_board_modal_seen;
+    let tag_table_arc = resources.portraits.active_tag_table.clone();
+    let tag_table = tag_table_arc.as_deref();
+
+    // Check untextured fade quads in shaded space so full-screen transitions always pass through.
+    let maybe_fade = !textured && vertices.len() <= 6;
+    let matched_rule = spec
+        .rules
+        .iter()
+        .find(|r| r.matches_tag(screen, tag, modal_seen, tag_table));
+    let has_bbox_rule = spec
+        .rules
+        .iter()
+        .any(|r| r.native_bbox.is_some() && r.matches_tag(screen, tag, modal_seen, tag_table));
+
+    let is_explicit_hide = tag.is_some()
+        && !has_bbox_rule
+        && matches!(matched_rule.map(|r| &r.action), Some(NodeAction::Hide));
+    let needs_shaded = if has_bbox_rule {
+        true
+    } else if let Some(rule) = matched_rule {
+        match rule.action {
+            NodeAction::Keep => false,
+            NodeAction::Hide => maybe_fade && !is_explicit_hide,
+            NodeAction::PaintChroma { .. } | NodeAction::Transform { .. } | NodeAction::ModalLatch => true,
+        }
+    } else {
+        screen == BoardScreen::Bottom && modal_seen
+    };
+
+    #[cfg(feature = "vulkan")]
+    if needs_shaded && matches!(vertices, Vertices::Raw { .. }) {
+        return Some(None);
+    }
+
+    if screen == BoardScreen::Bottom
+        && !resources.portraits.menu_board_bot_painted
+        && spec.chroma_key != ChromaKey::None
+    {
+        resources.portraits.menu_board_bot_painted = true;
+        resources.portraits.menu_board_modal_seen = false;
+        let [r, g, b] = spec.chroma_key.as_rgb();
+        let mut cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
+            clip: [x, y, 0.0, 1.0],
+            color: [r, g, b, 1.0],
+            quaternion: [0.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        });
+        let _ = rasterize_solid_mask(registers, memory, resources, &mut cover, spec.chroma_key.as_abgr());
+    }
+
+    if is_explicit_hide {
+        return Some(Some(0));
+    }
+    if !needs_shaded {
+        return None;
+    }
+    let mut shaded = shaded_in_order(registers, vertices)?;
+    if shaded.is_empty()
+        || shaded.iter().any(|v| {
+            !v.clip[0].is_finite()
+                || !v.clip[1].is_finite()
+                || !v.clip[3].is_finite()
+                || v.clip[3] <= 1e-4
+        })
+    {
+        return None;
+    }
+
+    let (scr_w, scr_h) = match screen {
+        BoardScreen::Top => (400.0_f32, 240.0_f32),
+        BoardScreen::Bottom => (320.0_f32, 240.0_f32),
+    };
+    let to_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * scr_h;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * scr_w;
+        [scr_w - by, scr_h - bx]
+    };
+    let set_xy = |v: &mut Vertex, nx: f32, ny: f32| {
+        let w = v.clip[3];
+        v.clip[0] = ((scr_h - ny) / (scr_h * 0.5) - 1.0) * w;
+        v.clip[1] = ((scr_w - nx) / (scr_w * 0.5) - 1.0) * w;
+    };
+
+    let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for v in &shaded {
+        let [sx, sy] = to_xy(v);
+        left = left.min(sx);
+        upper = upper.min(sy);
+        right = right.max(sx);
+        lower = lower.max(sy);
+    }
+    let draw_bbox = [left, upper, right, lower];
+
+    let rule = spec
+        .rules
+        .iter()
+        .find(|r| r.matches_tag(screen, tag, modal_seen, tag_table) && r.bbox_overlaps(draw_bbox));
+
+    // Preserve full-screen untextured fade quads unless the bbox-matched tagged rule explicitly hides them.
+    let explicit_hide_matched = tag.is_some() && matches!(rule.map(|r| &r.action), Some(NodeAction::Hide));
+    if maybe_fade
+        && !explicit_hide_matched
+        && (right - left) >= (scr_w - 20.0)
+        && (lower - upper) >= (scr_h - 20.0)
+    {
+        return None;
+    }
+
+    let remap_modal = |regs: &mut [u32], verts: &mut [Vertex]| {
+        regs[REG_DEPTH_COLOR_MASK] &= !1;
+        let [bx, by, bw, bh] = spec.bot_rect;
+        let [mx, my, mw, mh] = spec.modal_rect;
+        let bw = bw.max(1.0);
+        let bh = bh.max(1.0);
+        let dst_x0 = (mx - bx) / bw * 320.0;
+        let dst_y0 = (my - by) / bh * 240.0;
+        let dst_w = mw / bw * 320.0;
+        let dst_h = mh / bh * 240.0;
+        let sx = dst_w / 320.0;
+        let sy = dst_h / 240.0;
+        for v in verts.iter_mut() {
+            let [px, py] = to_xy(v);
+            set_xy(v, dst_x0 + px * sx, dst_y0 + py * sy);
+        }
+    };
+
+    if let Some(rule) = rule {
+        match rule.action {
+            NodeAction::Keep => {
+                if screen == BoardScreen::Bottom && modal_seen {
+                    let mut regs_buf = copy_regs(registers);
+                    let regs = &mut regs_buf[..registers.len()];
+                    remap_modal(regs, &mut shaded);
+                    resources.portraits.adding = true;
+                    let res = rasterize(regs, memory, resources, Vertices::Shaded(&shaded));
+                    resources.portraits.adding = false;
+                    return Some(res);
+                }
+                return None;
+            }
+            NodeAction::Hide => return Some(Some(0)),
+            NodeAction::PaintChroma {
+                scale_x,
+                scale_y,
+                offset_x,
+                offset_y,
+                pivot,
+            } => {
+                if scale_x != 1.0 || scale_y != 1.0 || offset_x != 0.0 || offset_y != 0.0 {
+                    let (px, py) = match pivot {
+                        PivotKind::Center => (scr_w * 0.5, scr_h * 0.5),
+                        PivotKind::Origin => (0.0, 0.0),
+                        PivotKind::Custom { x, y } => (x, y),
+                    };
+                    for v in &mut shaded {
+                        let [x, y] = to_xy(v);
+                        let nx = px + (x - px) * scale_x + offset_x;
+                        let ny = py + (y - py) * scale_y + offset_y;
+                        set_xy(v, nx, ny);
+                    }
+                }
+                let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+                let mut tris = if topology == 1 || topology == 2 {
+                    let mut out = Vec::with_capacity(shaded.len().saturating_sub(2) * 3);
+                    for (a, b, c) in assemble(topology, shaded.len()) {
+                        out.push(shaded[a]);
+                        out.push(shaded[b]);
+                        out.push(shaded[c]);
+                    }
+                    out
+                } else {
+                    shaded
+                };
+                if tris.is_empty() {
+                    return Some(Some(0));
+                }
+                let res = rasterize_solid_mask(registers, memory, resources, &mut tris, spec.chroma_key.as_abgr());
+                return Some(res);
+            }
+            NodeAction::ModalLatch => {
+                if screen != BoardScreen::Bottom {
+                    return None;
+                }
+                if right <= 0.0 || left >= scr_w || lower <= 0.0 || upper >= scr_h {
+                    return Some(Some(0));
+                }
+                resources.portraits.menu_board_modal_seen = true;
+                let mut regs_buf = copy_regs(registers);
+                let regs = &mut regs_buf[..registers.len()];
+                remap_modal(regs, &mut shaded);
+                resources.portraits.adding = true;
+                let res = rasterize(regs, memory, resources, Vertices::Shaded(&shaded));
+                resources.portraits.adding = false;
+                return Some(res);
+            }
+            NodeAction::Transform {
+                scale_x,
+                scale_y,
+                offset_x,
+                offset_y,
+                pivot,
+                clip_rect,
+                ..
+            } => {
+                let (px, py) = match pivot {
+                    PivotKind::Center => (scr_w * 0.5, scr_h * 0.5),
+                    PivotKind::Origin => (0.0, 0.0),
+                    PivotKind::Custom { x, y } => (x, y),
+                };
+                for v in &mut shaded {
+                    let [x, y] = to_xy(v);
+                    let nx = px + (x - px) * scale_x + offset_x;
+                    let ny = py + (y - py) * scale_y + offset_y;
+                    set_xy(v, nx, ny);
+                }
+                if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
+                    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+                    if topology != 3 {
+                        let mut kept = Vec::with_capacity(shaded.len());
+                        for (a, b, c) in assemble(topology, shaded.len()) {
+                            let pa = to_xy(&shaded[a]);
+                            let pb = to_xy(&shaded[b]);
+                            let pc = to_xy(&shaded[c]);
+                            let min_x = pa[0].min(pb[0]).min(pc[0]);
+                            let max_x = pa[0].max(pb[0]).max(pc[0]);
+                            let min_y = pa[1].min(pb[1]).min(pc[1]);
+                            let max_y = pa[1].max(pb[1]).max(pc[1]);
+                            if max_x >= cx0 && min_x <= cx1 && max_y >= cy0 && min_y <= cy1 {
+                                kept.push(shaded[a]);
+                                kept.push(shaded[b]);
+                                kept.push(shaded[c]);
+                            }
+                        }
+                        if kept.is_empty() {
+                            return Some(Some(0));
+                        }
+                        let mut regs_buf = copy_regs(registers);
+                        let regs = &mut regs_buf[..registers.len()];
+                        regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+                        resources.portraits.adding = true;
+                        let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
+                        resources.portraits.adding = false;
+                        return Some(res);
+                    }
+                }
+                resources.portraits.adding = true;
+                let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+                resources.portraits.adding = false;
+                return Some(res);
+            }
+        }
+    }
+
+    if screen == BoardScreen::Bottom && modal_seen {
+        let mut regs_buf = copy_regs(registers);
+        let regs = &mut regs_buf[..registers.len()];
+        remap_modal(regs, &mut shaded);
+        resources.portraits.adding = true;
+        let res = rasterize(regs, memory, resources, Vertices::Shaded(&shaded));
+        resources.portraits.adding = false;
+        return Some(res);
+    }
+
+    None
 }
 
 fn draw_idol_toss_bot<M: GpuMemory>(
@@ -9628,6 +9938,7 @@ fn can_cull_top_battle_hud(portraits: &Portraits) -> bool {
         && !portraits.file_active
         && !portraits.weapon_active
         && !portraits.midstage_active
+        && portraits.menu_board.is_none()
 }
 
 /// Fast register-only pre-filter for KIU's 3DS top-right battery indicator drawn
@@ -13859,6 +14170,7 @@ fn looks_at_vertices(registers: &[u32], portraits: &Portraits) -> bool {
             || portraits.profile_active
             || portraits.idol_toss_active
             || portraits.weapon_active
+            || portraits.menu_board.is_some()
             || together_menu_live(portraits)
             || is_subtitle(registers)
     } else {
@@ -13981,6 +14293,7 @@ pub fn draw<M: GpuMemory>(
         && !resources.portraits.profile_active
         && !resources.portraits.idol_toss_active
         && !resources.portraits.midstage_active
+        && resources.portraits.menu_board.is_none()
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
         && !together_menu_live(&resources.portraits)
@@ -14300,6 +14613,7 @@ pub fn draw_immediate<M: GpuMemory>(
         && !resources.portraits.profile_active
         && !resources.portraits.idol_toss_active
         && !resources.portraits.midstage_active
+        && resources.portraits.menu_board.is_none()
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
         && !together_menu_live(&resources.portraits)
@@ -14693,6 +15007,19 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                     return draw_weapon_top(registers, memory, resources, shaded);
                 }
             }
+            if resources.portraits.menu_board.is_some()
+                && !resources.portraits.menu_override
+            {
+                if let Some(res) = apply_menu_board_draw(
+                    registers,
+                    memory,
+                    resources,
+                    vertices,
+                    crate::BoardScreen::Top,
+                ) {
+                    return res;
+                }
+            }
             if resources.portraits.idol_toss_active
                 && !resources.portraits.menu_override
                 && needs_idol_toss_top_adjust(registers)
@@ -15047,6 +15374,19 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                     return draw_weapon_bot(registers, memory, resources, shaded);
                 }
             }
+            if resources.portraits.menu_board.is_some()
+                && !resources.portraits.menu_override
+            {
+                if let Some(res) = apply_menu_board_draw(
+                    registers,
+                    memory,
+                    resources,
+                    vertices,
+                    crate::BoardScreen::Bottom,
+                ) {
+                    return res;
+                }
+            }
             if resources.portraits.idol_toss_active
                 && !resources.portraits.menu_override
                 && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
@@ -15141,6 +15481,7 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                 || resources.portraits.profile_active
                 || resources.portraits.idol_toss_active
                 || resources.portraits.midstage_active
+                || resources.portraits.menu_board.is_some()
                 || resources.portraits.weapon_active
                 || together_menu_live(&resources.portraits)
                 || resources.portraits.together_hud_active;

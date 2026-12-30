@@ -3083,6 +3083,8 @@ name = "kiu-common"
 version = "0.2.29"
 dependencies = [
  "recomp-abi",
+ "serde",
+ "toml",
  "zakuro-aot",
  "zakuro-core",
  "zakuro-fs",

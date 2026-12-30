@@ -456,6 +456,12 @@ struct KiuAddresses {
     // Native 60 FPS Continue checkpoint window preservation (Ch. 25 Hades after Continue)
     fn_checkpoint_set: u32,
     fn_event_dispatch: u32,
+    // Region-independent MenuBoard `(model, node)` command-buffer tagging hooks (5 hooks)
+    fn_mesh_render: u32,
+    fn_menu_font_render_layer: u32,
+    fn_menu_font_draw_slot_actor: u32,
+    fn_menu_font_draw_block: u32,
+    fn_disp_string_draw: u32,
     // Non-overridden guest helpers & return-address / data constants
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
@@ -489,7 +495,7 @@ impl KiuAddresses {
         usa_addr.wrapping_add_signed(self.bss_delta)
     }
 
-    const fn override_addrs(self) -> [u32; 49] {
+    const fn override_addrs(self) -> [u32; 54] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -540,6 +546,11 @@ impl KiuAddresses {
             self.fn_truth_shooter_barrel_roll,
             self.fn_checkpoint_set,
             self.fn_event_dispatch,
+            self.fn_mesh_render,
+            self.fn_menu_font_render_layer,
+            self.fn_menu_font_draw_slot_actor,
+            self.fn_menu_font_draw_block,
+            self.fn_disp_string_draw,
         ]
     }
 }
@@ -594,6 +605,11 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_truth_shooter_barrel_roll: 0x004A_C364,
     fn_checkpoint_set: 0x006E_28CC,
     fn_event_dispatch: 0x0075_6D70,
+    fn_mesh_render: 0x008D_C140,
+    fn_menu_font_render_layer: 0x00A3_5684,
+    fn_menu_font_draw_slot_actor: 0x00A3_5C38,
+    fn_menu_font_draw_block: 0x00A3_6AF8,
+    fn_disp_string_draw: 0x0090_9ACC,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
     fn_item_get_state: 0x0054_A3A0,
@@ -668,6 +684,11 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_truth_shooter_barrel_roll: 0x004A_C3FC,
     fn_checkpoint_set: 0x006E_2A18,
     fn_event_dispatch: 0x0075_6F08,
+    fn_mesh_render: 0x008D_C2D8,
+    fn_menu_font_render_layer: 0x00A3_5908,
+    fn_menu_font_draw_slot_actor: 0x00A3_5EBC,
+    fn_menu_font_draw_block: 0x00A3_6D7C,
+    fn_disp_string_draw: 0x0090_9C64,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
     fn_item_get_state: 0x0054_A470,
@@ -742,6 +763,11 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_truth_shooter_barrel_roll: 0x004A_C25C,
     fn_checkpoint_set: 0x006E_27CC,
     fn_event_dispatch: 0x0075_6BE8,
+    fn_mesh_render: 0x008D_BFB8,
+    fn_menu_font_render_layer: 0x00A3_5770,
+    fn_menu_font_draw_slot_actor: 0x00A3_5D24,
+    fn_menu_font_draw_block: 0x00A3_6BE4,
+    fn_disp_string_draw: 0x0090_9944,
     fn_menu_raycast: 0x00A3_8410,
     fn_menu_dispatch_down: 0x00A3_8814,
     fn_item_get_state: 0x0054_A298,
@@ -785,9 +811,9 @@ impl KiuRegion for Jpn {
     const ADDRS: KiuAddresses = JPN_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 49] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 49] = EUR_ADDRS.override_addrs();
-pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 49] = JPN_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 54] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 54] = EUR_ADDRS.override_addrs();
+pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 54] = JPN_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -804,7 +830,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 49] {
+const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 54] {
     [
         (R::ADDRS.fn_on_foot_mode, override_006ea040::<R>),
         (R::ADDRS.fn_flying_mode, override_00a3edcc::<R>),
@@ -855,12 +881,17 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 49] {
         (R::ADDRS.fn_truth_shooter_barrel_roll, override_004ac364::<R>),
         (R::ADDRS.fn_checkpoint_set, override_006e28cc::<R>),
         (R::ADDRS.fn_event_dispatch, override_00756d70::<R>),
+        (R::ADDRS.fn_mesh_render, override_mesh_render::<R>),
+        (R::ADDRS.fn_menu_font_render_layer, override_menu_font_render_layer::<R>),
+        (R::ADDRS.fn_menu_font_draw_slot_actor, override_menu_font_draw_slot_actor::<R>),
+        (R::ADDRS.fn_menu_font_draw_block, override_menu_font_draw_block::<R>),
+        (R::ADDRS.fn_disp_string_draw, override_disp_string_draw::<R>),
     ]
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Eur>();
-const JPN_OVERRIDES: [(u32, OverrideFn); 49] = overrides_for_region::<Jpn>();
+const USA_OVERRIDES: [(u32, OverrideFn); 54] = overrides_for_region::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 54] = overrides_for_region::<Eur>();
+const JPN_OVERRIDES: [(u32, OverrideFn); 54] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
@@ -3869,17 +3900,43 @@ pub fn is_safe_frontend_hover_target(body_name: &str, entry_name: &str, hx: u16,
         return false;
     }
 
-    // Never hover-fire MenuContinue (`510.zrc`) immediate-action OK, scrollbar, or choice buttons.
+    // Never hover-fire MenuContinue (`510.zrc`) immediate-action OK, scrollbar, or choice buttons,
+    // Records scroll arrows (`icon` / `ML_B001*`), Audio volume sliders, or Offerings odometer/offer/notice.
     if body_low == "ok"
         || entry_low == "ok"
         || body_low == "scr"
         || entry_low == "scr"
         || body_low == "sel"
         || entry_low == "sel"
+        || body_low == "icon"
+        || body_low == "music"
+        || body_low == "se"
+        || body_low == "voice"
+        || body_low == "bgm"
+        || body_low == "sfx"
+        || body_low == "vol"
+        || body_low == "mute"
+        || body_low == "ar"
+        || body_low == "ar_btn"
+        || body_low == "arcam"
+        || body_low == "camera"
+        || body_low == "photo"
+        || body_low == "ar_mode"
+        || body_low.contains("barhandle")
+        || body_low.contains("knob")
+        || body_low == "thumb"
+        || body_low.contains("scroll_thumb")
+        || body_low.contains("slider_thumb")
+        || body_low.contains("handle")
+        || body_low == "counter"
+        || body_low == "gift"
+        || body_low == "warning"
         || body_low.starts_with("mencontinue")
         || body_low.starts_with("mencmnscbar")
         || entry_low.starts_with("bl_b6000")
         || entry_low.starts_with("bl_b400")
+        || entry_low.starts_with("ml_b001")
+        || entry_low.starts_with("mn_b001")
     {
         return false;
     }
@@ -3945,8 +4002,11 @@ pub fn is_safe_frontend_hover_target(body_name: &str, entry_name: &str, hx: u16,
 #[inline]
 pub fn frontend_hover_target_key(actor: u32, hit_part: u32, body_name: &str, hy: u16) -> u64 {
     let body_low = body_name.to_ascii_lowercase();
-    let band = if body_low.starts_with("wpnbt") || body_low.contains("list") {
+    let band = if body_low.starts_with("wpnbt") {
         (hy / 8) as u64
+    } else if body_low.contains("list") {
+        // Records rows are ~25 native px tall; avoid firing 3-4 redundant dispatches per row.
+        (hy / 24) as u64
     } else {
         0
     };
@@ -4326,7 +4386,10 @@ def_override!(fn override_00a395e0<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
                         }
                     };
 
-                    let safe = is_safe_frontend_hover_target(body_name, entry_name, hover.x, hover.y);
+                    let mut safe = is_safe_frontend_hover_target(body_name, entry_name, hover.x, hover.y);
+                    if safe && MENU_BOARD_HOVER_ACTIVE.load(Ordering::Relaxed) {
+                        safe = !is_menu_board_blocked_hover_target(body_name, entry_name);
+                    }
                     if safe {
                         target_key = frontend_hover_target_key(actor, hit_part, body_name, hover.y);
                         if let Some(book_slot) = file_select_book_slot(body_name, entry_name) {
@@ -5842,6 +5905,583 @@ def_override!(fn override_00337fd0<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
+// ---------------------------------------------------------------------------
+// Region-Independent MenuBoard `(model, node, material)` Command-Buffer Tagging
+// ---------------------------------------------------------------------------
+
+static MENU_BOARD_TAGGING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_BOARD_HOVER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_BOARD_DUMP_ARMED: AtomicBool = AtomicBool::new(false);
+static MENU_BOARD_DUMP_READY: AtomicBool = AtomicBool::new(false);
+static MENU_BOARD_BLOCKED_HOVER: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_menu_board_blocked_hover_bodies(bodies: &[String]) {
+    let lock = MENU_BOARD_BLOCKED_HOVER.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    if let Ok(mut list) = lock.lock() {
+        list.clear();
+        list.extend(bodies.iter().map(|s| s.to_ascii_lowercase()));
+    }
+}
+
+fn hover_pattern_matches(target_low: &str, pat_low: &str) -> bool {
+    if pat_low.is_empty() {
+        return false;
+    }
+    let starts_star = pat_low.starts_with('*');
+    let ends_star = pat_low.ends_with('*');
+    match (starts_star, ends_star) {
+        (true, true) if pat_low.len() > 2 => target_low.contains(&pat_low[1..pat_low.len() - 1]),
+        (false, true) => target_low.starts_with(&pat_low[..pat_low.len() - 1]),
+        (true, false) => target_low.ends_with(&pat_low[1..]),
+        _ => target_low == pat_low,
+    }
+}
+
+fn is_menu_board_blocked_hover_target(body_name: &str, entry_name: &str) -> bool {
+    let Some(lock) = MENU_BOARD_BLOCKED_HOVER.get() else {
+        return false;
+    };
+    let Ok(list) = lock.lock() else {
+        return false;
+    };
+    if list.is_empty() {
+        return false;
+    }
+    let body_low = body_name.to_ascii_lowercase();
+    let entry_low = entry_name.to_ascii_lowercase();
+    list.iter().any(|pat| {
+        hover_pattern_matches(&body_low, pat.as_str())
+            || hover_pattern_matches(&entry_low, pat.as_str())
+    })
+}
+
+#[inline]
+pub fn is_menu_board_dump_armed() -> bool {
+    MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed)
+}
+
+pub fn disarm_menu_board_tag_dump() {
+    MENU_BOARD_DUMP_ARMED.store(false, Ordering::Relaxed);
+    MENU_BOARD_DUMP_READY.store(false, Ordering::Relaxed);
+    if let Ok(mut st) = tag_staging().lock() {
+        st.dump_lines.clear();
+        st.last_dump = None;
+        st.dump_frames_left = 0;
+    }
+    if !MENU_BOARD_HOVER_ACTIVE.load(Ordering::Relaxed) {
+        MENU_BOARD_TAGGING_ACTIVE.store(false, Ordering::Relaxed);
+    }
+}
+
+struct BufferBucket {
+    base_paddr: u32,
+    max_paddr: u32,
+    last_end: u32,
+    last_used_seq: u64,
+    spans: Vec<zakuro_gpu::CommandTagSpan>,
+}
+
+struct CommandTagStaging {
+    buckets: Vec<BufferBucket>,
+    bucket_seq: u64,
+    names: std::collections::HashMap<u64, String>,
+    cached: Option<std::sync::Arc<zakuro_gpu::CommandTagTable>>,
+    dirty: bool,
+    text_layer: i32,
+    last_text_target: u8,
+    pending_body: String,
+    pending_anchor: String,
+    pending_msg: String,
+    dump_lines: Vec<String>,
+    last_dump: Option<Vec<String>>,
+    dump_frames_left: u8,
+}
+
+impl CommandTagStaging {
+    fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            bucket_seq: 0,
+            names: std::collections::HashMap::new(),
+            cached: None,
+            dirty: false,
+            text_layer: -1,
+            last_text_target: 0xFF,
+            pending_body: String::new(),
+            pending_anchor: String::new(),
+            pending_msg: String::new(),
+            dump_lines: Vec::new(),
+            last_dump: None,
+            dump_frames_left: 0,
+        }
+    }
+
+    fn clear_pending_text(&mut self) {
+        self.pending_body.clear();
+        self.pending_anchor.clear();
+        self.pending_msg.clear();
+        self.last_text_target = 0xFF;
+    }
+
+    fn clear_all(&mut self) {
+        self.buckets.clear();
+        self.names.clear();
+        self.cached = None;
+        self.dirty = false;
+        self.text_layer = -1;
+        self.clear_pending_text();
+    }
+
+    fn record_span(&mut self, span: zakuro_gpu::CommandTagSpan) {
+        self.bucket_seq = self.bucket_seq.wrapping_add(1);
+        let seq = self.bucket_seq;
+        if let Some(b) = self.buckets.iter_mut().find(|b| {
+            span.start_paddr >= b.base_paddr.saturating_sub(0x4000)
+                && span.start_paddr <= b.max_paddr.saturating_add(0x8000)
+        }) {
+            let rewound = span.start_paddr.saturating_add(0x1000) < b.last_end
+                || (span.start_paddr <= b.base_paddr && span.end_paddr < b.last_end);
+            if rewound {
+                // Command buffer rewound to start a new frame: replace only this buffer's spans.
+                b.spans.clear();
+                b.base_paddr = span.start_paddr;
+                b.max_paddr = span.end_paddr;
+            }
+            b.spans.push(span);
+            b.last_end = span.end_paddr;
+            b.max_paddr = b.max_paddr.max(span.end_paddr);
+            b.last_used_seq = seq;
+        } else {
+            if self.buckets.len() >= 8 {
+                if let Some((evict_idx, _)) = self
+                    .buckets
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, b)| b.last_used_seq)
+                {
+                    self.buckets.remove(evict_idx);
+                }
+            }
+            self.buckets.push(BufferBucket {
+                base_paddr: span.start_paddr,
+                max_paddr: span.end_paddr,
+                last_end: span.end_paddr,
+                last_used_seq: seq,
+                spans: vec![span],
+            });
+        }
+        self.dirty = true;
+    }
+
+    fn record_name(&mut self, s: &str) -> u64 {
+        let h = zakuro_gpu::fnv1a64(s);
+        if h != 0 && !self.names.contains_key(&h) {
+            self.names.insert(h, s.to_owned());
+        }
+        h
+    }
+
+    fn snapshot(&mut self) -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        if self.dirty || self.cached.is_none() {
+            let total: usize = self.buckets.iter().map(|b| b.spans.len()).sum();
+            let mut all_spans = Vec::with_capacity(total);
+            for b in &self.buckets {
+                all_spans.extend_from_slice(&b.spans);
+            }
+            if all_spans.is_empty() {
+                return None;
+            }
+            let tbl = std::sync::Arc::new(zakuro_gpu::CommandTagTable::from_spans(
+                all_spans,
+                self.names.clone(),
+            ));
+            self.cached = Some(tbl);
+            self.dirty = false;
+        }
+        self.cached.clone()
+    }
+}
+
+static COMMAND_TAG_STAGING: std::sync::OnceLock<std::sync::Mutex<CommandTagStaging>> =
+    std::sync::OnceLock::new();
+
+fn tag_staging() -> &'static std::sync::Mutex<CommandTagStaging> {
+    COMMAND_TAG_STAGING.get_or_init(|| std::sync::Mutex::new(CommandTagStaging::new()))
+}
+
+pub fn set_menu_board_tagging_active(active: bool) {
+    MENU_BOARD_HOVER_ACTIVE.store(active, Ordering::Relaxed);
+    let want = active || MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed);
+    let prev = MENU_BOARD_TAGGING_ACTIVE.swap(want, Ordering::Relaxed);
+    if prev && !want {
+        if let Ok(mut st) = tag_staging().lock() {
+            st.clear_all();
+        }
+    }
+}
+
+pub fn arm_menu_board_tag_dump() {
+    MENU_BOARD_DUMP_READY.store(false, Ordering::Relaxed);
+    MENU_BOARD_DUMP_ARMED.store(true, Ordering::Relaxed);
+    MENU_BOARD_TAGGING_ACTIVE.store(true, Ordering::Relaxed);
+    if let Ok(mut st) = tag_staging().lock() {
+        st.dump_lines.clear();
+        st.last_dump = None;
+        st.dump_frames_left = 3;
+    }
+}
+
+pub fn take_menu_board_tag_dump() -> Option<Vec<String>> {
+    if !MENU_BOARD_DUMP_READY.load(Ordering::Relaxed) {
+        return None;
+    }
+    MENU_BOARD_DUMP_READY.store(false, Ordering::Relaxed);
+    tag_staging().lock().ok()?.last_dump.take()
+}
+
+pub fn begin_frame_command_tags() {
+    if let Ok(mut st) = tag_staging().lock() {
+        if MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed) {
+            if !st.dump_lines.is_empty() {
+                st.last_dump = Some(std::mem::take(&mut st.dump_lines));
+                MENU_BOARD_DUMP_ARMED.store(false, Ordering::Relaxed);
+                MENU_BOARD_DUMP_READY.store(true, Ordering::Relaxed);
+                st.dump_frames_left = 0;
+                if !MENU_BOARD_HOVER_ACTIVE.load(Ordering::Relaxed) {
+                    MENU_BOARD_TAGGING_ACTIVE.store(false, Ordering::Relaxed);
+                    st.clear_all();
+                    return;
+                }
+            } else if st.dump_frames_left > 0 {
+                st.dump_frames_left -= 1;
+                if st.dump_frames_left == 0 {
+                    st.last_dump = Some(Vec::new());
+                    MENU_BOARD_DUMP_ARMED.store(false, Ordering::Relaxed);
+                    MENU_BOARD_DUMP_READY.store(true, Ordering::Relaxed);
+                    if !MENU_BOARD_HOVER_ACTIVE.load(Ordering::Relaxed) {
+                        MENU_BOARD_TAGGING_ACTIVE.store(false, Ordering::Relaxed);
+                        st.clear_all();
+                        return;
+                    }
+                }
+            }
+        }
+        // Keep per-buffer `buckets` and `names` alive across 60 Hz host ticks because KIU
+        // renders menus at 30 Hz into ping-pong double buffers; buffers rewind individually.
+        st.text_layer = -1;
+        st.clear_pending_text();
+    }
+}
+
+/// Returns an immutable snapshot of the current frame's recorded PICA command-buffer
+/// draw-tag spans for in-band attachment to `Gx::List`. Zero allocations when idle or unchanged.
+pub fn snapshot_frame_command_tags() -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
+    if !MENU_BOARD_HOVER_ACTIVE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut st = tag_staging().lock().ok()?;
+    st.snapshot()
+}
+
+#[inline]
+fn cmd_vaddr_to_paddr(vaddr: u32) -> Option<u32> {
+    if (0x1400_0000..0x1C00_0000).contains(&vaddr) {
+        Some(vaddr.wrapping_add(0x0C00_0000))
+    } else if (0x1F00_0000..0x1F60_0000).contains(&vaddr) {
+        Some(vaddr.wrapping_sub(0x0700_0000))
+    } else {
+        None
+    }
+}
+
+#[inline]
+unsafe fn resolve_cmd_buf_ptr<R: KiuRegion>(ctx: &mut Context) -> u32 {
+    let lit = mem_read32(ctx, R::ADDRS.fn_mesh_render.wrapping_add(0x13C));
+    if (0x00D3_0000..0x00F4_0000).contains(&lit) && (lit & 3) == 0 {
+        lit
+    } else {
+        R::ADDRS.bss(0x00D4_D19C)
+    }
+}
+
+#[inline]
+unsafe fn read_cmd_cursor_paddr<R: KiuRegion>(ctx: &mut Context) -> Option<u32> {
+    let ptr_addr = resolve_cmd_buf_ptr::<R>(ctx);
+    let vaddr = mem_read32(ctx, ptr_addr);
+    cmd_vaddr_to_paddr(vaddr)
+}
+
+#[inline]
+unsafe fn read_render_target_id<R: KiuRegion>(ctx: &mut Context) -> u8 {
+    let mgr = mem_read32(ctx, R::ADDRS.bss(KIU_PRESENT_GLOBAL));
+    if valid_kiu_ptr(mgr) {
+        (mem_read32(ctx, mgr.wrapping_add(0x210)) & 0xFF) as u8
+    } else {
+        0
+    }
+}
+
+unsafe fn read_guest_ascii_string(ctx: &mut Context, addr: u32, max_len: usize) -> String {
+    let mut out = String::new();
+    for i in 0..max_len {
+        let byte_addr = addr.wrapping_add(i as u32);
+        if !(0x0010_0000..0x2000_0000).contains(&byte_addr) {
+            break;
+        }
+        let b = mem_read8(ctx, byte_addr);
+        if b == 0 || !(0x20..=0x7E).contains(&b) {
+            break;
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+unsafe fn read_cgfx_dict_entry_name(ctx: &mut Context, dict_addr: u32, idx: u32) -> String {
+    if !valid_kiu_ptr(dict_addr) {
+        return String::new();
+    }
+    let count = mem_read32(ctx, dict_addr.wrapping_add(0x08));
+    if count > 4096 || idx >= count {
+        return String::new();
+    }
+    let ent = dict_addr.wrapping_add(0x1C).wrapping_add(idx.wrapping_mul(0x10));
+    if !valid_kiu_ptr(ent) {
+        return String::new();
+    }
+    let rel = mem_read32(ctx, ent.wrapping_add(0x08)) as i32;
+    if rel == 0 {
+        return String::new();
+    }
+    read_guest_ascii_string(ctx, ent.wrapping_add(0x08).wrapping_add_signed(rel), 64)
+}
+
+// `nw::gfx::MeshRenderer::Render(r0=renderer, r1=ResMeshData*, r2=Model*)`
+def_override!(fn override_mesh_render<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if !MENU_BOARD_TAGGING_ACTIVE.load(Ordering::Relaxed) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_mesh_render);
+            return;
+        }
+        let ctx = &mut (*aot_ctx).ctx;
+        let res_mesh = ctx.r[1];
+        let model = ctx.r[2];
+        let paddr_start = read_cmd_cursor_paddr::<R>(ctx);
+        let target_id = read_render_target_id::<R>(ctx);
+
+        let (mut model_name, mut node_name, mut mat_name) =
+            (String::new(), String::new(), String::new());
+        if valid_kiu_ptr(res_mesh) && valid_kiu_ptr(model) {
+            let res_model = mem_read32(ctx, model.wrapping_add(0x08));
+            if valid_kiu_ptr(res_model) {
+                let m_rel = mem_read32(ctx, res_model.wrapping_add(0x0C)) as i32;
+                if m_rel != 0 {
+                    model_name = read_guest_ascii_string(
+                        ctx,
+                        res_model.wrapping_add(0x0C).wrapping_add_signed(m_rel),
+                        64,
+                    );
+                }
+                let mnv_idx = (mem_read32(ctx, res_mesh.wrapping_add(0x24)) >> 16) as i16;
+                if mnv_idx >= 0 {
+                    let mnv_count = mem_read32(ctx, res_model.wrapping_add(0xCC));
+                    let mnv_rel = mem_read32(ctx, res_model.wrapping_add(0xD0)) as i32;
+                    if mnv_count <= 4096 && (mnv_idx as u32) < mnv_count && mnv_rel != 0 {
+                        let mnv_dict = res_model.wrapping_add(0xD0).wrapping_add_signed(mnv_rel);
+                        node_name = read_cgfx_dict_entry_name(ctx, mnv_dict, mnv_idx as u32);
+                    }
+                }
+                let mat_idx = mem_read32(ctx, res_mesh.wrapping_add(0x1C));
+                let mat_count = mem_read32(ctx, res_model.wrapping_add(0xBC));
+                let mat_rel = mem_read32(ctx, res_model.wrapping_add(0xC0)) as i32;
+                if mat_count <= 4096 && mat_idx < mat_count && mat_rel != 0 {
+                    let mat_dict = res_model.wrapping_add(0xC0).wrapping_add_signed(mat_rel);
+                    mat_name = read_cgfx_dict_entry_name(ctx, mat_dict, mat_idx);
+                }
+            }
+        }
+
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_mesh_render);
+        if completed {
+            let paddr_end = read_cmd_cursor_paddr::<R>(&mut (*aot_ctx).ctx);
+            if let (Some(start), Some(end)) = (paddr_start, paddr_end) {
+                if end > start && (!model_name.is_empty() || !node_name.is_empty()) {
+                    if let Ok(mut st) = tag_staging().lock() {
+                        let mh = st.record_name(&model_name);
+                        let nh = st.record_name(&node_name);
+                        let ath = st.record_name(&mat_name);
+                        st.record_span(zakuro_gpu::CommandTagSpan {
+                            start_paddr: start,
+                            end_paddr: end,
+                            tag: zakuro_gpu::DrawTag {
+                                model_hash: mh,
+                                node_hash: nh,
+                                mat_hash: ath,
+                                is_text: false,
+                                target_id,
+                            },
+                        });
+                        if MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed) && st.dump_lines.len() < 512 {
+                            st.dump_lines.push(format!(
+                                "MESH t={target_id} [{start:08X}..{end:08X}) model={model_name} node={node_name} mat={mat_name}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+});
+
+// `KIU::MenuFont::RenderLayer(r0=mgr, r1=layer_id)`
+def_override!(fn override_menu_font_render_layer<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if !MENU_BOARD_TAGGING_ACTIVE.load(Ordering::Relaxed) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_font_render_layer);
+            return;
+        }
+        let layer_id = (*aot_ctx).ctx.r[1] as i32;
+        if let Ok(mut st) = tag_staging().lock() {
+            st.text_layer = layer_id;
+            st.pending_body.clear();
+            st.pending_anchor.clear();
+            st.pending_msg.clear();
+        }
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_font_render_layer);
+        if completed {
+            if let Ok(mut st) = tag_staging().lock() {
+                st.text_layer = -1;
+                st.pending_body.clear();
+                st.pending_anchor.clear();
+                st.pending_msg.clear();
+            }
+        }
+    }
+});
+
+// `KIU::MenuFont::DrawSlotActor(r0=mgr, r1=screen_id, r2=MenuNode*, r3=Actor*)`
+def_override!(fn override_menu_font_draw_slot_actor<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if !MENU_BOARD_TAGGING_ACTIVE.load(Ordering::Relaxed) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_font_draw_slot_actor);
+            return;
+        }
+        let ctx = &mut (*aot_ctx).ctx;
+        let actor = ctx.r[3];
+        let mut body_name = String::new();
+        if valid_kiu_ptr(actor) {
+            let comp = find_actor_component(ctx, actor, R::ADDRS.menu_body_name_key);
+            if valid_kiu_ptr(comp) {
+                let bp = mem_read32(ctx, comp.wrapping_add(0x1C));
+                if valid_kiu_ptr(bp) {
+                    let sptr = mem_read32(ctx, bp.wrapping_add(0x1C));
+                    body_name = read_guest_ascii_string(ctx, sptr, 64);
+                }
+            }
+        }
+        if !body_name.is_empty() {
+            if let Ok(mut st) = tag_staging().lock() {
+                st.pending_body = body_name;
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_font_draw_slot_actor);
+    }
+});
+
+// `KIU::MenuFont::DrawBlock(r0=mgr, r1=screen_id, r2=MenuNode*, [sp+4]=msg_key)`
+def_override!(fn override_menu_font_draw_block<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if !MENU_BOARD_TAGGING_ACTIVE.load(Ordering::Relaxed) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_font_draw_block);
+            return;
+        }
+        let ctx = &mut (*aot_ctx).ctx;
+        let node = ctx.r[2];
+        let sp = ctx.r[13];
+        let anchor_name = if valid_kiu_ptr(node) {
+            let sptr = mem_read32(ctx, node);
+            read_guest_ascii_string(ctx, sptr, 32)
+        } else {
+            String::new()
+        };
+        let msg_key = if valid_kiu_ptr(sp) {
+            let sptr = mem_read32(ctx, sp.wrapping_add(4));
+            read_guest_ascii_string(ctx, sptr, 64)
+        } else {
+            String::new()
+        };
+        if let Ok(mut st) = tag_staging().lock() {
+            if !anchor_name.is_empty() {
+                st.pending_anchor = anchor_name;
+            }
+            if !msg_key.is_empty() {
+                st.pending_msg = msg_key;
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_font_draw_block);
+    }
+});
+
+// `nw::font::DispStringBuffer::Draw(r0=writer)`
+def_override!(fn override_disp_string_draw<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if !MENU_BOARD_TAGGING_ACTIVE.load(Ordering::Relaxed) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_disp_string_draw);
+            return;
+        }
+        let ctx = &mut (*aot_ctx).ctx;
+        let paddr_start = read_cmd_cursor_paddr::<R>(ctx);
+        let target_id = read_render_target_id::<R>(ctx);
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_disp_string_draw);
+        if completed {
+            let paddr_end = read_cmd_cursor_paddr::<R>(&mut (*aot_ctx).ctx);
+            if let (Some(start), Some(end)) = (paddr_start, paddr_end) {
+                if end > start {
+                    if let Ok(mut st) = tag_staging().lock() {
+                        let body = st.pending_body.clone();
+                        let anchor = st.pending_anchor.clone();
+                        let msg = st.pending_msg.clone();
+                        let layer = st.text_layer;
+                        let mh = st.record_name(&body);
+                        let nh = st.record_name(&anchor);
+                        let ath = st.record_name(&msg);
+                        st.record_span(zakuro_gpu::CommandTagSpan {
+                            start_paddr: start,
+                            end_paddr: end,
+                            tag: zakuro_gpu::DrawTag {
+                                model_hash: mh,
+                                node_hash: nh,
+                                mat_hash: ath,
+                                is_text: true,
+                                target_id,
+                            },
+                        });
+                        if MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed) && st.dump_lines.len() < 512 {
+                            st.dump_lines.push(format!(
+                                "TEXT t={target_id} L={layer} [{start:08X}..{end:08X}) body={body} anchor={anchor} msg={msg}"
+                            ));
+                        }
+                        // On Top screen, DispStringBuffer::Draw runs for Right Eye (2) first, then Left Eye (0).
+                        if target_id == 2 && st.last_text_target != 2 {
+                            st.last_text_target = 2;
+                        } else {
+                            st.clear_pending_text();
+                        }
+                    }
+                } else if let Ok(mut st) = tag_staging().lock() {
+                    st.clear_pending_text();
+                }
+            }
+        } else if let Ok(mut st) = tag_staging().lock() {
+            st.clear_pending_text();
+        }
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6592,8 +7232,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 49);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 49);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 54);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 54);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -6768,8 +7408,8 @@ mod tests {
     #[test]
     fn native_60fps_and_crash_guard_override_tables_unique_and_within_limit() {
         use std::collections::BTreeSet;
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 49);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 49);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 54);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 54);
         assert!(KIU_USA_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert!(KIU_EUR_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[44], 0x0030_11BC);
@@ -7195,5 +7835,81 @@ mod tests {
         assert_eq!(CHECKPOINT_OPEN_STEPS.load(Ordering::Relaxed), 0);
         assert_eq!(CHECKPOINT_MGR_PTR.load(Ordering::Relaxed), 0);
         assert!(!CHECKPOINT_RESTORE_PENDING.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn command_tag_staging_retains_double_buffers_and_rewinds_independently() {
+        let mut st = CommandTagStaging::new();
+        let mk = |name: &str, start: u32, end: u32, st: &mut CommandTagStaging| {
+            let h = st.record_name(name);
+            zakuro_gpu::CommandTagSpan {
+                start_paddr: start,
+                end_paddr: end,
+                tag: zakuro_gpu::DrawTag {
+                    model_hash: h,
+                    node_hash: 0,
+                    mat_hash: 0,
+                    is_text: false,
+                    target_id: 1,
+                },
+            }
+        };
+        let a1 = mk("BufA_Old", 0x20F4_7000, 0x20F4_7400, &mut st);
+        st.record_span(a1);
+        let a2 = mk("BufA_Top", 0x20FA_F000, 0x20FA_F800, &mut st);
+        st.record_span(a2);
+
+        // Simulate 60 Hz host clearing pending text state between 30 Hz frames: buckets must stay!
+        st.pending_body.clear();
+        st.text_layer = -1;
+
+        let b1 = mk("BufB_Top", 0x20F7_B000, 0x20F7_B500, &mut st);
+        st.record_span(b1);
+        let b2 = mk("BufB_Bot", 0x20FF_C000, 0x20FF_C800, &mut st);
+        st.record_span(b2);
+
+        let snap = st.snapshot().expect("snapshot has both double buffers");
+        let mut hint = 0;
+        assert_eq!(
+            snap.lookup_with_hint(0x20F4_7100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(a1.tag))
+        );
+        assert_eq!(
+            snap.lookup_with_hint(0x20FA_F200, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(a2.tag))
+        );
+        assert_eq!(
+            snap.lookup_with_hint(0x20F7_B100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(b1.tag))
+        );
+        assert_eq!(
+            snap.lookup_with_hint(0x20FF_C100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(b2.tag))
+        );
+
+        // Rewind ONLY Buffer A back to 0x20F4_7000: Buffer B and Buffer A_Top must survive!
+        let a1_new = mk("BufA_New", 0x20F4_7000, 0x20F4_7200, &mut st);
+        st.record_span(a1_new);
+        let snap2 = st.snapshot().expect("snapshot after rewind");
+        assert_eq!(
+            snap2.lookup_with_hint(0x20F4_7100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(a1_new.tag))
+        );
+        assert_eq!(
+            snap2.lookup_with_hint(0x20F4_7300, &mut hint),
+            zakuro_gpu::TagLookup::OutsideArena
+        );
+        assert_eq!(
+            snap2.lookup_with_hint(0x20F7_B100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(b1.tag))
+        );
+        assert_eq!(
+            snap2.lookup_with_hint(0x20FA_F200, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(a2.tag))
+        );
+        assert_eq!(
+            snap2.lookup_with_hint(0x20FF_C100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(b2.tag))
+        );
     }
 }

@@ -29,7 +29,8 @@ const CONSTANTS: u32 = 36;
 const STEREO_CONSTANTS: u32 = 80;
 const CAULDRON_CONSTANTS: u32 = 80;
 const CHAPTER_CONSTANTS: u32 = 80;
-const HUB_CONSTANTS: u32 = 80;
+const HUB_CONSTANTS: u32 = 96;
+const TOGETHER_CONSTANTS: u32 = 80;
 
 /// how many frames may be recorded before waiting on the oldest.
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -143,6 +144,7 @@ pub struct VulkanPresenter {
     idol_toss_modal: bool,
     idol_toss_reveal: bool,
     continue_phase: u8,
+    menu_board_params: crate::MenuBoardPresentParams,
     fmv_upscale: u8,
     hub_pipeline_layout: vk::PipelineLayout,
     hub_pipeline: vk::Pipeline,
@@ -364,9 +366,9 @@ impl VulkanPresenter {
         let (hub_pipeline_layout, hub_pipeline) =
             create_pipeline(&device, render_pass, cauldron_layout, HUB_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
         let (together_pipeline_layout, together_pipeline) =
-            create_pipeline(&device, render_pass, cauldron_layout, TOGETHER_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
+            create_pipeline(&device, render_pass, cauldron_layout, TOGETHER_FRAGMENT_SPIRV, TOGETHER_CONSTANTS)?;
         let (fmv_pipeline_layout, fmv_pipeline) =
-            create_pipeline(&device, render_pass, cauldron_layout, FMV_FRAGMENT_SPIRV, HUB_CONSTANTS)?;
+            create_pipeline(&device, render_pass, cauldron_layout, FMV_FRAGMENT_SPIRV, TOGETHER_CONSTANTS)?;
         let srgb = matches!(surface_format.format, vk::Format::B8G8R8A8_SRGB | vk::Format::R8G8B8A8_SRGB);
         let overlay = OverlayPainter::new(&device, render_pass, FRAMES_IN_FLIGHT, srgb)?;
 
@@ -600,6 +602,7 @@ impl VulkanPresenter {
             idol_toss_modal: false,
             idol_toss_reveal: false,
             continue_phase: 0,
+            menu_board_params: crate::MenuBoardPresentParams::default(),
             fmv_upscale: 0,
             hub_pipeline_layout,
             hub_pipeline,
@@ -1539,6 +1542,7 @@ impl VulkanPresenter {
                     | ScreenLayout::MidstageProgress
                     | ScreenLayout::Continue
                     | ScreenLayout::Restart
+                    | ScreenLayout::MenuBoard
             ) {
                 if let (Some((_, left_top_area)), Some((_, bot_area))) = (
                     crop(0, [0.0, 0.0, 1.0, 1.0]),
@@ -1556,6 +1560,7 @@ impl VulkanPresenter {
                         ScreenLayout::MidstageProgress => 8,
                         ScreenLayout::Continue => 9,
                         ScreenLayout::Restart => 10,
+                        ScreenLayout::MenuBoard => 11,
                         _ => 0,
                     };
                     let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -1577,6 +1582,11 @@ impl VulkanPresenter {
                         )
                     } else if self.arrangement == ScreenLayout::Continue {
                         (self.continue_phase as f32, 0.0)
+                    } else if self.arrangement == ScreenLayout::MenuBoard {
+                        (
+                            self.menu_board_params.chroma_mode as f32,
+                            self.menu_board_params.modal_dim,
+                        )
                     } else if self.arrangement == ScreenLayout::FileSelect {
                         (if self.file_modal { 1.0 } else { 0.0 }, 0.0)
                     } else if self.arrangement == ScreenLayout::Together {
@@ -1620,6 +1630,15 @@ impl VulkanPresenter {
                         constants[off + 4..off + 8].copy_from_slice(&pad1.to_le_bytes());
                         constants[off + 8..off + 12].copy_from_slice(&kind.to_le_bytes());
                         constants[off + 12..off + 16].copy_from_slice(&self.filter.mode().to_le_bytes());
+                        let push_bytes: &[u8] = if self.arrangement == ScreenLayout::Together {
+                            &constants[..TOGETHER_CONSTANTS as usize]
+                        } else {
+                            let rect = self.menu_board_params.bot_rect;
+                            for (i, &c) in rect.iter().enumerate() {
+                                constants[80 + i * 4..84 + i * 4].copy_from_slice(&c.to_le_bytes());
+                            }
+                            &constants[..HUB_CONSTANTS as usize]
+                        };
                         set_viewport(device, command_buffer, shift(stage_vp), self.extent);
                         device.cmd_bind_descriptor_sets(
                             command_buffer,
@@ -1634,7 +1653,7 @@ impl VulkanPresenter {
                             pipe_layout,
                             vk::ShaderStageFlags::FRAGMENT,
                             0,
-                            &constants,
+                            push_bytes,
                         );
                         device.cmd_draw(command_buffer, 3, 1, 0, 0);
                     }
@@ -1650,7 +1669,7 @@ impl VulkanPresenter {
                     };
                     let Some((descriptor, area)) = crop(index, uv) else { continue };
                     if self.fmv_upscale >= 2 && matches!(shown, Shown::Top | Shown::Right) {
-                        let mut constants = [0u8; HUB_CONSTANTS as usize];
+                        let mut constants = [0u8; TOGETHER_CONSTANTS as usize];
                         let mut off = 0usize;
                         for &c in &area {
                             constants[off..off + 4].copy_from_slice(&c.to_le_bytes());
@@ -1922,6 +1941,7 @@ impl Presenter for VulkanPresenter {
                     | ScreenLayout::MidstageProgress
                     | ScreenLayout::Continue
                     | ScreenLayout::Restart
+                    | ScreenLayout::MenuBoard
             )
         {
             self.write_cauldron_set(&sources);
@@ -2095,6 +2115,10 @@ impl Presenter for VulkanPresenter {
 
     fn set_continue_state(&mut self, phase: u8) {
         self.continue_phase = phase;
+    }
+
+    fn set_menu_board_state(&mut self, params: crate::MenuBoardPresentParams) {
+        self.menu_board_params = params;
     }
 
     fn set_fmv_upscale(&mut self, scale: u8) {

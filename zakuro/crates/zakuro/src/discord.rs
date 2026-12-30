@@ -171,6 +171,7 @@ pub fn build_kiu_activity(
             ScreenLayout::MidstageProgress => "Loading Next Stage",
             ScreenLayout::Continue => "Continue?",
             ScreenLayout::Restart => "Returning to Battle",
+            ScreenLayout::MenuBoard => "In the Menus",
             ScreenLayout::WeaponSelect => "Equipping Weapons & Powers",
             ScreenLayout::FuseSplitDeck => "Fusing Weapons",
             ScreenLayout::Together => "Together — Multiplayer",

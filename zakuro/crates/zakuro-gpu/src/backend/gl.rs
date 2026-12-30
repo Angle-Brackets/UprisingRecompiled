@@ -218,6 +218,7 @@ pub struct GlPresenter {
     idol_toss_modal: bool,
     idol_toss_reveal: bool,
     continue_phase: u8,
+    menu_board_params: crate::MenuBoardPresentParams,
     fmv_upscale: u8,
 }
 
@@ -334,6 +335,7 @@ impl GlPresenter {
             idol_toss_modal: false,
             idol_toss_reveal: false,
             continue_phase: 0,
+            menu_board_params: crate::MenuBoardPresentParams::default(),
             fmv_upscale: 0,
         })
     }
@@ -622,6 +624,7 @@ impl Presenter for GlPresenter {
                 | ScreenLayout::MidstageProgress
                 | ScreenLayout::Continue
                 | ScreenLayout::Restart
+                | ScreenLayout::MenuBoard
         ) {
             if both_ready {
                 let kind: i32 = match self.arrangement {
@@ -635,6 +638,7 @@ impl Presenter for GlPresenter {
                     ScreenLayout::MidstageProgress => 8,
                     ScreenLayout::Continue => 9,
                     ScreenLayout::Restart => 10,
+                    ScreenLayout::MenuBoard => 11,
                     _ => 0,
                 };
                 let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -656,6 +660,11 @@ impl Presenter for GlPresenter {
                     )
                 } else if self.arrangement == ScreenLayout::Continue {
                     (self.continue_phase as f32, 0.0)
+                } else if self.arrangement == ScreenLayout::MenuBoard {
+                    (
+                        self.menu_board_params.chroma_mode as f32,
+                        self.menu_board_params.modal_dim,
+                    )
                 } else if self.arrangement == ScreenLayout::FileSelect {
                     (if self.file_modal { 1.0 } else { 0.0 }, 0.0)
                 } else if self.arrangement == ScreenLayout::Together {
@@ -692,6 +701,9 @@ impl Presenter for GlPresenter {
                             set_uniform_f32(gl, program, "crop.pad0", pad0);
                             set_uniform_f32(gl, program, "crop.pad1", pad1);
                             set_uniform_i32(gl, program, "crop.layout_kind", kind);
+                            if self.arrangement != ScreenLayout::Together {
+                                set_uniform_vec4(gl, program, "crop.bot_rect", self.menu_board_params.bot_rect);
+                            }
                         },
                     );
                 }
@@ -785,6 +797,10 @@ impl Presenter for GlPresenter {
 
     fn set_continue_state(&mut self, phase: u8) {
         self.continue_phase = phase;
+    }
+
+    fn set_menu_board_state(&mut self, params: crate::MenuBoardPresentParams) {
+        self.menu_board_params = params;
     }
 
     fn set_fmv_upscale(&mut self, scale: u8) {
@@ -1063,6 +1079,7 @@ mod tests {
         assert!(hub.contains("float pad0;"));
         assert!(hub.contains("float pad1;"));
         assert!(hub.contains("int layout_kind;"));
+        assert!(hub.contains("vec4 bot_rect;"));
     }
 
     /// Every shader the OpenGL backend compiles, as it compiles them.
@@ -1392,7 +1409,7 @@ mod tests {
             for name in [
                 "top_screen", "bot_screen", "crop.top_area", "crop.top_bounds",
                 "crop.bot_area", "crop.bot_bounds", "crop.pad0", "crop.pad1",
-                "crop.layout_kind", "crop.mode",
+                "crop.layout_kind", "crop.mode", "crop.bot_rect",
             ] {
                 assert!(gl.get_uniform_location(presenter.hub_program, name).is_some(), "missing hub uniform {name}");
             }
@@ -1433,6 +1450,7 @@ mod tests {
                 ScreenLayout::MidstageProgress,
                 ScreenLayout::Continue,
                 ScreenLayout::Restart,
+                ScreenLayout::MenuBoard,
             ] {
                 presenter.set_layout(layout_mode);
                 presenter.set_cauldron_state(210.0, 0.85, 1 | (0x201010 << 8));
@@ -1489,6 +1507,16 @@ mod tests {
             presenter.set_layout(ScreenLayout::Continue);
             for phase in 0..=2u8 {
                 presenter.set_continue_state(phase);
+                presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            presenter.set_layout(ScreenLayout::MenuBoard);
+            for cmode in 0..=4u8 {
+                presenter.set_menu_board_state(crate::MenuBoardPresentParams {
+                    bot_rect: [0.0, 0.0, 320.0, 240.0],
+                    chroma_mode: cmode,
+                    modal_dim: if cmode == 1 { 0.5 } else { 0.0 },
+                });
                 presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
             }

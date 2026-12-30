@@ -13,6 +13,7 @@ pub mod format;
 pub mod hud;
 mod interpolation;
 pub mod lighting;
+pub mod menu_board;
 pub mod pack;
 pub mod raster;
 pub mod registers;
@@ -55,8 +56,12 @@ pub mod stats;
 pub mod tev;
 pub mod texture;
 
-use format::ColorFormat;
+pub use format::ColorFormat;
 pub use interpolation::Matches;
+pub use menu_board::{
+    fnv1a64, BoardRule, BoardScreen, ChromaKey, CommandTagSpan, CommandTagTable, DrawTag,
+    MenuBoardPresentParams, MenuBoardSpec, NodeAction, PivotKind, TagLookup,
+};
 use registers::*;
 pub use backend::{layout, place, stereo_fuse_backdrops, stereo_stage_viewports, stereo_unmap_pointer, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport, VulkanCompatInfo};
 pub use renderer::{DrawCall, Renderer, RendererKind, SoftwareRenderer};
@@ -275,6 +280,7 @@ pub struct Flags {
     pub on_file_modal: std::sync::atomic::AtomicBool,
     pub on_idol_toss_modal_gpu: std::sync::atomic::AtomicBool,
     pub on_idol_toss_curtain_gpu: std::sync::atomic::AtomicBool,
+    pub on_menu_board_modal_gpu: std::sync::atomic::AtomicBool,
     pub on_midstage: std::sync::atomic::AtomicBool,
     pub on_profile: std::sync::atomic::AtomicBool,
     pub profile_sub: std::sync::atomic::AtomicU8,
@@ -725,6 +731,11 @@ impl Gpu {
             self.resources.portraits.idol_toss_modal_seen = false;
             self.resources.portraits.idol_toss_curtain_seen = false;
             self.resources.portraits.idol_toss_new_bar_glyphs.clear();
+            let mb_modal_now =
+                self.resources.portraits.menu_board.is_some() && self.resources.portraits.menu_board_modal_seen;
+            self.flags.on_menu_board_modal_gpu.store(mb_modal_now, Relaxed);
+            self.resources.portraits.menu_board_bot_painted = false;
+            self.resources.portraits.menu_board_modal_seen = false;
             let c2h_modal_now = if self.resources.portraits.weapon_active
                 && self.resources.portraits.weapon_sub == 5
             {
@@ -757,6 +768,7 @@ impl Gpu {
             && !self.resources.portraits.profile_active
             && !self.resources.portraits.idol_toss_active
             && !self.resources.portraits.midstage_active
+            && self.resources.portraits.menu_board.is_none()
             && !self.resources.portraits.weapon_active
             && !self.resources.portraits.pause_active
             && !(self.resources.portraits.together_menu_active && !self.resources.portraits.together_suppressed)
@@ -1026,10 +1038,23 @@ impl Gpu {
         paddr: u32,
         size: u32,
     ) {
+        self.process_command_list_tagged(memory, renderer, paddr, size, None);
+    }
+
+    /// walks a command list with an optional per-list physical-address [`CommandTagTable`]
+    /// so `MenuBoard` draws know their exact `(model, node, material)` identity.
+    pub fn process_command_list_tagged<M: GpuMemory>(
+        &mut self,
+        memory: &mut M,
+        renderer: &mut dyn Renderer,
+        paddr: u32,
+        size: u32,
+        tags: Option<&std::sync::Arc<CommandTagTable>>,
+    ) {
         let start = std::time::Instant::now();
         self.take_flags();
         self.resources.textures.begin_list();
-        self.run_command_list(memory, renderer, paddr, size);
+        self.run_command_list(memory, renderer, paddr, size, tags);
         self.give_flags();
         self.busy += start.elapsed();
     }
@@ -1210,6 +1235,22 @@ impl Gpu {
             p.idol_toss_modal_seen = false;
             p.idol_toss_curtain_seen = false;
             p.idol_toss_new_bar_glyphs.clear();
+        }
+    }
+
+    /// Sets the active declarative `MenuBoardSpec` in-band on the GPU command stream.
+    pub fn set_menu_board(&mut self, spec: Option<std::sync::Arc<MenuBoardSpec>>) {
+        let p = &mut self.resources.portraits;
+        let same_id = match (&p.menu_board, &spec) {
+            (Some(a), Some(b)) => a.menu_id == b.menu_id,
+            (None, None) => true,
+            _ => false,
+        };
+        p.menu_board = spec;
+        if p.menu_board.is_none() || !same_id {
+            p.menu_board_bot_painted = false;
+            p.menu_board_modal_seen = false;
+            p.active_draw_tag = None;
         }
     }
 
@@ -1550,6 +1591,7 @@ impl Gpu {
         renderer: &mut dyn Renderer,
         paddr: u32,
         size: u32,
+        tags: Option<&std::sync::Arc<CommandTagTable>>,
     ) {
         // into the last list's buffer, a list a few times a frame, large
         // when draws upload their uniforms, would have a new block each time
@@ -1559,9 +1601,15 @@ impl Gpu {
         // would never end, real lists stay far below this.
         let mut jumps = 0u32;
         self.pending_jump = None;
+        let mut cur_buf_paddr = paddr;
+        let mut tag_hint = 0usize;
+        let prev_tag_table = self.resources.portraits.active_tag_table.take();
+        self.resources.portraits.active_tag_table = tags.cloned();
+        self.resources.portraits.active_draw_tag = None;
 
         let mut index = 0usize;
         while index + 1 < words.len() {
+            let cmd_word_idx = index;
             let data = words[index];
             let header = words[index + 1];
             index += 2;
@@ -1581,6 +1629,13 @@ impl Gpu {
                     words.len()
                 );
                 break;
+            }
+
+            if let Some(tbl) = tags {
+                let cmd_paddr = cur_buf_paddr.wrapping_add((cmd_word_idx * 4) as u32);
+                if let TagLookup::InArena(tag) = tbl.lookup_with_hint(cmd_paddr, &mut tag_hint) {
+                    self.resources.portraits.active_draw_tag = tag;
+                }
             }
 
             // a list cut short ends with the words it has
@@ -1603,10 +1658,13 @@ impl Gpu {
                     log::warn!("command list jumps more than {jumps} times; stopping");
                     break;
                 }
+                cur_buf_paddr = address;
                 read_command_buffer(memory, address, size, &mut words);
                 index = 0;
             }
         }
+        self.resources.portraits.active_draw_tag = None;
+        self.resources.portraits.active_tag_table = prev_tag_table;
         self.resources.words = words;
 
         self.flush_immediate(memory);
