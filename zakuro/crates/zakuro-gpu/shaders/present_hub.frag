@@ -27,6 +27,15 @@
 //   layout_kind == 7 (IdolToss — Unified 16:9 Idol Toss):
 //     Full-bleed 16:9 sky/reveal view with bottom layer chroma-keyed from `#00FF00`
 //     (preserving interior warm yellow-green eggs/leaves and de-spilling magenta edges).
+//   layout_kind == 8 (MidstageProgress — Unified 16:9 Midstage Loading Screen):
+//     Left spinning spiral, right 1:1 Midstage Progress header + stats rows, and
+//     full-width 1:1 bottom gray tip banner.
+//   layout_kind == 9 (Continue — Unified 16:9 Game Over / Continue?):
+//     Pure obsidian `#000000` adaptive 3-phase layout (`pad0`: 0=Phase A cauldron/hearts,
+//     1=Phase B `"I'm Finished!"` banner + score card + choices, 2=Phase C recovered loot).
+//   layout_kind == 10 (Restart — Unified 16:9 Continue Revival Cutscene):
+//     Full-bleed top stage with screen-blended cauldron & roaring flames + top-right
+//     Intensity badge.
 // Compiled via naga (glsl-in -> spv-out):
 //   binding 0: top_screen (SAMPLED_IMAGE)
 //   binding 1: bot_screen (SAMPLED_IMAGE)
@@ -130,6 +139,10 @@ vec3 sample_bot_fast(vec2 local_uv) {
 
 float max3(vec3 c) {
     return max(c.r, max(c.g, c.b));
+}
+
+float min3(vec3 c) {
+    return min(c.r, min(c.g, c.b));
 }
 
 void main() {
@@ -470,6 +483,173 @@ void main() {
             }
             col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
         }
+        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    if (crop.layout_kind == 8) {
+        // MidstageProgress (Air -> Land / Boss Battles loading screen):
+        //   Bottom strip (`p.y >= 181.0`): full-width 1:1 gray tip banner from native 400x240.
+        //   Upper canvas (`p.y < 181.0`): pure `#000000` with left spinning spiral
+        //     and right-aligned 1:1 `Midstage Progress` header + stats rows.
+        if (p.y >= 181.0) {
+            float tx_u = clamp((p.x - 13.33333) / 400.0, 1.0 / 400.0, 399.0 / 400.0);
+            vec2 tip_duv = dp / vec2(400.0, 240.0);
+            colour = vec4(clamp(sample_top(vec2(tx_u, uv.y), tip_duv), 0.0, 1.0), 1.0);
+            return;
+        }
+        vec3 col = vec3(0.0);
+        // Left spinning spiral from unscaled 400x240 top screen at 1:1 circular aspect,
+        // relocated to `(106.7, 90.8)` with feathered bounds strictly above the tip strip.
+        vec2 sp_top = vec2(p.x + 94.6, p.y + 10.0);
+        if (p.x >= 30.0 && p.x <= 184.0 && p.y >= 10.0 && p.y <= 166.0 && sp_top.y < 180.0) {
+            float fx = smoothstep(30.0, 54.0, p.x) * (1.0 - smoothstep(160.0, 184.0, p.x));
+            float fy = smoothstep(10.0, 26.0, p.y) * (1.0 - smoothstep(150.0, 166.0, p.y));
+            vec2 sp_uv = sp_top / vec2(400.0, 240.0);
+            vec2 sp_duv = dp / vec2(400.0, 240.0);
+            col += sample_top(sp_uv, sp_duv) * (fx * fy);
+        }
+        // Right header (`bx=[4..176], by=[12..38]` -> `wx=[242..414], wy=[28..54]`, 1:1).
+        vec2 hdr_min = vec2(242.0, 28.0);
+        vec2 hdr_max = vec2(414.0, 54.0);
+        if (p.x >= hdr_min.x && p.x <= hdr_max.x && p.y >= hdr_min.y && p.y <= hdr_max.y) {
+            vec2 local = (p - hdr_min) / (hdr_max - hdr_min);
+            vec2 buv = vec2(mix(4.0 / 320.0, 176.0 / 320.0, local.x), mix(12.0 / 240.0, 38.0 / 240.0, local.y));
+            vec2 bduv = (dp / (hdr_max - hdr_min)) * vec2(172.0 / 320.0, 26.0 / 240.0);
+            col += sample_bot(buv, bduv);
+        }
+        // Right stats rows (`bx=[66..316], by=[108..226]` -> `wx=[148..398], wy=[56..174]`, 1:1).
+        vec2 st_min = vec2(148.0, 56.0);
+        vec2 st_max = vec2(398.0, 174.0);
+        if (p.x >= st_min.x && p.x <= st_max.x && p.y >= st_min.y && p.y <= st_max.y) {
+            vec2 local = (p - st_min) / (st_max - st_min);
+            vec2 buv = vec2(mix(66.0 / 320.0, 316.0 / 320.0, local.x), mix(108.0 / 240.0, 226.0 / 240.0, local.y));
+            vec2 bduv = (dp / (st_max - st_min)) * vec2(250.0 / 320.0, 118.0 / 240.0);
+            col += sample_bot(buv, bduv);
+        }
+        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    if (crop.layout_kind == 9) {
+        // Continue (MenuID 51, 510.zrc — pure `#000000` obsidian split canvas, no chroma key):
+        //   pad0 < 0.5         -> Phase A (intro cauldron / heart mountain)
+        //   0.5 <= pad0 < 1.5  -> Phase B (`"I'm Finished!"` banner + score card + choices)
+        //   pad0 >= 1.5        -> Phase C (Palutena's Hand / `"Recovered Loot"` + list + `OK`)
+        vec3 col = vec3(0.0);
+        if (crop.pad0 >= 0.5 && crop.pad0 < 1.5) {
+            // Phase B banner (`tx=[20..380], ty=[4..46]` -> `wx=[33.33333..393.33333], wy=[3..45]`).
+            vec2 ban_min = vec2(33.33333, 3.0);
+            vec2 ban_max = vec2(393.33333, 45.0);
+            if (p.x >= ban_min.x && p.x <= ban_max.x && p.y >= ban_min.y && p.y <= ban_max.y) {
+                vec2 local = (p - ban_min) / (ban_max - ban_min);
+                vec2 tuv = vec2(mix(20.0 / 400.0, 380.0 / 400.0, local.x), mix(4.0 / 240.0, 46.0 / 240.0, local.y));
+                vec2 tduv = (dp / (ban_max - ban_min)) * vec2(360.0 / 400.0, 42.0 / 240.0);
+                col = sample_top(tuv, tduv);
+            }
+            // Phase B score card (`tx=[78..322], ty=[47..239]` -> `wx=[6..196.6], wy=[56..206]`).
+            vec2 sc_min = vec2(6.0, 56.0);
+            vec2 sc_max = vec2(196.6, 206.0);
+            if (p.x >= sc_min.x && p.x <= sc_max.x && p.y >= sc_min.y && p.y <= sc_max.y) {
+                vec2 local = (p - sc_min) / (sc_max - sc_min);
+                vec2 tuv = vec2(mix(78.0 / 400.0, 322.0 / 400.0, local.x), mix(47.0 / 240.0, 239.0 / 240.0, local.y));
+                vec2 tduv = (dp / (sc_max - sc_min)) * vec2(244.0 / 400.0, 192.0 / 240.0);
+                col = sample_top(tuv, tduv);
+            }
+            // Phase B right bottom choices (`wx=[198..422], wy=[52..220]`).
+            vec2 b_min = vec2(198.0, 52.0);
+            vec2 b_max = vec2(422.0, 220.0);
+            if (p.x >= b_min.x && p.x <= b_max.x && p.y >= b_min.y && p.y <= b_max.y) {
+                vec2 buv = (p - b_min) / (b_max - b_min);
+                vec2 bduv = dp / (b_max - b_min);
+                col = sample_bot(buv, bduv);
+            }
+        } else if (crop.pad0 >= 1.5) {
+            // Phase C left top (`wx=[4..196], wy=[62.4..177.6]`).
+            vec2 t_min = vec2(4.0, 62.4);
+            vec2 t_max = vec2(196.0, 177.6);
+            if (p.x >= t_min.x && p.x <= t_max.x && p.y >= t_min.y && p.y <= t_max.y) {
+                vec2 tuv = (p - t_min) / (t_max - t_min);
+                vec2 tduv = dp / (t_max - t_min);
+                col = sample_top(tuv, tduv);
+            }
+            // Phase C right bottom recovered loot list + OK (`wx=[198..422], wy=[36..204]`).
+            vec2 b_min = vec2(198.0, 36.0);
+            vec2 b_max = vec2(422.0, 204.0);
+            if (p.x >= b_min.x && p.x <= b_max.x && p.y >= b_min.y && p.y <= b_max.y) {
+                vec2 buv = (p - b_min) / (b_max - b_min);
+                vec2 bduv = dp / (b_max - b_min);
+                col = sample_bot(buv, bduv);
+            }
+        } else {
+            // Phase A left top (`wx=[2..214], wy=[56.4..183.6]`).
+            vec2 t_min = vec2(2.0, 56.4);
+            vec2 t_max = vec2(214.0, 183.6);
+            if (p.x >= t_min.x && p.x <= t_max.x && p.y >= t_min.y && p.y <= t_max.y) {
+                vec2 tuv = (p - t_min) / (t_max - t_min);
+                vec2 tduv = dp / (t_max - t_min);
+                col = sample_top(tuv, tduv);
+            }
+            // Phase A right bottom (`wx=[218..424], wy=[42.75..197.25]`).
+            vec2 b_min = vec2(218.0, 42.75);
+            vec2 b_max = vec2(424.0, 197.25);
+            if (p.x >= b_min.x && p.x <= b_max.x && p.y >= b_min.y && p.y <= b_max.y) {
+                vec2 buv = (p - b_min) / (b_max - b_min);
+                vec2 bduv = dp / (b_max - b_min);
+                col = sample_bot(buv, bduv);
+            }
+        }
+        colour = vec4(clamp(col, 0.0, 1.0), 1.0);
+        return;
+    }
+
+    if (crop.layout_kind == 10) {
+        // Restart (MenuID 53, 530.zrc — fiery revival cutscene):
+        //   Full-bleed top stage + bottom-right screen-blended cauldron & flames
+        //   + cleanly masked top-right Intensity badge, faded uniformly by top white flash.
+        vec3 col = sample_top(uv, duv);
+        float top_white = min(
+            min3(sample_top(vec2(0.03, 0.05), duv)),
+            min3(sample_top(vec2(0.70, 0.05), duv))
+        );
+        float white_fade = 1.0 - smoothstep(0.60, 0.90, top_white);
+
+        vec2 b_min = vec2(308.0, 136.0);
+        vec2 b_max = vec2(422.0, 234.2);
+        if (white_fade > 0.001 && p.x >= b_min.x && p.x <= b_max.x && p.y >= b_min.y && p.y <= b_max.y) {
+            vec2 local = (p - b_min) / (b_max - b_min);
+            vec2 b_px = mix(vec2(88.0, 64.0), vec2(232.0, 188.0), local);
+            vec2 b_uv = b_px / vec2(320.0, 240.0);
+            vec2 b_duv = (dp / (b_max - b_min)) * vec2(144.0 / 320.0, 124.0 / 240.0);
+            vec3 b_col = sample_bot(b_uv, b_duv);
+            float r_outer = length((b_px - vec2(160.0, 126.0)) / vec2(66.0, 56.0));
+            float flame_a = (1.0 - smoothstep(0.45, 1.0, r_outer)) * white_fade;
+            vec3 screen_col = vec3(1.0) - (vec3(1.0) - col) * (vec3(1.0) - b_col * flame_a);
+            float r_pot = length((b_px - vec2(160.0, 127.0)) / vec2(52.0, 42.0));
+            float pot_a = (1.0 - smoothstep(0.65, 0.92, r_pot)) * smoothstep(0.03, 0.14, max3(b_col)) * white_fade;
+            col = mix(screen_col, b_col, pot_a * 0.88);
+        }
+
+        // Top-right Intensity badge (`bx=[185..314], by=[0.5..56.0]` -> `wx=[310.0..420.0], wy=[6.0..53.3]`).
+        vec2 bg_min = vec2(310.0, 6.0);
+        vec2 bg_max = vec2(420.0, 53.3);
+        if (white_fade > 0.001 && p.x >= bg_min.x && p.x <= bg_max.x && p.y >= bg_min.y && p.y <= bg_max.y) {
+            vec2 local = (p - bg_min) / (bg_max - bg_min);
+            vec2 b_px = mix(vec2(185.0, 0.5), vec2(314.0, 56.0), local);
+            vec2 buv = b_px / vec2(320.0, 240.0);
+            vec2 bduv = (dp / (bg_max - bg_min)) * vec2(129.0 / 320.0, 55.5 / 240.0);
+            vec3 b_col = sample_bot(buv, bduv);
+            vec2 c_half = vec2(63.15, 22.7);
+            vec2 c_center = vec2(249.65, 24.1);
+            vec2 q = abs(b_px - c_center) - (c_half - vec2(1.5));
+            float cdist = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - 1.5;
+            float card_a = 1.0 - smoothstep(-0.6, 0.6, cdist);
+            float in_tail_box = step(202.0, b_px.x) * step(b_px.x, 232.0) * step(46.5, b_px.y) * step(b_px.y, 55.5);
+            float tail_a = in_tail_box * smoothstep(0.65, 0.88, min3(b_col));
+            float ba = max(card_a, tail_a * smoothstep(0.02, 0.08, max3(b_col))) * white_fade;
+            col = mix(col, b_col, ba);
+        }
+
         colour = vec4(clamp(col, 0.0, 1.0), 1.0);
         return;
     }

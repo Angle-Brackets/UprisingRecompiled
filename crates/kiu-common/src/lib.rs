@@ -78,6 +78,9 @@ pub fn effective_top_width(preferred_top_width: f32, layout: ScreenLayout, on_ti
                 | ScreenLayout::Together
                 | ScreenLayout::NewFileProfile
                 | ScreenLayout::IdolToss
+                | ScreenLayout::MidstageProgress
+                | ScreenLayout::Continue
+                | ScreenLayout::Restart
         );
     if is_scripted_menu {
         if clamped < TOP_WIDTH - 1.0 && layout != ScreenLayout::TopOnly {
@@ -240,6 +243,9 @@ pub const fn menu_hover_frontend_safe(layout: ScreenLayout, on_title: bool) -> b
             | ScreenLayout::FiendsCauldron
             | ScreenLayout::Pause
             | ScreenLayout::IdolToss
+            | ScreenLayout::MidstageProgress
+            | ScreenLayout::Continue
+            | ScreenLayout::Restart
     )
 }
 
@@ -601,6 +607,223 @@ pub fn read_guest_together_state(memory: &mut Memory) -> Option<u8> {
 /// Live `MenuManager + 0x72C` ID for Idol Toss (`SceneSettingMenuCollectionVision` /
 /// `MENUID_COLLECTION_VISION`), unshifted across USA, EUR, and JPN.
 pub const KIU_MENU_ID_IDOL_TOSS: u8 = 44;
+
+/// Live `MenuManager + 0x72C` ID for Game Over / Continue? (`510.zrc`).
+pub const KIU_MENU_ID_CONTINUE: u8 = 51;
+
+/// Live `MenuManager + 0x72C` ID for the fiery Continue revival cutscene (`530.zrc`).
+pub const KIU_MENU_ID_RESTART: u8 = 53;
+
+/// Global `.bss` pointers for KIU's `CommonWindowManager` (USA/EUR base; `-0x68` on JPN).
+pub const KIU_COMMON_WIN_MGR_PTR: u32 = 0x00D6_36D4;
+pub const KIU_COMMON_WIN_MGR_GUARD: u32 = 0x00D6_36D8;
+
+/// `MenuContinue` component `TypeInfo*` key (USA/EUR base; `-0x68` on JPN).
+const KIU_MENU_CONTINUE_KEY: u32 = 0x00D7_482C;
+
+/// `MenuRestart` component `TypeInfo*` key (USA/EUR base; `-0x68` on JPN).
+const KIU_MENU_RESTART_KEY: u32 = 0x00D7_4BC8;
+
+/// Returns `(menu_mgr, menu_id)` strictly while KIU is in an offline `MenuFlow`.
+fn read_active_menu_id(memory: &mut Memory) -> Option<(u32, u8)> {
+    if matches!(
+        read_guest_flow_kind(memory),
+        Some(GuestFlowKind::Stage | GuestFlowKind::Transition)
+    ) {
+        return None;
+    }
+    if is_online_manager_active(memory) {
+        return None;
+    }
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let valid_heap = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let scene_mgr = memory.peek32(kiu_bss(KIU_SCENE_MGR_GLOBAL));
+    let flow_ptr = if valid_ptr(scene_mgr) {
+        memory.peek32(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET)
+    } else {
+        memory.peek32(0x00E6_F98C)
+    };
+    if !valid_heap(flow_ptr) {
+        return None;
+    }
+    let menu_ptr = memory.peek32(flow_ptr + 0x0C);
+    if !valid_heap(menu_ptr) {
+        return None;
+    }
+    Some((menu_ptr, (memory.peek32(menu_ptr + 0x72C) & 0xFF) as u8))
+}
+
+/// Returns `true` strictly while KIU's `CommonWindow` is showing the Midstage Progress
+/// loading screen (Air -> Land / Boss Battles stats on the bottom screen, excluding
+/// blank-bottom loads and confirmation/system dialogs).
+pub fn read_guest_midstage_progress(memory: &mut Memory) -> bool {
+    if (memory.peek32(kiu_bss(KIU_COMMON_WIN_MGR_GUARD)) & 1) == 0 {
+        return false;
+    }
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let mgr = memory.peek32(kiu_bss(KIU_COMMON_WIN_MGR_PTR));
+    if !valid_ptr(mgr) {
+        return false;
+    }
+    let wrapper = memory.peek32(mgr + 0x64);
+    if !valid_ptr(wrapper) {
+        return false;
+    }
+    let flags = memory.peek32(wrapper + 0x2BC);
+    (flags & 0x0A00_0000) == 0x0A00_0000 && (flags & 0x0030_0000) == 0
+}
+
+/// Live state snapshot of KIU's `MenuContinue` (`MenuID = 51`, `510.zrc`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GuestContinueState {
+    pub state: u32,
+    /// Visual layout phase: `0` = Phase A (intro/hearts), `1` = Phase B (banner + choices),
+    /// `2` = Phase C (recovered loot list + OK).
+    pub phase: u8,
+    pub selected: u8,
+    pub gear_visible: bool,
+    pub recovered_count: u32,
+}
+
+/// Reads KIU's live `MenuContinue` state (`MenuID = 51`). Returns `Some(default)` if
+/// `MenuID == 51` is active before `MenuActorList` populates on the first frame.
+pub fn read_guest_continue_state(memory: &mut Memory) -> Option<GuestContinueState> {
+    let (menu_mgr, menu_id) = read_active_menu_id(memory)?;
+    if menu_id != KIU_MENU_ID_CONTINUE {
+        return None;
+    }
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let valid_heap = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    if (memory.peek32(kiu_bss(KIU_MENU_ACTOR_LIST_GUARD)) & 1) == 0 {
+        return Some(GuestContinueState::default());
+    }
+    let cached_head = memory.peek32(kiu_bss(KIU_MENU_ACTOR_LIST_PTR));
+    let head = if valid_ptr(cached_head) {
+        cached_head
+    } else {
+        KIU_MENU_ACTOR_LIST_FALLBACK_HEAD
+    };
+    let cont_key = kiu_bss(KIU_MENU_CONTINUE_KEY);
+    let work_key = kiu_bss(KIU_MENU_WORK_KEY);
+
+    let mut node = memory.peek32(head + 0x04);
+    for _ in 0..64 {
+        if !valid_ptr(node) || node == head {
+            break;
+        }
+        let actor = memory.peek32(node);
+        if valid_heap(actor) {
+            if let Some(comp) = find_actor_component(memory, actor, cont_key) {
+                let work_ok = find_actor_component(memory, actor, work_key)
+                    .is_some_and(|w| memory.peek32(w + 0x20) == menu_mgr);
+                if work_ok {
+                    let state = memory.peek32(comp + 0x24C);
+                    let phase = match state {
+                        8..=10 | 18 => 1,
+                        15..=17 => 2,
+                        _ => 0,
+                    };
+                    let selected = (memory.peek32(comp + 0x630) & 0xFF) as u8;
+                    let gear_visible = (memory.peek32(comp + 0x248) & 0x40) != 0;
+                    let recovered_count = memory.peek32(comp + 0x3E0);
+                    return Some(GuestContinueState {
+                        state,
+                        phase,
+                        selected,
+                        gear_visible,
+                        recovered_count,
+                    });
+                }
+            }
+        }
+        node = memory.peek32(node + 0x04);
+    }
+    Some(GuestContinueState::default())
+}
+
+/// Reads `MenuRestart`'s elapsed animation timer (`comp + 0x124`, `f32`) when `MenuID == 53`.
+/// Returns `Some(0.0)` before `MenuActorList` populates on the first frame.
+pub fn read_guest_restart_timer(memory: &mut Memory) -> Option<f32> {
+    let (menu_mgr, menu_id) = read_active_menu_id(memory)?;
+    if menu_id != KIU_MENU_ID_RESTART {
+        return None;
+    }
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let valid_heap = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    if (memory.peek32(kiu_bss(KIU_MENU_ACTOR_LIST_GUARD)) & 1) == 0 {
+        return Some(0.0);
+    }
+    let cached_head = memory.peek32(kiu_bss(KIU_MENU_ACTOR_LIST_PTR));
+    let head = if valid_ptr(cached_head) {
+        cached_head
+    } else {
+        KIU_MENU_ACTOR_LIST_FALLBACK_HEAD
+    };
+    let restart_key = kiu_bss(KIU_MENU_RESTART_KEY);
+    let work_key = kiu_bss(KIU_MENU_WORK_KEY);
+
+    let mut node = memory.peek32(head + 0x04);
+    for _ in 0..64 {
+        if !valid_ptr(node) || node == head {
+            break;
+        }
+        let actor = memory.peek32(node);
+        if valid_heap(actor) {
+            if let Some(comp) = find_actor_component(memory, actor, restart_key) {
+                let work_ok = find_actor_component(memory, actor, work_key)
+                    .is_some_and(|w| memory.peek32(w + 0x20) == menu_mgr);
+                if work_ok {
+                    return Some(f32::from_bits(memory.peek32(comp + 0x124)));
+                }
+            }
+        }
+        node = memory.peek32(node + 0x04);
+    }
+    Some(0.0)
+}
+
+/// Returns `true` strictly while KIU's `MenuRestart` revival cutscene (`MenuID = 53`) is active.
+pub fn read_guest_restart_active(memory: &mut Memory) -> bool {
+    read_guest_restart_timer(memory).is_some()
+}
+
+/// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
+/// onto KIU's 3DS bottom screen (`320 x 240`) for `ScreenLayout::Continue`.
+pub fn touch_on_continue(
+    win_w: u32,
+    win_h: u32,
+    top_width: f32,
+    integer: bool,
+    phase: u8,
+    x: f32,
+    y: f32,
+) -> Option<(u16, u16)> {
+    let (_, bottom_vp) =
+        zakuro_gpu::layout(win_w, win_h, ScreenLayout::Continue, top_width, integer);
+    let bottom = bottom_vp?;
+    let u = (x - bottom.x) / bottom.width;
+    let v = (y - bottom.y) / bottom.height;
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return None;
+    }
+    let wx = u * 426.66666;
+    let wy = v * 240.0;
+    let (x0, y0, w, h) = match phase {
+        1 => (198.0, 52.0, 224.0, 168.0),
+        2 => (198.0, 36.0, 224.0, 168.0),
+        _ => (218.0, 42.75, 206.0, 154.5),
+    };
+    let lx = (wx - x0) / w;
+    let ly = (wy - y0) / h;
+    if (0.0..1.0).contains(&lx) && (0.0..1.0).contains(&ly) {
+        Some((
+            (lx * 320.0).clamp(0.0, 319.0) as u16,
+            (ly * 240.0).clamp(0.0, 239.0) as u16,
+        ))
+    } else {
+        None
+    }
+}
 
 /// Center of Idol Toss's top-left Play Coin pill on the 3DS bottom screen (`320 x 240`,
 /// widget bounds `x = 0..75, y = 31..62`).
@@ -1138,6 +1361,29 @@ pub fn debug_step_chapter_segment(memory: &mut Memory, delta: i8) -> Result<Stri
     ))
 }
 
+/// Dev-only trigger (`Shift+F7`) that writes exit code `2` (Pit death) to
+/// `StageManager + 0xE8` so `MenuContinue` (`510.zrc`) and `MenuRestart` (`530.zrc`)
+/// can be verified directly during solo play.
+#[cfg(any(debug_assertions, feature = "dev-tools"))]
+pub fn debug_trigger_defeat(memory: &mut Memory) -> Result<String, &'static str> {
+    const KIU_STAGE_MANAGER_GLOBAL: u32 = 0x00D6_35E0;
+    const KIU_STAGE_EXIT_REQUEST_OFFSET: u32 = 0xE8;
+    if is_online_manager_active(memory) || read_guest_together_state(memory).is_some() {
+        return Err("disabled in multiplayer");
+    }
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let stage_mgr = memory.peek32(kiu_bss(KIU_STAGE_MANAGER_GLOBAL));
+    if !valid_ptr(stage_mgr) {
+        return Err("not in an active chapter");
+    }
+    let cur_exit = (memory.peek32(stage_mgr + KIU_STAGE_EXIT_REQUEST_OFFSET) & 0xFF) as u8 as i8;
+    if cur_exit != -1 {
+        return Err("stage transition already in progress");
+    }
+    memory.write_bytes(stage_mgr + KIU_STAGE_EXIT_REQUEST_OFFSET, &[2u8]);
+    Ok("[DEV] Triggered defeat -> Continue?".to_string())
+}
+
 /// Maps a pointer/touch position `(x, y)` in host window pixels `(win_w x win_h)`
 /// onto the 3DS bottom screen (`320 x 240`) for `ScreenLayout::NewFileProfile`.
 ///
@@ -1215,6 +1461,10 @@ pub fn touch_on_bottom(
 
     if layout == ScreenLayout::IdolToss {
         return touch_on_bottom_idol_toss(win_w, win_h, top_width, integer, false, false, x, y);
+    }
+
+    if layout == ScreenLayout::Continue {
+        return touch_on_continue(win_w, win_h, top_width, integer, 0, x, y);
     }
 
     if layout == ScreenLayout::Pause {
@@ -1535,6 +1785,10 @@ pub struct PreFrame {
     pub idol_toss_active: bool,
     pub idol_toss_modal: bool,
     pub idol_toss_reveal: bool,
+    /// Guest RAM flags for `MidstageProgress`, `MenuContinue` (`51`), and `MenuRestart` (`53`).
+    pub midstage_progress: bool,
+    pub continue_active: bool,
+    pub restart_active: bool,
 }
 
 impl PreFrame {
@@ -1582,7 +1836,18 @@ impl PreFrame {
         if self.needs_together_gpu_sync(prev_layout, prev_sub, memory) {
             return true;
         }
-        if self.idol_toss_active || prev_layout == ScreenLayout::IdolToss {
+        if self.idol_toss_active
+            || self.midstage_progress
+            || self.continue_active
+            || self.restart_active
+            || matches!(
+                prev_layout,
+                ScreenLayout::IdolToss
+                    | ScreenLayout::MidstageProgress
+                    | ScreenLayout::Continue
+                    | ScreenLayout::Restart
+            )
+        {
             return true;
         }
         !self.in_battle && !self.in_play && !self.res_battle && !self.on_pause
@@ -1606,6 +1871,7 @@ pub struct PostFrame {
     pub cauldron_state: Option<(f32, f32, u32)>,
     pub together_state: Option<(u8, u8)>,
     pub idol_toss_state: Option<(bool, bool)>,
+    pub continue_phase: Option<u8>,
 }
 
 /// Full KIU 16:9 merged-screen UI state machine shared between Switch and PC.
@@ -1620,6 +1886,11 @@ pub struct KiuUiState {
     pub profile_sub: u8,
     pub idol_toss_modal: bool,
     pub idol_toss_reveal: bool,
+    pub continue_phase: u8,
+    /// Brief holdover frames keeping `Continue` on screen across the `Continue -> Restart`
+    /// handoff until `MenuRestart`'s first frame renders (`timer > 0.0`), preventing stale
+    /// `Continue` bottom buffers from flashing over `Restart` or `TopOnly`.
+    pub continue_exit_hold: u8,
     pub how_to_play: Option<HowToPlayMode>,
     /// Remaining frames of pulsed `START` injection requested to skip the How-to-Play video.
     pub how_to_play_skip_frames: u16,
@@ -1678,6 +1949,8 @@ impl KiuUiState {
             profile_sub: 1,
             idol_toss_modal: false,
             idol_toss_reveal: false,
+            continue_phase: 0,
+            continue_exit_hold: 0,
             how_to_play: None,
             how_to_play_skip_frames: 0,
             weapon_sub: 0,
@@ -1908,6 +2181,14 @@ impl KiuUiState {
             None
         };
         let on_idol_toss_pre = idol_toss_pre.is_some();
+        let on_midstage_pre = read_guest_midstage_progress(memory) && !on_pause;
+        let guest_continue_pre = if !in_battle && !on_pause {
+            read_guest_continue_state(memory)
+        } else {
+            None
+        };
+        let on_continue_pre = guest_continue_pre.is_some();
+        let on_restart_pre = !in_battle && !on_pause && read_guest_restart_active(memory);
         self.title_quiet = if on_file_pre || on_profile_pre {
             u32::MAX
         } else if on_title && !in_battle {
@@ -1926,7 +2207,9 @@ impl KiuUiState {
             || on_together_menu_pre
             || on_file_pre
             || on_profile_pre
-            || on_idol_toss_pre)
+            || on_idol_toss_pre
+            || on_continue_pre
+            || on_restart_pre)
             && !in_battle;
 
         let effective_said = if said != 0 {
@@ -1954,6 +2237,7 @@ impl KiuUiState {
         gpu_flags.in_battle.store(in_battle, Ordering::Relaxed);
         gpu_flags.active_battle.store(res_battle, Ordering::Relaxed);
         gpu_flags.on_pause.store(on_pause, Ordering::Relaxed);
+        gpu_flags.on_midstage.store(on_midstage_pre, Ordering::Relaxed);
         gpu_flags.on_together_hud.store(on_together_hud, Ordering::Relaxed);
         let together_menu = guest_together.is_some() && !on_pause;
         let together_sub = guest_together.unwrap_or(self.together_sub);
@@ -1983,6 +2267,9 @@ impl KiuUiState {
             idol_toss_active: on_idol_toss_pre,
             idol_toss_modal: idol_toss_pre.is_some_and(|s| s.modal),
             idol_toss_reveal: idol_toss_pre.is_some_and(|s| s.reveal),
+            midstage_progress: on_midstage_pre,
+            continue_active: on_continue_pre,
+            restart_active: on_restart_pre,
         }
     }
 
@@ -2060,6 +2347,39 @@ impl KiuUiState {
 
         let guest_pause_post = read_guest_pause_state(memory);
         let on_pause_post = pre.on_pause && guest_pause_post.is_some();
+        let midstage_post = read_guest_midstage_progress(memory) && !on_pause_post;
+        let guest_continue_post = if !in_battle && !on_title_active && !on_pause_post {
+            read_guest_continue_state(memory)
+        } else {
+            None
+        };
+        let restart_timer = if !in_battle && !on_title_active && !on_pause_post {
+            read_guest_restart_timer(memory)
+        } else {
+            None
+        };
+        let on_restart_ready = restart_timer.is_some_and(|t| t > 0.0);
+        let guest_flow_check = read_guest_flow_kind(memory);
+        let continue_holding = if guest_continue_post.is_some() {
+            self.continue_exit_hold = 6;
+            false
+        } else if on_restart_ready {
+            self.continue_exit_hold = 0;
+            false
+        } else if self.continue_exit_hold > 0
+            && (restart_timer.is_some()
+                || matches!(guest_flow_check, Some(GuestFlowKind::Transition)))
+            && !in_battle
+            && !on_pause_post
+            && !on_title_active
+            && !midstage_post
+        {
+            self.continue_exit_hold -= 1;
+            true
+        } else {
+            self.continue_exit_hold = 0;
+            false
+        };
         let guest_idol_toss_post = if !in_battle && !on_title_active && !on_pause_post {
             read_guest_idol_toss_state(memory)
         } else {
@@ -2087,6 +2407,10 @@ impl KiuUiState {
         };
 
         let other_merged_post = on_pause_post
+            || midstage_post
+            || guest_continue_post.is_some()
+            || continue_holding
+            || on_restart_ready
             || on_fuse_post
             || on_cauldron_post
             || on_chapter_post
@@ -2115,6 +2439,12 @@ impl KiuUiState {
 
         let raw_desired_layout = if on_pause_post {
             merged(ScreenLayout::Pause)
+        } else if midstage_post {
+            merged(ScreenLayout::MidstageProgress)
+        } else if guest_continue_post.is_some() || continue_holding {
+            merged(ScreenLayout::Continue)
+        } else if on_restart_ready {
+            merged(ScreenLayout::Restart)
         } else if on_fuse_post {
             merged(ScreenLayout::FuseSplitDeck)
         } else if on_cauldron_post {
@@ -2339,6 +2669,21 @@ impl KiuUiState {
             None
         };
 
+        let continue_phase = if let Some(st) =
+            guest_continue_post.filter(|_| desired_layout == ScreenLayout::Continue)
+        {
+            if st.phase != self.continue_phase {
+                self.continue_phase = st.phase;
+                reset_interpolation = true;
+            }
+            Some(st.phase)
+        } else if continue_holding && desired_layout == ScreenLayout::Continue {
+            Some(self.continue_phase)
+        } else {
+            self.continue_phase = 0;
+            None
+        };
+
         PostFrame {
             layout: desired_layout,
             layout_changed,
@@ -2354,6 +2699,7 @@ impl KiuUiState {
             cauldron_state,
             together_state,
             idol_toss_state,
+            continue_phase,
         }
     }
 
@@ -2394,6 +2740,9 @@ impl KiuUiState {
                 x,
                 y,
             );
+        }
+        if self.layout == ScreenLayout::Continue {
+            return touch_on_continue(win_w, win_h, top_width, integer, self.continue_phase, x, y);
         }
         if self.layout == ScreenLayout::FileSelect && self.file_modal {
             let (_, bottom_vp) = zakuro_gpu::layout(win_w, win_h, self.layout, top_width, integer);
@@ -2563,6 +2912,9 @@ mod tests {
             ScreenLayout::NewFileProfile,
             ScreenLayout::FuseSplitDeck,
             ScreenLayout::IdolToss,
+            ScreenLayout::MidstageProgress,
+            ScreenLayout::Continue,
+            ScreenLayout::Restart,
         ] {
             assert!((effective_top_width(w4x3, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
             assert!((effective_top_width(w16x10, menu, false) - FUSE_DECK_WIDTH).abs() < 1e-4);
@@ -4084,5 +4436,160 @@ mod tests {
         assert_eq!(touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, false, true, x, y), Some((60, 60)));
         let (x, y) = px(250.0, 120.0);
         assert_eq!(touch_on_bottom_idol_toss(1280, 720, FUSE_DECK_WIDTH, false, false, true, x, y), Some((240, 120)));
+    }
+
+    #[test]
+    fn midstage_continue_and_restart_detection_touch_and_hover_safety() {
+        use zakuro_core::memory::{MemoryState, Permission};
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        mem.map(0x00A3_0000, 0x2000_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00CF_0000, 0x2001_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D6_0000, 0x2002_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x00D7_0000, 0x2003_0000, 0x0001_0000, Permission::RW, MemoryState::Private);
+        mem.map(0x0800_0000, 0x2004_0000, 0x0002_0000, Permission::RW, MemoryState::Private);
+
+        let fn_noop: u32 = 0x00A3_A110;
+        let fn_work: u32 = 0x00A3_A250;
+        mem.write_bytes(fn_noop, &0xE12F_FF1Eu32.to_le_bytes());
+        mem.write_bytes(fn_work, &0xE590_1000u32.to_le_bytes());
+        let vt_menu: u32 = 0x00CF_C5C0;
+        mem.write_bytes(vt_menu + 0x10, &fn_noop.to_le_bytes());
+        mem.write_bytes(vt_menu + 0x18, &fn_work.to_le_bytes());
+
+        // Midstage Progress detection requires CommonWindow bits 25 & 27 (accepting .bss ptrs) and excludes dialog bits 20/21.
+        let cw_mgr: u32 = 0x00D6_5000;
+        let cw_wrap: u32 = 0x00D6_5100;
+        mem.write_bytes(KIU_COMMON_WIN_MGR_GUARD, &1u32.to_le_bytes());
+        mem.write_bytes(KIU_COMMON_WIN_MGR_PTR, &cw_mgr.to_le_bytes());
+        mem.write_bytes(cw_mgr + 0x64, &cw_wrap.to_le_bytes());
+        mem.write_bytes(cw_wrap + 0x2BC, &0x0200_0000u32.to_le_bytes());
+        assert!(!read_guest_midstage_progress(&mut mem));
+        mem.write_bytes(cw_wrap + 0x2BC, &0x0A00_0000u32.to_le_bytes());
+        assert!(read_guest_midstage_progress(&mut mem));
+        mem.write_bytes(cw_wrap + 0x2BC, &0x0A10_0000u32.to_le_bytes());
+        assert!(!read_guest_midstage_progress(&mut mem));
+        mem.write_bytes(cw_wrap + 0x2BC, &0x0A20_0000u32.to_le_bytes());
+        assert!(!read_guest_midstage_progress(&mut mem));
+        mem.write_bytes(cw_wrap + 0x2BC, &0x0A00_0000u32.to_le_bytes());
+
+        // KiuUiState enters MidstageProgress even while holding in_battle across Transition flow.
+        let flags = Flags::default();
+        let mut ui = KiuUiState::new();
+        ui.bottom.played = true;
+        let pre_mid = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre_mid.midstage_progress && pre_mid.needs_frontend_gpu_sync(ScreenLayout::TopOnly, 0, &mut mem));
+        assert!(flags.on_midstage.load(Ordering::Relaxed));
+        let post_mid = ui.post_frame(&flags, &mut mem, pre_mid, false, true);
+        assert_eq!(post_mid.layout, ScreenLayout::MidstageProgress);
+        mem.write_bytes(cw_wrap + 0x2BC, &0u32.to_le_bytes());
+
+        // MenuContinue (51) RB-tree state machine: Phase A (4) -> Phase B (9) -> Phase C (16).
+        let scene_mgr: u32 = 0x0800_1200;
+        let menu_flow: u32 = 0x0800_2000;
+        let menu_mgr: u32 = 0x0800_3000;
+        let list_head: u32 = 0x00D6_4000;
+        let actor: u32 = 0x0800_4000;
+        let node: u32 = actor + 0x20C;
+        let sentinel: u32 = actor + 0x1A8;
+        let rb_cont: u32 = 0x0800_5000;
+        let rb_work: u32 = 0x0800_5040;
+        let comp: u32 = 0x0800_6000;
+        let work: u32 = 0x0800_6100;
+
+        mem.write_bytes(KIU_SCENE_MGR_GLOBAL, &scene_mgr.to_le_bytes());
+        mem.write_bytes(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET, &menu_flow.to_le_bytes());
+        mem.write_bytes(menu_flow, &vt_menu.to_le_bytes());
+        mem.write_bytes(menu_flow + 0x0C, &menu_mgr.to_le_bytes());
+        mem.write_bytes(menu_mgr + 0x72C, &(KIU_MENU_ID_CONTINUE as u32).to_le_bytes());
+        mem.write_bytes(KIU_MENU_ACTOR_LIST_GUARD, &1u32.to_le_bytes());
+        mem.write_bytes(KIU_MENU_ACTOR_LIST_PTR, &list_head.to_le_bytes());
+        mem.write_bytes(list_head, &list_head.to_le_bytes());
+        mem.write_bytes(list_head + 4, &node.to_le_bytes());
+        mem.write_bytes(node, &actor.to_le_bytes());
+        mem.write_bytes(node + 4, &list_head.to_le_bytes());
+        mem.write_bytes(actor + 0x1AC, &rb_cont.to_le_bytes());
+        mem.write_bytes(rb_cont, &comp.to_le_bytes());
+        mem.write_bytes(rb_cont + 0x08, &sentinel.to_le_bytes());
+        mem.write_bytes(rb_cont + 0x0C, &rb_work.to_le_bytes());
+        mem.write_bytes(rb_cont + 0x10, &1u32.to_le_bytes());
+        mem.write_bytes(rb_cont + 0x14, &KIU_MENU_CONTINUE_KEY.to_le_bytes());
+        mem.write_bytes(rb_work, &work.to_le_bytes());
+        mem.write_bytes(rb_work + 0x08, &sentinel.to_le_bytes());
+        mem.write_bytes(rb_work + 0x0C, &sentinel.to_le_bytes());
+        mem.write_bytes(rb_work + 0x10, &1u32.to_le_bytes());
+        mem.write_bytes(rb_work + 0x14, &KIU_MENU_WORK_KEY.to_le_bytes());
+        mem.write_bytes(work + 0x20, &menu_mgr.to_le_bytes());
+
+        mem.write_bytes(comp + 0x24C, &4u32.to_le_bytes());
+        mem.write_bytes(comp + 0x630, &1u32.to_le_bytes());
+        mem.write_bytes(comp + 0x248, &0x40u32.to_le_bytes());
+        mem.write_bytes(comp + 0x3E0, &3u32.to_le_bytes());
+        let st_a = read_guest_continue_state(&mut mem).unwrap();
+        assert_eq!(st_a.phase, 0);
+        assert_eq!(st_a.selected, 1);
+        assert!(st_a.gear_visible);
+        assert_eq!(st_a.recovered_count, 3);
+
+        mem.write_bytes(comp + 0x24C, &9u32.to_le_bytes());
+        assert_eq!(read_guest_continue_state(&mut mem).unwrap().phase, 1);
+        let pre_b = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_b = ui.post_frame(&flags, &mut mem, pre_b, false, true);
+        assert_eq!(post_b.layout, ScreenLayout::Continue);
+        assert_eq!(post_b.continue_phase, Some(1));
+
+        mem.write_bytes(comp + 0x24C, &16u32.to_le_bytes());
+        let pre_c = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_c = ui.post_frame(&flags, &mut mem, pre_c, false, true);
+        assert_eq!(post_c.layout, ScreenLayout::Continue);
+        assert_eq!(post_c.continue_phase, Some(2));
+        assert!(post_c.reset_interpolation);
+
+        // MenuRestart (53): timer == 0.0 holds Continue across 1-frame stale handoff; timer > 0.0 switches to Restart.
+        mem.write_bytes(menu_mgr + 0x72C, &(KIU_MENU_ID_RESTART as u32).to_le_bytes());
+        mem.write_bytes(rb_cont + 0x14, &KIU_MENU_RESTART_KEY.to_le_bytes());
+        mem.write_bytes(comp + 0x124, &0.0f32.to_bits().to_le_bytes());
+        assert!(read_guest_restart_active(&mut mem));
+        assert_eq!(read_guest_restart_timer(&mut mem), Some(0.0));
+        assert!(read_guest_continue_state(&mut mem).is_none());
+        let pre_r0 = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_r0 = ui.post_frame(&flags, &mut mem, pre_r0, false, true);
+        assert_eq!(post_r0.layout, ScreenLayout::Continue);
+        assert_eq!(post_r0.continue_phase, Some(2));
+
+        mem.write_bytes(comp + 0x124, &1.0f32.to_bits().to_le_bytes());
+        assert_eq!(read_guest_restart_timer(&mut mem), Some(1.0));
+        let pre_r = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_r = ui.post_frame(&flags, &mut mem, pre_r, false, true);
+        assert_eq!(post_r.layout, ScreenLayout::Restart);
+
+        // Touch mapping at 1280x720 (3x) for Continue Phases A, B, and C.
+        let px = |wx: f32, wy: f32| (wx * 3.0, wy * 3.0);
+        let (ax, ay) = px(218.0 + 103.0, 42.75 + 77.25);
+        assert_eq!(touch_on_continue(1280, 720, FUSE_DECK_WIDTH, false, 0, ax, ay), Some((160, 120)));
+        let (bx, by) = px(198.0 + 112.0, 52.0 + 84.0);
+        assert_eq!(touch_on_continue(1280, 720, FUSE_DECK_WIDTH, false, 1, bx, by), Some((160, 120)));
+        let (cx, cy) = px(198.0 + 112.0, 36.0 + 84.0);
+        assert_eq!(touch_on_continue(1280, 720, FUSE_DECK_WIDTH, false, 2, cx, cy), Some((160, 120)));
+        let (ox, oy) = px(80.0, 120.0);
+        assert_eq!(touch_on_continue(1280, 720, FUSE_DECK_WIDTH, false, 1, ox, oy), None);
+
+        // Hover safety blocks both layout-level and target-level MenuContinue hazards.
+        assert!(!menu_hover_frontend_safe(ScreenLayout::MidstageProgress, false));
+        assert!(!menu_hover_frontend_safe(ScreenLayout::Continue, false));
+        assert!(!menu_hover_frontend_safe(ScreenLayout::Restart, false));
+        for (body, entry) in [
+            ("ok", "BL_B6000"),
+            ("scr", "BL_B0000"),
+            ("sel", "BL_B4000"),
+            ("sel", "BL_B4001"),
+            ("sel", "BL_B4002"),
+            ("MenContinueBt0006", "BL_B6000_0"),
+            ("MenContinueBt0004", "BL_B4000_btn"),
+        ] {
+            assert!(
+                !aot_overrides::is_safe_frontend_hover_target(body, entry, 160, 150),
+                "expected ({body}, {entry}) to be blocked from hover auto-click"
+            );
+        }
     }
 }

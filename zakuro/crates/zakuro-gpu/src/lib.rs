@@ -275,6 +275,7 @@ pub struct Flags {
     pub on_file_modal: std::sync::atomic::AtomicBool,
     pub on_idol_toss_modal_gpu: std::sync::atomic::AtomicBool,
     pub on_idol_toss_curtain_gpu: std::sync::atomic::AtomicBool,
+    pub on_midstage: std::sync::atomic::AtomicBool,
     pub on_profile: std::sync::atomic::AtomicBool,
     pub profile_sub: std::sync::atomic::AtomicU8,
     pub on_weapon: std::sync::atomic::AtomicBool,
@@ -755,6 +756,7 @@ impl Gpu {
             && !self.resources.portraits.file_active
             && !self.resources.portraits.profile_active
             && !self.resources.portraits.idol_toss_active
+            && !self.resources.portraits.midstage_active
             && !self.resources.portraits.weapon_active
             && !self.resources.portraits.pause_active
             && !(self.resources.portraits.together_menu_active && !self.resources.portraits.together_suppressed)
@@ -1219,6 +1221,7 @@ impl Gpu {
         self.resources.portraits.in_battle = self.flags.in_battle.load(Relaxed);
         self.resources.portraits.active_battle = self.flags.active_battle.load(Relaxed);
         self.resources.portraits.pause_active = self.flags.on_pause.load(Relaxed);
+        self.resources.portraits.midstage_active = self.flags.on_midstage.load(Relaxed);
         if !self.resources.portraits.together_inband {
             self.resources.portraits.together_hud_active = self.flags.on_together_hud.load(Relaxed);
             self.resources.portraits.together_menu_active = self.flags.on_together_menu.load(Relaxed);

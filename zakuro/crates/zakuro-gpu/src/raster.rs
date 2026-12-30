@@ -1774,6 +1774,8 @@ pub(crate) struct Portraits {
     pub(crate) profile_sub: u8,
     /// whether Idol Toss (`MenuCollectionVision`, MenuID 44) single-screen mode is active.
     pub(crate) idol_toss_active: bool,
+    /// whether the Midstage Progress loading screen is active (blocks battle HUD culling).
+    pub(crate) midstage_active: bool,
     /// whether a Play Coin modal is open on Idol Toss (guest flag).
     pub(crate) idol_toss_modal: bool,
     /// whether the 3D Idol Reveal phase is active on Idol Toss (guest flag).
@@ -2553,6 +2555,7 @@ pub(crate) fn is_capturing_title(portraits: &Portraits) -> bool {
         && !portraits.solo_active
         && !portraits.file_active
         && !portraits.weapon_active
+        && !portraits.midstage_active
 }
 
 /// Kid Icarus Uprising's real-time title screen sky layer on the top screen
@@ -9624,6 +9627,7 @@ fn can_cull_top_battle_hud(portraits: &Portraits) -> bool {
         && !portraits.solo_active
         && !portraits.file_active
         && !portraits.weapon_active
+        && !portraits.midstage_active
 }
 
 /// Fast register-only pre-filter for KIU's 3DS top-right battery indicator drawn
@@ -13976,6 +13980,7 @@ pub fn draw<M: GpuMemory>(
         && !resources.portraits.file_active
         && !resources.portraits.profile_active
         && !resources.portraits.idol_toss_active
+        && !resources.portraits.midstage_active
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
         && !together_menu_live(&resources.portraits)
@@ -14294,6 +14299,7 @@ pub fn draw_immediate<M: GpuMemory>(
         && !resources.portraits.file_active
         && !resources.portraits.profile_active
         && !resources.portraits.idol_toss_active
+        && !resources.portraits.midstage_active
         && !resources.portraits.weapon_active
         && !resources.portraits.together_hud_active
         && !together_menu_live(&resources.portraits)
@@ -15134,6 +15140,7 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                 || resources.portraits.file_active
                 || resources.portraits.profile_active
                 || resources.portraits.idol_toss_active
+                || resources.portraits.midstage_active
                 || resources.portraits.weapon_active
                 || together_menu_live(&resources.portraits)
                 || resources.portraits.together_hud_active;

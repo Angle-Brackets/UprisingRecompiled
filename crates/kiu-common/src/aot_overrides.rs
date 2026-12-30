@@ -3869,6 +3869,21 @@ pub fn is_safe_frontend_hover_target(body_name: &str, entry_name: &str, hx: u16,
         return false;
     }
 
+    // Never hover-fire MenuContinue (`510.zrc`) immediate-action OK, scrollbar, or choice buttons.
+    if body_low == "ok"
+        || entry_low == "ok"
+        || body_low == "scr"
+        || entry_low == "scr"
+        || body_low == "sel"
+        || entry_low == "sel"
+        || body_low.starts_with("mencontinue")
+        || body_low.starts_with("mencmnscbar")
+        || entry_low.starts_with("bl_b6000")
+        || entry_low.starts_with("bl_b400")
+    {
+        return false;
+    }
+
     // Never hover-fire Back buttons, Scrollbars, SingleClick immediate buttons,
     // Page/Sort/Tab/OK/Cancel/Erase/Copy/Cauldron controls.
     for blocked in [

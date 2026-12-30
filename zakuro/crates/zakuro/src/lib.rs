@@ -6044,6 +6044,19 @@ impl App {
                 {
                     self.debug_step_kiu_segment(1);
                 }
+                #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                KeyCode::F7
+                    if self.modifiers.shift_key()
+                        && !self.modifiers.control_key()
+                        && !self.modifiers.alt_key()
+                        && !self.modifiers.super_key()
+                        && !keyboard_open
+                        && !self.overlay_open()
+                        && !self.paused
+                        && self.game.as_ref().is_some_and(|g| g.is_kiu) =>
+                {
+                    self.debug_trigger_kiu_defeat();
+                }
                 KeyCode::F8 if no_mods && self.game.is_some() && !keyboard_open => self.load_state(),
                 KeyCode::Delete
                     if no_cmd_mods
@@ -9381,6 +9394,8 @@ impl App {
                             | zakuro_gpu::ScreenLayout::SoloHub
                             | zakuro_gpu::ScreenLayout::ChapterSelect
                             | zakuro_gpu::ScreenLayout::IdolToss
+                            | zakuro_gpu::ScreenLayout::Continue
+                            | zakuro_gpu::ScreenLayout::Restart
                     )
                 {
                     game.detected_stage = None;
@@ -10130,6 +10145,9 @@ impl App {
                     if let Some((modal, reveal)) = post.idol_toss_state {
                         backend.set_idol_toss_state(modal, reveal);
                     }
+                    if let Some(phase) = post.continue_phase {
+                        backend.set_continue_state(phase);
+                    }
                     if post.layout_changed {
                         let target_layout = match self.android_secondary_active {
                             Some(Screen::Bottom) => zakuro_gpu::ScreenLayout::TopOnly,
@@ -10750,6 +10768,35 @@ impl App {
             }
             Err(reason) => {
                 let msg = format!("[DEV] Stage step skipped: {reason}");
+                log::info!("{msg}");
+                self.menus.toast = Some((msg, Instant::now()));
+            }
+        }
+    }
+
+    /// Dev-only hotkey handler (`Shift+F7`) that triggers an instant Pit defeat
+    /// so `MenuContinue` (`510.zrc`) and `MenuRestart` (`530.zrc`) can be verified.
+    #[cfg(any(debug_assertions, feature = "dev-tools"))]
+    fn debug_trigger_kiu_defeat(&mut self) {
+        if self.in_multiplayer_session() {
+            self.menus.toast = Some(("[DEV] Defeat trigger disabled in multiplayer".into(), Instant::now()));
+            return;
+        }
+        let Some(game) = &mut self.game else { return };
+        if !game.is_kiu {
+            return;
+        }
+        if game.kiu.out_of_play > 90 {
+            self.menus.toast = Some(("[DEV] Enter a solo chapter first".into(), Instant::now()));
+            return;
+        }
+        match kiu_common::debug_trigger_defeat(&mut game.system.memory) {
+            Ok(msg) => {
+                log::info!("{msg}");
+                self.menus.toast = Some((msg, Instant::now()));
+            }
+            Err(reason) => {
+                let msg = format!("[DEV] Defeat trigger skipped: {reason}");
                 log::info!("{msg}");
                 self.menus.toast = Some((msg, Instant::now()));
             }

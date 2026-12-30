@@ -217,6 +217,7 @@ pub struct GlPresenter {
     file_modal: bool,
     idol_toss_modal: bool,
     idol_toss_reveal: bool,
+    continue_phase: u8,
     fmv_upscale: u8,
 }
 
@@ -332,6 +333,7 @@ impl GlPresenter {
             file_modal: false,
             idol_toss_modal: false,
             idol_toss_reveal: false,
+            continue_phase: 0,
             fmv_upscale: 0,
         })
     }
@@ -617,6 +619,9 @@ impl Presenter for GlPresenter {
                 | ScreenLayout::Together
                 | ScreenLayout::NewFileProfile
                 | ScreenLayout::IdolToss
+                | ScreenLayout::MidstageProgress
+                | ScreenLayout::Continue
+                | ScreenLayout::Restart
         ) {
             if both_ready {
                 let kind: i32 = match self.arrangement {
@@ -627,6 +632,9 @@ impl Presenter for GlPresenter {
                     ScreenLayout::NewFileProfile => 5,
                     ScreenLayout::Together => 6,
                     ScreenLayout::IdolToss => 7,
+                    ScreenLayout::MidstageProgress => 8,
+                    ScreenLayout::Continue => 9,
+                    ScreenLayout::Restart => 10,
                     _ => 0,
                 };
                 let (pad0, pad1): (f32, f32) = if self.arrangement == ScreenLayout::WeaponSelect {
@@ -646,6 +654,8 @@ impl Presenter for GlPresenter {
                         if self.idol_toss_modal { 1.0 } else { 0.0 },
                         if self.idol_toss_reveal { 1.0 } else { 0.0 },
                     )
+                } else if self.arrangement == ScreenLayout::Continue {
+                    (self.continue_phase as f32, 0.0)
                 } else if self.arrangement == ScreenLayout::FileSelect {
                     (if self.file_modal { 1.0 } else { 0.0 }, 0.0)
                 } else if self.arrangement == ScreenLayout::Together {
@@ -771,6 +781,10 @@ impl Presenter for GlPresenter {
     fn set_idol_toss_state(&mut self, modal: bool, reveal: bool) {
         self.idol_toss_modal = modal;
         self.idol_toss_reveal = reveal;
+    }
+
+    fn set_continue_state(&mut self, phase: u8) {
+        self.continue_phase = phase;
     }
 
     fn set_fmv_upscale(&mut self, scale: u8) {
@@ -1416,6 +1430,9 @@ mod tests {
                 ScreenLayout::Together,
                 ScreenLayout::NewFileProfile,
                 ScreenLayout::IdolToss,
+                ScreenLayout::MidstageProgress,
+                ScreenLayout::Continue,
+                ScreenLayout::Restart,
             ] {
                 presenter.set_layout(layout_mode);
                 presenter.set_cauldron_state(210.0, 0.85, 1 | (0x201010 << 8));
@@ -1466,6 +1483,12 @@ mod tests {
             presenter.set_layout(ScreenLayout::IdolToss);
             for (modal, reveal) in [(false, false), (true, false), (false, true)] {
                 presenter.set_idol_toss_state(modal, reveal);
+                presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
+                assert_eq!(gl.get_error(), glow::NO_ERROR);
+            }
+            presenter.set_layout(ScreenLayout::Continue);
+            for phase in 0..=2u8 {
+                presenter.set_continue_state(phase);
                 presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
                 assert_eq!(gl.get_error(), glow::NO_ERROR);
             }

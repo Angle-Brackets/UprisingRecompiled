@@ -306,6 +306,15 @@ impl Backend {
         }
     }
 
+    pub fn set_continue_state(&mut self, phase: u8) {
+        match self {
+            #[cfg(not(target_os = "android"))]
+            Backend::OpenGl { presenter, .. } => presenter.set_continue_state(phase),
+            Backend::Vulkan(presenter) => presenter.set_continue_state(phase),
+            Backend::None => {}
+        }
+    }
+
     pub fn set_fmv_upscale(&mut self, scale: u8) {
         match self {
             #[cfg(not(target_os = "android"))]
