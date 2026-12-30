@@ -70,8 +70,9 @@ const RING_MAX: u64 = 64 << 20;
 /// Minimum headroom reserved past the ring flush threshold so one draw always fits.
 const RING_MIN_HEADROOM: u64 = 5 << 20;
 /// batches the GPU may be running while the next one is recorded, so the
-/// emulation goes on meanwhile.
-const IN_FLIGHT: usize = 3;
+/// emulation goes on meanwhile. macOS keeps 6 batches (3 full two-screen menu
+/// frames) of headroom before `Wait::Room` can block on MoltenVK submits.
+const IN_FLIGHT: usize = if cfg!(target_os = "macos") { 6 } else { 3 };
 
 fn ring_usage() -> vk::BufferUsageFlags {
     vk::BufferUsageFlags::VERTEX_BUFFER

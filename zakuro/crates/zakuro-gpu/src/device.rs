@@ -267,10 +267,13 @@ pub(crate) fn load_vulkan_entry() -> Result<ash::Entry, String> {
         {
             // Configure MoltenVK performance defaults before loading libMoltenVK.dylib
             // unless the user explicitly set them in the environment.
+            // Keep synchronous queue submits enabled on macOS: MoltenVK's async GCD
+            // queue can serialize `hardware.rs` batches behind `vkQueuePresentKHR` /
+            // `CAMetalLayer` waits and cause 200-1200 ms `Wait::Room` fence stalls.
             for (key, value) in [
                 ("MVK_CONFIG_FAST_MATH_ENABLED", "1"),
                 ("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1"),
-                ("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0"),
+                ("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "1"),
                 ("MVK_CONFIG_RESUME_LOST_DEVICE", "1"),
                 ("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1"),
             ] {

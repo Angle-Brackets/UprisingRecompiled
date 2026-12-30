@@ -174,7 +174,7 @@ void main() {
                 if (cmode == 1) {
                     raw_key = min(cn.r, cn.b) - cn.g - 1.8 * abs(cn.r - cn.b);
                 } else if (cmode == 2) {
-                    raw_key = min(cn.g, cn.b) - cn.r - 1.2 * abs(cn.g - cn.b);
+                    raw_key = min(cn.g, cn.b) - cn.r - 0.35 * abs(cn.g - cn.b);
                 } else if (cmode == 3) {
                     raw_key = cn.g - max(cn.r, cn.b);
                 } else {
@@ -188,6 +188,10 @@ void main() {
                     if (cmode == 1) {
                         float sp = max(min(fg_unpremul.r, fg_unpremul.b) - fg_unpremul.g, 0.0);
                         fg_unpremul.r -= sp * 0.65;
+                        fg_unpremul.b -= sp * 0.65;
+                    } else if (cmode == 2) {
+                        float sp = max(min(fg_unpremul.g, fg_unpremul.b) - fg_unpremul.r, 0.0);
+                        fg_unpremul.g -= sp * 0.65;
                         fg_unpremul.b -= sp * 0.65;
                     } else if (cmode == 3) {
                         float sp = max(fg_unpremul.g - max(fg_unpremul.r, fg_unpremul.b), 0.0);

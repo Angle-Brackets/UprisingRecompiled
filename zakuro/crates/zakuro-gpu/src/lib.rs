@@ -280,6 +280,7 @@ pub struct Flags {
     pub on_file_modal: std::sync::atomic::AtomicBool,
     pub on_idol_toss_modal_gpu: std::sync::atomic::AtomicBool,
     pub on_idol_toss_curtain_gpu: std::sync::atomic::AtomicBool,
+    pub on_menu_board_gpu_id: std::sync::atomic::AtomicU8,
     pub on_menu_board_modal_gpu: std::sync::atomic::AtomicBool,
     pub on_midstage: std::sync::atomic::AtomicBool,
     pub on_profile: std::sync::atomic::AtomicBool,
@@ -731,10 +732,22 @@ impl Gpu {
             self.resources.portraits.idol_toss_modal_seen = false;
             self.resources.portraits.idol_toss_curtain_seen = false;
             self.resources.portraits.idol_toss_new_bar_glyphs.clear();
-            let mb_modal_now =
-                self.resources.portraits.menu_board.is_some() && self.resources.portraits.menu_board_modal_seen;
+            let prev_mb_id = self.flags.on_menu_board_gpu_id.load(Relaxed);
+            let mb_rendered_id = self
+                .resources
+                .portraits
+                .menu_board
+                .as_ref()
+                .filter(|s| {
+                    self.resources.portraits.menu_board_bot_painted
+                        && (self.resources.portraits.menu_board_bot_tagged_seen || prev_mb_id == s.menu_id)
+                })
+                .map_or(0, |s| s.menu_id);
+            self.flags.on_menu_board_gpu_id.store(mb_rendered_id, Release);
+            let mb_modal_now = mb_rendered_id != 0 && self.resources.portraits.menu_board_modal_seen;
             self.flags.on_menu_board_modal_gpu.store(mb_modal_now, Relaxed);
             self.resources.portraits.menu_board_bot_painted = false;
+            self.resources.portraits.menu_board_bot_tagged_seen = false;
             self.resources.portraits.menu_board_modal_seen = false;
             let c2h_modal_now = if self.resources.portraits.weapon_active
                 && self.resources.portraits.weapon_sub == 5
@@ -1240,17 +1253,24 @@ impl Gpu {
 
     /// Sets the active declarative `MenuBoardSpec` in-band on the GPU command stream.
     pub fn set_menu_board(&mut self, spec: Option<std::sync::Arc<MenuBoardSpec>>) {
-        let p = &mut self.resources.portraits;
-        let same_id = match (&p.menu_board, &spec) {
+        let same_id = match (&self.resources.portraits.menu_board, &spec) {
             (Some(a), Some(b)) => a.menu_id == b.menu_id,
             (None, None) => true,
             _ => false,
         };
-        p.menu_board = spec;
-        if p.menu_board.is_none() || !same_id {
-            p.menu_board_bot_painted = false;
-            p.menu_board_modal_seen = false;
-            p.active_draw_tag = None;
+        self.resources.portraits.menu_board = spec;
+        if self.resources.portraits.menu_board.is_some() {
+            self.resources.portraits.clear_legacy_screen_detectors();
+            self.give_flags();
+        }
+        if self.resources.portraits.menu_board.is_none() || !same_id {
+            self.resources.portraits.menu_board_bot_painted = false;
+            self.resources.portraits.menu_board_bot_tagged_seen = false;
+            self.resources.portraits.menu_board_modal_seen = false;
+            self.resources.portraits.active_draw_tag = None;
+            self.flags
+                .on_menu_board_gpu_id
+                .store(0, std::sync::atomic::Ordering::Release);
         }
     }
 

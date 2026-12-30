@@ -1784,6 +1784,8 @@ pub(crate) struct Portraits {
     pub(crate) active_draw_tag: Option<crate::DrawTag>,
     /// Whether the bottom chroma-key clear has been painted for the current `MenuBoard` pass.
     pub(crate) menu_board_bot_painted: bool,
+    /// Whether at least one command-tagged bottom draw ran for the current `MenuBoard` pass.
+    pub(crate) menu_board_bot_tagged_seen: bool,
     /// Whether a non-parked `ModalLatch` draw was seen in the current `MenuBoard` bottom pass.
     pub(crate) menu_board_modal_seen: bool,
     /// whether a Play Coin modal is open on Idol Toss (guest flag).
@@ -1924,6 +1926,75 @@ pub(crate) struct Portraits {
 }
 
 impl Portraits {
+    /// Clears all legacy texture-heuristic screen detectors so an active declarative
+    /// `MenuBoard` can never be hijacked or flashed as `ModeSelect` / `SoloHub` / etc.
+    pub(crate) fn clear_legacy_screen_detectors(&mut self) {
+        self.fuse_first_header = 0;
+        self.fuse_frame_seen = false;
+        self.fuse_weapon_seen = false;
+        self.fuse_preview_seen = false;
+        self.fuse_active = false;
+        self.fuse_reveal = false;
+        self.fuse_missed = 0;
+        self.cauldron_mural_step = 0;
+        self.cauldron_top_seen = false;
+        self.cauldron_cursor_seen = false;
+        self.cauldron_pot_seen = false;
+        self.cauldron_active = false;
+        self.cauldron_hud_active = false;
+        self.cauldron_missed = 0;
+        self.chapter_step = 0;
+        self.chapter_crest_count = 0;
+        self.chapter_top_seen = false;
+        self.chapter_active = false;
+        self.chapter_palutena = false;
+        self.chapter_missed = 0;
+        self.mode_top_step = 0;
+        self.mode_top_seen = false;
+        self.mode_top_latched = false;
+        self.mode_bot_seen = false;
+        self.mode_rejected = false;
+        self.mode_active = false;
+        self.mode_missed = 0;
+        self.solo_top_step = 0;
+        self.solo_top_seen = false;
+        self.solo_top_latched = false;
+        self.solo_top_missed = 0;
+        self.solo_bot_seen = false;
+        self.solo_pending_active = false;
+        self.solo_active = false;
+        self.solo_missed = 0;
+        self.file_top_step = 0;
+        self.file_top_seen = false;
+        self.file_active = false;
+        self.file_bot_home_seen = false;
+        self.file_modal_seen = false;
+        self.file_modal_active = false;
+        self.file_missed = 0;
+        self.profile_top_seen = false;
+        self.profile_active = false;
+        self.profile_bot_painted = false;
+        self.profile_sub_seen = 0;
+        self.profile_sub = 0;
+        self.profile_missed = 0;
+        self.weapon_step = 0;
+        self.c2h_step = 0;
+        self.gear_step = 0;
+        self.power_step = 0;
+        self.power_bot_etc1 = false;
+        self.power_bot_latched = false;
+        self.power_set_overlay = false;
+        self.power_set_two_cols = false;
+        self.weapon_sub_seen = 0;
+        self.weapon_sub = 0;
+        self.weapon_active = false;
+        self.weapon_bot_modal = false;
+        self.c2h_modal_seen = 0;
+        self.c2h_modal_active = 0;
+        self.weapon_missed = 0;
+        self.weapon_modal_top = false;
+    }
+
     pub(crate) fn is_top_buffer(&self, color_addr: u32) -> bool {
         self.top.is_some_and(|[a, ..]| a == color_addr)
             || self.top_buffers.iter().any(|&[a, ..]| a == color_addr)
@@ -5708,6 +5779,9 @@ fn apply_menu_board_draw<M: GpuMemory>(
 
     let textured = (registers[REG_TEXTURE_CONFIG] & 1) != 0;
     let tag = resources.portraits.active_draw_tag;
+    if screen == BoardScreen::Bottom && tag.is_some() {
+        resources.portraits.menu_board_bot_tagged_seen = true;
+    }
     let modal_seen = resources.portraits.menu_board_modal_seen;
     let tag_table_arc = resources.portraits.active_tag_table.clone();
     let tag_table = tag_table_arc.as_deref();
@@ -8576,6 +8650,10 @@ pub(crate) fn note_title_draw(registers: &[u32], portraits: &mut Portraits, vert
         portraits.c2h_modal_active = 0;
         portraits.weapon_missed = 0;
         portraits.weapon_modal_top = false;
+        return;
+    }
+    if portraits.menu_board.is_some() {
+        portraits.frontend_menu_seen = true;
         return;
     }
     portraits.battle_cleared = false;
@@ -11582,7 +11660,11 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
         resources.portraits.mode_top_latched = true;
     }
 
+    if resources.portraits.menu_board.is_some() {
+        resources.portraits.clear_legacy_screen_detectors();
+    }
     if resources.portraits.in_battle
+        || resources.portraits.menu_board.is_some()
         || resources.portraits.fuse_active
         || resources.portraits.cauldron_active
         || resources.portraits.chapter_active
@@ -11625,6 +11707,7 @@ pub(crate) fn flush_portraits<M: GpuMemory>(memory: &mut M, resources: &mut Reso
     // previous screen), and track `solo_top` expiry independently of `solo_bot` so sub-menus
     // sharing a `256x256 Etc1` bottom floor (Arms Altar / Idol Toss) exit `SoloHub` cleanly.
     let solo_conflict = resources.portraits.in_battle
+        || resources.portraits.menu_board.is_some()
         || fuse_headers
         || cauldron_top
         || chapter_top
@@ -14867,6 +14950,19 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
     if portraits_on() && !resources.portraits.adding {
         if read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0 && read_float24(registers, REG_VIEWPORT_HEIGHT) == 200.0 {
             note_top_buffer(registers, resources);
+            if resources.portraits.menu_board.is_some()
+                && !resources.portraits.menu_override
+            {
+                if let Some(res) = apply_menu_board_draw(
+                    registers,
+                    memory,
+                    resources,
+                    vertices,
+                    crate::BoardScreen::Top,
+                ) {
+                    return res;
+                }
+            }
             if resources.portraits.fuse_active
                 && !resources.portraits.menu_override
                 && needs_fuse_top_adjust(registers)
@@ -15005,19 +15101,6 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                 }
                 if let Some(shaded) = shaded_in_order(registers, vertices) {
                     return draw_weapon_top(registers, memory, resources, shaded);
-                }
-            }
-            if resources.portraits.menu_board.is_some()
-                && !resources.portraits.menu_override
-            {
-                if let Some(res) = apply_menu_board_draw(
-                    registers,
-                    memory,
-                    resources,
-                    vertices,
-                    crate::BoardScreen::Top,
-                ) {
-                    return res;
                 }
             }
             if resources.portraits.idol_toss_active
@@ -15270,6 +15353,19 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
             }
             note_text(registers, resources, vertices);
         } else if on_bottom(registers) || is_bottom(registers) {
+            if resources.portraits.menu_board.is_some()
+                && !resources.portraits.menu_override
+            {
+                if let Some(res) = apply_menu_board_draw(
+                    registers,
+                    memory,
+                    resources,
+                    vertices,
+                    crate::BoardScreen::Bottom,
+                ) {
+                    return res;
+                }
+            }
             if resources.portraits.cauldron_active
                 && !resources.portraits.menu_override
                 && read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0
@@ -15372,19 +15468,6 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                 }
                 if let Some(shaded) = shaded_in_order(registers, vertices) {
                     return draw_weapon_bot(registers, memory, resources, shaded);
-                }
-            }
-            if resources.portraits.menu_board.is_some()
-                && !resources.portraits.menu_override
-            {
-                if let Some(res) = apply_menu_board_draw(
-                    registers,
-                    memory,
-                    resources,
-                    vertices,
-                    crate::BoardScreen::Bottom,
-                ) {
-                    return res;
                 }
             }
             if resources.portraits.idol_toss_active

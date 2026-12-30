@@ -65,7 +65,8 @@ action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 50.0, 
 [[boards]]
 menu_id = 16
 name = "Vault"
-chroma_key = "magenta"
+# Cyan chroma key avoids eating Vault's animated red/hot-pink/magenta selection borders.
+chroma_key = "cyan"
 bot_rect = [0.0, 0.0, 426.66666, 240.0]
 modal_dim = 0.55
 modal_rect = [85.33333, 24.0, 256.0, 192.0]
@@ -113,7 +114,8 @@ action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 58.0, 
 [[boards]]
 menu_id = 36
 name = "Records"
-chroma_key = "magenta"
+# Cyan chroma key avoids eating Records' animated hot-pink/magenta row selection highlight.
+chroma_key = "cyan"
 bot_rect = [0.0, 0.0, 426.66666, 240.0]
 modal_dim = 0.55
 modal_rect = [85.33333, 24.0, 256.0, 192.0]

@@ -2228,21 +2228,22 @@ impl KiuUiState {
             self.title_quiet.saturating_add(1)
         };
         let on_title_pre = self.title_quiet <= 15 && !in_battle && !on_file_pre && !on_profile_pre;
-        let on_bespoke_pre = on_title_pre
+        let on_auth_bespoke_pre = on_title_pre
+            || on_together_menu_pre
+            || on_idol_toss_pre
+            || on_midstage_pre
+            || on_continue_pre
+            || on_restart_pre;
+        let on_bespoke_pre = on_auth_bespoke_pre
             || gpu_flags.on_fuse.load(Ordering::Relaxed)
             || gpu_flags.on_cauldron.load(Ordering::Relaxed)
             || gpu_flags.on_chapter.load(Ordering::Relaxed)
             || gpu_flags.on_mode.load(Ordering::Relaxed)
             || gpu_flags.on_solo.load(Ordering::Relaxed)
             || gpu_flags.on_weapon.load(Ordering::Relaxed)
-            || on_together_menu_pre
             || on_file_pre
-            || on_profile_pre
-            || on_idol_toss_pre
-            || on_midstage_pre
-            || on_continue_pre
-            || on_restart_pre;
-        let menu_board_spec = if !in_battle && !on_pause && !on_bespoke_pre && !self.bottom.menu_override {
+            || on_profile_pre;
+        let menu_board_spec = if !in_battle && !on_pause && !on_auth_bespoke_pre && !self.bottom.menu_override {
             read_active_menu_id(memory).and_then(|(_, id)| menu_board::lookup_board(id))
         } else {
             None
@@ -2439,6 +2440,7 @@ impl KiuUiState {
         } else {
             None
         };
+        let guest_together_post = read_guest_together_state(memory);
         let on_bespoke_merged_post = on_pause_post
             || midstage_post
             || guest_continue_post.is_some()
@@ -2453,12 +2455,22 @@ impl KiuUiState {
             || on_profile_post
             || on_file_post
             || guest_idol_toss_post.is_some();
-        let menu_board_post = if !in_battle && !on_title_active && !on_pause_post && !on_bespoke_merged_post {
+        let on_auth_bespoke_post = on_pause_post
+            || midstage_post
+            || guest_continue_post.is_some()
+            || continue_holding
+            || on_restart_ready
+            || guest_idol_toss_post.is_some()
+            || guest_together_post.is_some();
+        let menu_board_post = if !in_battle && !on_title_active && !on_auth_bespoke_post {
             read_active_menu_id(memory).and_then(|(_, id)| menu_board::lookup_board(id))
         } else {
             None
         };
-        let guest_together_post = read_guest_together_state(memory);
+        let gpu_mb_id = gpu_flags.on_menu_board_gpu_id.load(Ordering::Acquire);
+        let menu_board_ready = menu_board_post
+            .as_ref()
+            .is_some_and(|s| gpu_mb_id == s.menu_id);
         let how_to_play_post = read_guest_how_to_play(memory);
         self.how_to_play = how_to_play_post;
         if how_to_play_post.is_none() {
@@ -2505,6 +2517,14 @@ impl KiuUiState {
             merged(ScreenLayout::Continue)
         } else if on_restart_ready {
             merged(ScreenLayout::Restart)
+        } else if menu_board_post.is_some() {
+            if menu_board_ready {
+                merged(ScreenLayout::MenuBoard)
+            } else if self.bottom.menu_override || !supports_merged_hubs {
+                ScreenLayout::LargeTop
+            } else {
+                ScreenLayout::TopOnly
+            }
         } else if on_fuse_post {
             merged(ScreenLayout::FuseSplitDeck)
         } else if on_cauldron_post {
@@ -2525,8 +2545,6 @@ impl KiuUiState {
             merged(ScreenLayout::IdolToss)
         } else if together_live || together_holding {
             merged(ScreenLayout::Together)
-        } else if menu_board_post.is_some() {
-            merged(ScreenLayout::MenuBoard)
         } else if on_title_active {
             if self.bottom.menu_override {
                 ScreenLayout::LargeTop
@@ -4709,14 +4727,25 @@ mod tests {
         let flags = Flags::default();
         for menu_id in [17u8, 16, 36] {
             mem.write_bytes(0x0821_0000 + 0x72C, &(menu_id as u32).to_le_bytes());
+            // Stale legacy `on_mode` heuristic and un-ready GPU handshake (`on_menu_board_gpu_id == 0`)
+            // must select `menu_board_spec` in `pre_frame` and hold `TopOnly` on Frame 0 (zero flash!).
+            flags.on_mode.store(true, Ordering::Relaxed);
+            flags.on_menu_board_gpu_id.store(0, Ordering::Release);
             let mut ui = KiuUiState::new();
+            let pre0 = ui.pre_frame(&flags, &mut mem, 0, false);
+            assert_eq!(pre0.menu_board_spec.as_ref().map(|b| b.menu_id), Some(menu_id));
+            assert!(pre0.needs_frontend_gpu_sync(ScreenLayout::LargeTop, 0, &mut mem));
+            let post0 = ui.post_frame(&flags, &mut mem, pre0, false, true);
+            assert_eq!(post0.layout, ScreenLayout::TopOnly);
+
+            // Once the GPU confirms it painted the tagged chroma bottom pass for `menu_id`, enter `MenuBoard`.
+            flags.on_menu_board_gpu_id.store(menu_id, Ordering::Release);
             let pre = ui.pre_frame(&flags, &mut mem, 0, false);
             assert_eq!(pre.menu_board_spec.as_ref().map(|b| b.menu_id), Some(menu_id));
-            assert!(pre.needs_frontend_gpu_sync(ScreenLayout::LargeTop, 0, &mut mem));
             let post = ui.post_frame(&flags, &mut mem, pre, false, true);
             assert_eq!(post.layout, ScreenLayout::MenuBoard);
             let params = post.menu_board_present.expect("menu_board_present");
-            let want_chroma = if menu_id == 17 { 3 } else { 1 }; // green for Options, magenta for Vault/Records
+            let want_chroma = if menu_id == 17 { 3 } else { 2 }; // green for Options, cyan for Vault/Records
             assert_eq!(params.chroma_mode, want_chroma);
             assert_eq!(params.modal_dim, 0.0);
             assert!(ui.is_menu_hover_frontend_safe());

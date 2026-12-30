@@ -2744,8 +2744,12 @@ fn coupled_60_behind(now: Instant, next_frame: Instant, interpolating: bool, sho
 /// the scheduled frame tick before presenting so `between` and `real` stay evenly
 /// spaced at ~16.67 ms instead of exhibiting 1:3 judder or overwriting `between`.
 #[inline]
-fn coupled_60_sleep_before_present(waits: bool, refresh_millihertz: Option<u32>) -> bool {
-    !waits || !refresh_millihertz.is_some_and(|mhz| mhz <= 61_000)
+fn coupled_60_sleep_before_present(
+    waits: bool,
+    refresh_millihertz: Option<u32>,
+    interpolating_pair: bool,
+) -> bool {
+    !waits || (interpolating_pair && !refresh_millihertz.is_some_and(|mhz| mhz <= 61_000))
 }
 
 /// Computes the sleep target before presenting in `coupled_60` sleep-before-present
@@ -2817,7 +2821,7 @@ fn step_coupled_60_pacing(
     let behind = coupled_60_behind(now, *next_frame, interpolating, showing_between);
     let unshown = skips_showing(playing, behind, waits, skipped);
     let reanchor = if waits {
-        (interpolating || showing_between) && behind
+        ((interpolating || showing_between) && behind) || now > *next_frame + FRAME_TIME
     } else {
         now > *next_frame + FRAME_TIME
     };
@@ -9063,7 +9067,12 @@ impl App {
             if unshown {
                 self.skipped += 1;
             } else {
-                let sleep_before = coupled_60 && coupled_60_sleep_before_present(waits, self.monitor_refresh_mhz);
+                let sleep_before = coupled_60
+                    && coupled_60_sleep_before_present(
+                        waits,
+                        self.monitor_refresh_mhz,
+                        interpolating || showing_between,
+                    );
                 if sleep_before {
                     let target = coupled_60_present_target(
                         self.next_frame,
@@ -12704,13 +12713,15 @@ mod tests {
 
     #[test]
     fn coupled_60_mailbox_pacing_eliminates_60hz_display_overwrites_on_asymmetric_pairs() {
-        assert!(coupled_60_sleep_before_present(false, Some(60_000)), "MAILBOX/IMMEDIATE must sleep before present");
-        assert!(coupled_60_sleep_before_present(false, Some(120_000)), "MAILBOX/IMMEDIATE on 120 Hz must sleep before present");
-        assert!(!coupled_60_sleep_before_present(true, Some(60_000)), "60 Hz FIFO presents before sleep");
-        assert!(coupled_60_sleep_before_present(true, Some(90_000)), "90 Hz FIFO (e.g. Steam Deck OLED) must sleep before present");
-        assert!(coupled_60_sleep_before_present(true, Some(120_000)), "120 Hz FIFO (e.g. ProMotion / Wayland / Android) must sleep before present");
-        assert!(coupled_60_sleep_before_present(true, Some(144_000)), "144 Hz FIFO must sleep before present");
-        assert!(coupled_60_sleep_before_present(true, None), "unknown refresh FIFO must sleep before present to avoid 1:3 judder");
+        assert!(coupled_60_sleep_before_present(false, Some(60_000), true), "MAILBOX/IMMEDIATE must sleep before present");
+        assert!(coupled_60_sleep_before_present(false, Some(120_000), true), "MAILBOX/IMMEDIATE on 120 Hz must sleep before present");
+        assert!(!coupled_60_sleep_before_present(true, Some(60_000), true), "60 Hz FIFO presents before sleep");
+        assert!(coupled_60_sleep_before_present(true, Some(90_000), true), "90 Hz FIFO (e.g. Steam Deck OLED) must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, Some(120_000), true), "120 Hz FIFO (e.g. ProMotion / Wayland / Android) must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, Some(144_000), true), "144 Hz FIFO must sleep before present");
+        assert!(coupled_60_sleep_before_present(true, None, true), "unknown refresh FIFO must sleep before present to avoid 1:3 judder");
+        assert!(!coupled_60_sleep_before_present(true, Some(120_000), false), "non-interpolated menus under 120 Hz FIFO must present before sleep");
+        assert!(!coupled_60_sleep_before_present(true, None, false), "non-interpolated menus under unknown-refresh FIFO must present before sleep");
 
         // Model 20 seconds (1200 frames = 600 even/odd interpolated KIU pairs) with
         // realistic asymmetric work (7.0 ms even 3D+twin VBlank, 0.5 ms odd VBlank,
@@ -12816,6 +12827,58 @@ mod tests {
         now += Duration::from_millis(90);
         assert!(!step_coupled_60_pacing(now, &mut next_frame, true, false, 0, true, true));
         assert_eq!(next_frame, now, "MAILBOX must re-anchor after a > 2 * FRAME_TIME hitch");
+    }
+
+    #[test]
+    fn coupled_60_fifo_menus_never_drop_on_promotion_and_reanchor_after_hitch() {
+        let start = Instant::now();
+        let mut now = start;
+        let mut next_frame = start;
+        let mut skipped = 0u32;
+        let mut dropped = 0u32;
+
+        // Under FIFO VSync (`waits == true`) on a 120 Hz ProMotion display dropping to 60 Hz
+        // cadence on non-interpolated menus (`interpolating = false, showing_between = false`),
+        // presenting immediately after 2 ms `emulate()` (no sleep before present) drops 0 frames.
+        assert!(!coupled_60_sleep_before_present(true, Some(120_000), false));
+        for _ in 0..120u32 {
+            now += Duration::from_millis(2);
+            let unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, false, false);
+            if unshown {
+                skipped += 1;
+                dropped += 1;
+            } else {
+                skipped = 0;
+                // Simulate blocking 60 Hz FIFO VSync present returning at `next_frame` (or slightly after).
+                now = now.max(next_frame + Duration::from_micros(200));
+            }
+            if next_frame > now {
+                now = next_frame;
+            }
+        }
+        assert_eq!(dropped, 0, "non-interpolated menus under ProMotion FIFO must drop 0 frames");
+
+        // After a 215 ms hitch on a non-interpolated menu under FIFO, `next_frame` must re-anchor
+        // immediately to `now` so subsequent frames drop 0 frames instead of cascading `MAX_SKIPPED`.
+        now += Duration::from_millis(215);
+        assert!(step_coupled_60_pacing(now, &mut next_frame, true, true, 0, false, false));
+        assert_eq!(next_frame, now, "non-interpolated FIFO must re-anchor after a > 2 * FRAME_TIME hitch");
+        let mut post_dropped = 0u32;
+        skipped = 1;
+        for _ in 0..30u32 {
+            now += Duration::from_millis(2);
+            let unshown = step_coupled_60_pacing(now, &mut next_frame, true, true, skipped, false, false);
+            if unshown {
+                skipped += 1;
+                post_dropped += 1;
+            } else {
+                skipped = 0;
+            }
+            if next_frame > now {
+                now = next_frame;
+            }
+        }
+        assert_eq!(post_dropped, 0, "post-hitch menu frames under FIFO must recover with 0 drops");
     }
 
     #[test]
