@@ -3587,8 +3587,15 @@ impl ApplicationHandler for App {
                         taken,
                     ) {
                         if down {
-                            self.cursor = (touch.location.x as f32, touch.location.y as f32);
+                            let pos = (touch.location.x as f32, touch.location.y as f32);
+                            self.cursor = pos;
                             self.cursor_inside = true;
+                            if matches!(touch.phase, winit::event::TouchPhase::Started)
+                                && self.try_toggle_kiu_menu_board_tab(pos)
+                            {
+                                self.mouse_down = false;
+                                return;
+                            }
                         }
                         self.mouse_down = down;
                         self.touch();
@@ -3879,6 +3886,10 @@ impl ApplicationHandler for App {
                 );
                 if handled_by_bind {
                     if !combo_matched && button == MouseButton::Left && !self.keyboard.aiming() && !in_top_only_battle {
+                        if !self.pointer_taken(consumed) && self.try_toggle_kiu_menu_board_tab(self.cursor) {
+                            self.mouse_down = false;
+                            return;
+                        }
                         self.mouse_down = !self.pointer_taken(consumed);
                         self.touch();
                     } else if !combo_matched
@@ -3937,6 +3948,10 @@ impl ApplicationHandler for App {
                 if button == MouseButton::Left && (self.keyboard.aiming() || in_top_only_battle) {
                     self.keyboard.fire(true);
                 } else if button == MouseButton::Left {
+                    if !self.pointer_taken(consumed) && self.try_toggle_kiu_menu_board_tab(self.cursor) {
+                        self.mouse_down = false;
+                        return;
+                    }
                     self.mouse_down = !self.pointer_taken(consumed);
                     self.touch();
                 }
@@ -5681,6 +5696,29 @@ impl App {
         })
     }
 
+    fn try_toggle_kiu_menu_board_tab(&mut self, pos: (f32, f32)) -> bool {
+        let Some(window) = self.window.as_ref() else {
+            return false;
+        };
+        let size = window.inner_size();
+        let (win_w, win_h, cursor_x, cursor_y) =
+            zakuro_gpu::stereo_unmap_pointer(size.width, size.height, self.settings.stereo(), pos.0, pos.1);
+        let eff_w = self.effective_top_width();
+        let integer = self.settings.integer_scale;
+        let hit = if let Some(game) = &mut self.game {
+            game.is_kiu
+                && self.layout == Screens::Auto
+                && game.kiu.hit_menu_board_collapse_tab(win_w, win_h, eff_w, integer, cursor_x, cursor_y)
+                && game.kiu.toggle_menu_board_collapse()
+        } else {
+            false
+        };
+        if hit {
+            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
+        }
+        hit
+    }
+
     fn toggle_together_match_team_bars(&mut self) -> bool {
         if !self.in_together_match_hud() {
             return false;
@@ -5969,6 +6007,10 @@ impl App {
                             }
                             return;
                         }
+                        if game.is_kiu && game.kiu.toggle_menu_board_collapse() {
+                            self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
+                            return;
+                        }
                     }
                 }
                 KeyCode::Backspace
@@ -6232,6 +6274,18 @@ impl App {
                 } else if button == gilrs::Button::North {
                     nav_input.show_tip = true;
                 }
+            } else if button == gilrs::Button::Start
+                && !keyboard_open
+                && !self.menus.menu_open
+                && !self.menus.settings_open
+                && !self.menus.options_open
+                && self.layout == Screens::Auto
+                && self
+                    .game
+                    .as_mut()
+                    .is_some_and(|g| g.is_kiu && g.kiu.toggle_menu_board_collapse())
+            {
+                self.play_ui_sfx(ui_sfx::UiSfxKind::Click);
             } else if button != gilrs::Button::Unknown
                 && !keyboard_open
                 && self.in_kiu_land_battle()
@@ -9339,7 +9393,7 @@ impl App {
                         pre.idol_toss_modal,
                         pre.idol_toss_reveal,
                     );
-                    game.system.set_menu_board(pre.menu_board_spec.clone());
+                    game.system.set_menu_board(pre.menu_board_spec.clone(), pre.menu_board_collapse_t);
                     if pre.reset_interpolation {
                         game.system.reset_interpolation();
                     }
@@ -9348,7 +9402,7 @@ impl App {
                     if game.is_kiu {
                         game.system.set_together_state(false, false, 0, false);
                         game.system.set_idol_toss_state(false, false, false);
-                        game.system.set_menu_board(None);
+                        game.system.set_menu_board(None, 0.0);
                         kiu_common::aot_overrides::disarm_menu_board_tag_dump();
                         kiu_common::aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
                         kiu_common::aot_overrides::set_menu_board_tagging_active(false);
@@ -9853,6 +9907,10 @@ impl App {
                 && self.android_secondary_active == Some(Screen::Bottom)
             {
                 input.touch = android_bridge::secondary_touch();
+            }
+            if game.is_kiu && !menu_blocks_pad && game.kiu.can_toggle_menu_board_collapse() {
+                // Consume controller Start (+) while on collapsible MenuBoards so it never leaks to the guest.
+                input.buttons.remove(PadState::START);
             }
             if game.is_kiu && !menu_blocks_pad && game.kiu.how_to_play.is_some() {
                 if input.buttons.intersects(PadState::START | PadState::B) {

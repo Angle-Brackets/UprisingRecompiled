@@ -1778,6 +1778,10 @@ pub(crate) struct Portraits {
     pub(crate) midstage_active: bool,
     /// Active declarative `MenuBoardSpec` (set in-band via `Gx::SetMenuBoard`).
     pub(crate) menu_board: Option<std::sync::Arc<crate::MenuBoardSpec>>,
+    /// In-band collapse lerp (`0.0` = expanded, `1.0` = collapsed) for the active `MenuBoard`.
+    pub(crate) menu_board_collapse_t: f32,
+    /// Active pixel-exact rotated PICA200 scissor `[left, bottom, right, top]` for `MenuBoard` `clip_rect`.
+    pub(crate) menu_board_scissor: Option<[i32; 4]>,
     /// Per-list command-buffer tag table active during `run_command_list`.
     pub(crate) active_tag_table: Option<std::sync::Arc<crate::CommandTagTable>>,
     /// Tag resolved for the current PICA draw command.
@@ -5783,6 +5787,130 @@ fn apply_menu_board_draw<M: GpuMemory>(
         resources.portraits.menu_board_bot_tagged_seen = true;
     }
     let modal_seen = resources.portraits.menu_board_modal_seen;
+    let collapse_t = resources.portraits.menu_board_collapse_t.clamp(0.0, 1.0);
+    let smooth_t = collapse_t * collapse_t * (3.0 - 2.0 * collapse_t);
+    let resolve_action = |rule: &crate::BoardRule| -> NodeAction {
+        let Some(collapsed) = rule.collapsed_action.as_ref() else {
+            return rule.action.clone();
+        };
+        if smooth_t <= 0.0001 {
+            return rule.action.clone();
+        }
+        let lerp = |a: f32, b: f32| a + (b - a) * smooth_t;
+        match (&rule.action, collapsed) {
+            (
+                NodeAction::Transform {
+                    scale_x: sx0,
+                    scale_y: sy0,
+                    offset_x: ox0,
+                    offset_y: oy0,
+                    pivot,
+                    clip_rect: c0,
+                    touch_box: tb0,
+                },
+                NodeAction::Transform {
+                    scale_x: sx1,
+                    scale_y: sy1,
+                    offset_x: ox1,
+                    offset_y: oy1,
+                    clip_rect: c1,
+                    touch_box: tb1,
+                    ..
+                },
+            ) => NodeAction::Transform {
+                scale_x: lerp(*sx0, *sx1),
+                scale_y: lerp(*sy0, *sy1),
+                offset_x: lerp(*ox0, *ox1),
+                offset_y: lerp(*oy0, *oy1),
+                pivot: *pivot,
+                clip_rect: if smooth_t >= 0.5 { *c1 } else { *c0 },
+                touch_box: if smooth_t >= 0.5 { *tb1 } else { *tb0 },
+            },
+            (
+                NodeAction::PaintChroma {
+                    scale_x: sx0,
+                    scale_y: sy0,
+                    offset_x: ox0,
+                    offset_y: oy0,
+                    pivot,
+                },
+                NodeAction::PaintChroma {
+                    scale_x: sx1,
+                    scale_y: sy1,
+                    offset_x: ox1,
+                    offset_y: oy1,
+                    ..
+                },
+            ) => NodeAction::PaintChroma {
+                scale_x: lerp(*sx0, *sx1),
+                scale_y: lerp(*sy0, *sy1),
+                offset_x: lerp(*ox0, *ox1),
+                offset_y: lerp(*oy0, *oy1),
+                pivot: *pivot,
+            },
+            (
+                NodeAction::Transform {
+                    scale_x: sx0,
+                    scale_y: sy0,
+                    offset_x: ox0,
+                    offset_y: oy0,
+                    pivot,
+                    clip_rect,
+                    touch_box,
+                },
+                NodeAction::Keep,
+            ) => NodeAction::Transform {
+                scale_x: lerp(*sx0, 1.0),
+                scale_y: lerp(*sy0, 1.0),
+                offset_x: lerp(*ox0, 0.0),
+                offset_y: lerp(*oy0, 0.0),
+                pivot: *pivot,
+                clip_rect: if smooth_t >= 0.999 { None } else { *clip_rect },
+                touch_box: *touch_box,
+            },
+            (
+                NodeAction::Keep,
+                NodeAction::Transform {
+                    scale_x: sx1,
+                    scale_y: sy1,
+                    offset_x: ox1,
+                    offset_y: oy1,
+                    pivot,
+                    clip_rect,
+                    touch_box,
+                },
+            ) => NodeAction::Transform {
+                scale_x: lerp(1.0, *sx1),
+                scale_y: lerp(1.0, *sy1),
+                offset_x: lerp(0.0, *ox1),
+                offset_y: lerp(0.0, *oy1),
+                pivot: *pivot,
+                clip_rect: if smooth_t >= 0.5 { *clip_rect } else { None },
+                touch_box: *touch_box,
+            },
+            (_, NodeAction::Hide) => {
+                if smooth_t >= 0.5 {
+                    NodeAction::Hide
+                } else {
+                    rule.action.clone()
+                }
+            }
+            (NodeAction::Hide, other) => {
+                if smooth_t >= 0.5 {
+                    other.clone()
+                } else {
+                    NodeAction::Hide
+                }
+            }
+            _ => {
+                if smooth_t >= 0.5 {
+                    collapsed.clone()
+                } else {
+                    rule.action.clone()
+                }
+            }
+        }
+    };
     let tag_table_arc = resources.portraits.active_tag_table.clone();
     let tag_table = tag_table_arc.as_deref();
 
@@ -5792,6 +5920,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
         .rules
         .iter()
         .find(|r| r.matches_tag(screen, tag, modal_seen, tag_table));
+    let matched_action = matched_rule.map(resolve_action);
     let has_bbox_rule = spec
         .rules
         .iter()
@@ -5799,11 +5928,11 @@ fn apply_menu_board_draw<M: GpuMemory>(
 
     let is_explicit_hide = tag.is_some()
         && !has_bbox_rule
-        && matches!(matched_rule.map(|r| &r.action), Some(NodeAction::Hide));
+        && matches!(matched_action, Some(NodeAction::Hide));
     let needs_shaded = if has_bbox_rule {
         true
-    } else if let Some(rule) = matched_rule {
-        match rule.action {
+    } else if let Some(action) = &matched_action {
+        match action {
             NodeAction::Keep => false,
             NodeAction::Hide => maybe_fade && !is_explicit_hide,
             NodeAction::PaintChroma { .. } | NodeAction::Transform { .. } | NodeAction::ModalLatch => true,
@@ -5877,13 +6006,14 @@ fn apply_menu_board_draw<M: GpuMemory>(
     }
     let draw_bbox = [left, upper, right, lower];
 
-    let rule = spec
+    let rule_action = spec
         .rules
         .iter()
-        .find(|r| r.matches_tag(screen, tag, modal_seen, tag_table) && r.bbox_overlaps(draw_bbox));
+        .find(|r| r.matches_tag(screen, tag, modal_seen, tag_table) && r.bbox_overlaps(draw_bbox))
+        .map(resolve_action);
 
     // Preserve full-screen untextured fade quads unless the bbox-matched tagged rule explicitly hides them.
-    let explicit_hide_matched = tag.is_some() && matches!(rule.map(|r| &r.action), Some(NodeAction::Hide));
+    let explicit_hide_matched = tag.is_some() && matches!(rule_action, Some(NodeAction::Hide));
     if maybe_fade
         && !explicit_hide_matched
         && (right - left) >= (scr_w - 20.0)
@@ -5910,8 +6040,8 @@ fn apply_menu_board_draw<M: GpuMemory>(
         }
     };
 
-    if let Some(rule) = rule {
-        match rule.action {
+    if let Some(action) = rule_action {
+        match action {
             NodeAction::Keep => {
                 if screen == BoardScreen::Bottom && modal_seen {
                     let mut regs_buf = copy_regs(registers);
@@ -6000,34 +6130,21 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     set_xy(v, nx, ny);
                 }
                 if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
-                    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
-                    if topology != 3 {
-                        let mut kept = Vec::with_capacity(shaded.len());
-                        for (a, b, c) in assemble(topology, shaded.len()) {
-                            let pa = to_xy(&shaded[a]);
-                            let pb = to_xy(&shaded[b]);
-                            let pc = to_xy(&shaded[c]);
-                            let min_x = pa[0].min(pb[0]).min(pc[0]);
-                            let max_x = pa[0].max(pb[0]).max(pc[0]);
-                            let min_y = pa[1].min(pb[1]).min(pc[1]);
-                            let max_y = pa[1].max(pb[1]).max(pc[1]);
-                            if max_x >= cx0 && min_x <= cx1 && max_y >= cy0 && min_y <= cy1 {
-                                kept.push(shaded[a]);
-                                kept.push(shaded[b]);
-                                kept.push(shaded[c]);
-                            }
-                        }
-                        if kept.is_empty() {
-                            return Some(Some(0));
-                        }
-                        let mut regs_buf = copy_regs(registers);
-                        let regs = &mut regs_buf[..registers.len()];
-                        regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
-                        resources.portraits.adding = true;
-                        let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
-                        resources.portraits.adding = false;
-                        return Some(res);
+                    // Pixel-exact rotated PICA200 framebuffer scissor intersecting ColorTarget
+                    // so curved/angled quads and spinning 3D drums clip crisply on Vulkan & software.
+                    let sl = (scr_h - cy1).floor().max(0.0) as i32;
+                    let sr = (scr_h - cy0).ceil().min(scr_h) as i32;
+                    let sb = (scr_w - cx1).floor().max(0.0) as i32;
+                    let st = (scr_w - cx0).ceil().min(scr_w) as i32;
+                    if sl >= sr || sb >= st {
+                        return Some(Some(0));
                     }
+                    let prev_scissor = resources.portraits.menu_board_scissor.replace([sl, sb, sr, st]);
+                    resources.portraits.adding = true;
+                    let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+                    resources.portraits.adding = false;
+                    resources.portraits.menu_board_scissor = prev_scissor;
+                    return Some(res);
                 }
                 resources.portraits.adding = true;
                 let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
@@ -15717,7 +15834,7 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
     let textures: [Option<BoundTexture>; 3] =
         std::array::from_fn(|unit| bind_texture(registers, memory, &mut resources.textures, unit, drawn[unit], past[unit]));
     log_draw(registers, memory, target_addr, (buffer_width, buffer_height), viewport);
-    let target = ColorTarget {
+    let mut target = ColorTarget {
         addr: target_addr,
         // drawing stays inside the viewport.
         left: (viewport_x.round() as i32).max(0),
@@ -15729,6 +15846,15 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
         format: target_format,
         write: std::array::from_fn(|channel| color_writable && color_mask & (1 << channel) != 0),
     };
+    if let Some([sl, sb, sr, st]) = resources.portraits.menu_board_scissor {
+        target.left = target.left.max(sl);
+        target.bottom = target.bottom.max(sb);
+        target.right = target.right.min(sr);
+        target.top = target.top.min(st);
+        if target.left >= target.right || target.bottom >= target.top {
+            return Some(0);
+        }
+    }
     let depth_map = DepthMap::read(registers);
     let depth_stencil = DepthStencil::read(registers, memory);
     // the lighting only matters to a draw whose combiners read it.

@@ -364,6 +364,8 @@ pub struct BoardRule {
     #[serde(default)]
     pub node: String,
     #[serde(default)]
+    pub mat: String,
+    #[serde(default)]
     pub is_text: Option<bool>,
     /// Optional native-space bounding-box filter (`[left, top, right, bottom]`), matching
     /// when the draw's bbox overlaps (for splitting shared meshes / text regions).
@@ -372,16 +374,23 @@ pub struct BoardRule {
     #[serde(default)]
     pub after_modal: Option<bool>,
     pub action: NodeAction,
+    /// Optional alternate action when `MenuBoardSpec::collapsible` is collapsed
+    /// (`collapse_t = 1.0`), smoothly interpolated for matching transforms/chroma masks.
+    #[serde(default)]
+    pub collapsed_action: Option<NodeAction>,
     #[serde(skip)]
     model_pat: CompiledPattern,
     #[serde(skip)]
     node_pat: CompiledPattern,
+    #[serde(skip)]
+    mat_pat: CompiledPattern,
 }
 
 impl BoardRule {
     pub fn compile(&mut self) {
         self.model_pat = CompiledPattern::compile(&self.model);
         self.node_pat = CompiledPattern::compile(&self.node);
+        self.mat_pat = CompiledPattern::compile(&self.mat);
     }
 
     #[inline]
@@ -403,6 +412,7 @@ impl BoardRule {
         let Some(tag) = tag else {
             return matches!(self.model_pat, CompiledPattern::Any)
                 && matches!(self.node_pat, CompiledPattern::Any)
+                && matches!(self.mat_pat, CompiledPattern::Any)
                 && self.is_text.is_none();
         };
         if let Some(want_text) = self.is_text {
@@ -412,6 +422,7 @@ impl BoardRule {
         }
         self.model_pat.matches(tag.model_hash, table)
             && self.node_pat.matches(tag.node_hash, table)
+            && self.mat_pat.matches(tag.mat_hash, table)
     }
 
     #[inline]
@@ -442,6 +453,17 @@ pub struct MenuBoardSpec {
     pub hover_safe: bool,
     #[serde(default)]
     pub blocked_hover_bodies: Vec<String>,
+    /// Allows the shared HUD collapse/dismiss hotkey (`H` / `Start (+)`) to toggle `collapsed_action`.
+    #[serde(default)]
+    pub collapsible: bool,
+    /// Optional slide-out pull-tab `[expanded_x, collapsed_x, y, w, h]` in logical
+    /// `426.66666 x 240.0` canvas coordinates (drawn by `present_board.frag`).
+    #[serde(default)]
+    pub collapse_tab: Option<[f32; 5]>,
+    /// Optional `0.0..=1.0` readability lift applied to dark-green foreground UI text
+    /// when composited over dark camera pixels (used by AR Cards).
+    #[serde(default)]
+    pub ar_text_lift: f32,
     #[serde(default)]
     pub rules: Vec<BoardRule>,
 }
@@ -451,6 +473,17 @@ impl MenuBoardSpec {
         for r in &mut self.rules {
             r.compile();
         }
+    }
+
+    /// Interpolates the logical `[x, y, w, h]` pull-tab rectangle for `collapse_t` in `0.0..=1.0`.
+    #[inline]
+    pub fn effective_tab_rect(&self, collapse_t: f32) -> [f32; 4] {
+        let Some([ex, cx, y, w, h]) = self.collapse_tab else {
+            return [0.0; 4];
+        };
+        let t = collapse_t.clamp(0.0, 1.0);
+        let st = t * t * (3.0 - 2.0 * t);
+        [ex + (cx - ex) * st, y, w, h]
     }
 }
 
@@ -462,6 +495,12 @@ pub struct MenuBoardPresentParams {
     pub chroma_mode: u8,
     /// `0.0..=1.0` darkening factor applied to the top backdrop when a modal is active.
     pub modal_dim: f32,
+    /// Logical `[x, y, w, h]` pull-tab rectangle (`w == 0` disables the tab).
+    pub tab_rect: [f32; 4],
+    /// Chevron direction inside the pull-tab (`+1.0` = `>`, `-1.0` = `<`).
+    pub tab_dir: f32,
+    /// `0.0..=1.0` lift applied to green UI text over dark camera feeds.
+    pub ar_text_lift: f32,
 }
 
 impl Default for MenuBoardPresentParams {
@@ -470,6 +509,9 @@ impl Default for MenuBoardPresentParams {
             bot_rect: default_bot_rect(),
             chroma_mode: 0,
             modal_dim: 0.0,
+            tab_rect: [0.0; 4],
+            tab_dir: 1.0,
+            ar_text_lift: 0.0,
         }
     }
 }
@@ -524,14 +566,22 @@ mod tests {
         let mut names = HashMap::new();
         let m_hash = fnv1a64("MenOptionTopUp0001");
         let n_hash = fnv1a64("NN_U0005");
+        let mat_hash = fnv1a64("Bt0002_base");
+        let other_mat_hash = fnv1a64("Bt0002_waku");
         names.insert(m_hash, "MenOptionTopUp0001".to_owned());
         names.insert(n_hash, "NN_U0005".to_owned());
+        names.insert(mat_hash, "Bt0002_base".to_owned());
+        names.insert(other_mat_hash, "Bt0002_waku".to_owned());
         let tag = DrawTag {
             model_hash: m_hash,
             node_hash: n_hash,
-            mat_hash: 0,
+            mat_hash,
             is_text: false,
             target_id: 0,
+        };
+        let other_mat_tag = DrawTag {
+            mat_hash: other_mat_hash,
+            ..tag
         };
         let tbl = CommandTagTable::from_spans(
             vec![CommandTagSpan { start_paddr: 0x2000_0000, end_paddr: 0x2000_0010, tag }],
@@ -542,15 +592,20 @@ mod tests {
             screen: BoardScreen::Top,
             model: "MenOptionTopUp*".to_owned(),
             node: "*0005".to_owned(),
+            mat: "Bt0002_base".to_owned(),
             is_text: Some(false),
             native_bbox: None,
             after_modal: Some(false),
             action: NodeAction::Hide,
+            collapsed_action: None,
             model_pat: CompiledPattern::Any,
             node_pat: CompiledPattern::Any,
+            mat_pat: CompiledPattern::Any,
         };
         rule.compile();
         assert!(rule.matches_tag(BoardScreen::Top, Some(tag), false, Some(&tbl)));
+        assert!(!rule.matches_tag(BoardScreen::Top, Some(other_mat_tag), false, Some(&tbl)));
+        assert!(!rule.matches_tag(BoardScreen::Top, None, false, Some(&tbl)));
         assert!(!rule.matches_tag(BoardScreen::Bottom, Some(tag), false, Some(&tbl)));
         assert!(!rule.matches_tag(BoardScreen::Top, Some(tag), true, Some(&tbl)));
     }

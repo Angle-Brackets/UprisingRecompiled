@@ -665,7 +665,7 @@ pub fn read_active_menu_id(memory: &mut Memory) -> Option<(u32, u8)> {
 fn is_known_unmerged_dual_menu(menu_id: u8) -> bool {
     matches!(
         menu_id,
-        7 | 10..=13 | 19..=25 | 30 | 35 | 38..=41 | 46..=48 | 50 | 52 | 54 | 56..=58
+        7 | 19..=25 | 30 | 35 | 38..=41 | 46..=48 | 50 | 52 | 54 | 56..=58
     )
 }
 
@@ -1805,8 +1805,9 @@ pub struct PreFrame {
     pub midstage_progress: bool,
     pub continue_active: bool,
     pub restart_active: bool,
-    /// In-band declarative `MenuBoardSpec` snapshot for `System::set_menu_board(...)`.
+    /// In-band declarative `MenuBoardSpec` snapshot and collapse lerp for `System::set_menu_board(...)`.
     pub menu_board_spec: Option<Arc<MenuBoardSpec>>,
+    pub menu_board_collapse_t: f32,
 }
 
 impl PreFrame {
@@ -1950,6 +1951,10 @@ pub struct KiuUiState {
     pub menu_board: Option<Arc<MenuBoardSpec>>,
     /// True when the active `MenuBoard` latched a non-parked modal on the previous GPU frame.
     pub menu_board_modal: bool,
+    /// User collapse/dismiss toggle state for collapsible `MenuBoard` screens (e.g. Idols, Power Portrait).
+    pub menu_board_collapsed: bool,
+    /// Smooth `0.0..=1.0` animation lerp matching `menu_board_collapsed`.
+    pub menu_board_collapse_t: f32,
     menu_board_gen: u64,
     menu_board_last_id: Option<u8>,
     /// Snapshot of the save file's UTF-16LE profile name loaded into `OnlineManager+0xCC`
@@ -1997,6 +2002,8 @@ impl KiuUiState {
             cauldron_hold: 0,
             menu_board: None,
             menu_board_modal: false,
+            menu_board_collapsed: false,
+            menu_board_collapse_t: 0.0,
             menu_board_gen: 0,
             menu_board_last_id: None,
             mp_orig_save_name: None,
@@ -2090,6 +2097,51 @@ impl KiuUiState {
             && self.menu_board.as_ref().is_none_or(|b| b.hover_safe)
     }
 
+    /// Whether the active `MenuBoard` supports the shared HUD collapse/dismiss toggle (`H` / `Start (+)`).
+    pub fn can_toggle_menu_board_collapse(&self) -> bool {
+        self.layout == ScreenLayout::MenuBoard
+            && !self.menu_board_modal
+            && self.menu_board.as_deref().is_some_and(|s| s.collapsible)
+    }
+
+    /// Toggles the active collapsible `MenuBoard`'s panel/HUD state.
+    pub fn toggle_menu_board_collapse(&mut self) -> bool {
+        if !self.can_toggle_menu_board_collapse() {
+            return false;
+        }
+        self.menu_board_collapsed = !self.menu_board_collapsed;
+        true
+    }
+
+    /// Returns `true` when host window coordinate `(x, y)` hits the active `MenuBoard` pull-tab.
+    pub fn hit_menu_board_collapse_tab(
+        &self,
+        win_w: u32,
+        win_h: u32,
+        top_width: f32,
+        integer: bool,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if self.layout != ScreenLayout::MenuBoard {
+            return false;
+        }
+        let Some(spec) = self.menu_board.as_deref() else {
+            return false;
+        };
+        menu_board::hit_collapse_tab(
+            win_w,
+            win_h,
+            top_width,
+            integer,
+            spec,
+            self.menu_board_collapse_t,
+            self.menu_board_modal,
+            x,
+            y,
+        )
+    }
+
     /// Resets battle-quiet tracking after loading a savestate.
     pub fn on_state_loaded(&mut self) {
         self.out_of_play = u32::MAX;
@@ -2100,6 +2152,8 @@ impl KiuUiState {
         self.together_bonus_choice = false;
         self.menu_board = None;
         self.menu_board_modal = false;
+        self.menu_board_collapsed = false;
+        self.menu_board_collapse_t = 0.0;
         self.menu_board_last_id = None;
         aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
         aot_overrides::set_menu_board_tagging_active(false);
@@ -2256,7 +2310,12 @@ impl KiuUiState {
             || gpu_flags.on_weapon.load(Ordering::Relaxed)
             || on_file_pre
             || on_profile_pre;
-        let menu_board_spec = if !in_battle && !on_pause && !on_auth_bespoke_pre && !self.bottom.menu_override {
+        let menu_board_spec = if !in_battle
+            && !on_pause
+            && !on_auth_bespoke_pre
+            && how_to_play.is_none()
+            && !self.bottom.menu_override
+        {
             read_active_menu_id(memory).and_then(|(_, id)| menu_board::lookup_board(id))
         } else {
             None
@@ -2271,8 +2330,31 @@ impl KiuUiState {
             } else {
                 aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
             }
+            if board_id_now != self.menu_board_last_id {
+                self.menu_board_collapsed = false;
+                self.menu_board_collapse_t = 0.0;
+            }
             self.menu_board_last_id = board_id_now;
             self.menu_board_gen = board_gen_now;
+        }
+        if let Some(spec) = &menu_board_spec {
+            if spec.collapsible {
+                let target = if self.menu_board_collapsed { 1.0 } else { 0.0 };
+                let step = 0.14;
+                if (target - self.menu_board_collapse_t).abs() <= step {
+                    self.menu_board_collapse_t = target;
+                } else if target > self.menu_board_collapse_t {
+                    self.menu_board_collapse_t += step;
+                } else {
+                    self.menu_board_collapse_t -= step;
+                }
+            } else {
+                self.menu_board_collapsed = false;
+                self.menu_board_collapse_t = 0.0;
+            }
+        } else {
+            self.menu_board_collapsed = false;
+            self.menu_board_collapse_t = 0.0;
         }
         if on_menu_board_pre || aot_overrides::is_menu_board_dump_armed() {
             aot_overrides::begin_frame_command_tags();
@@ -2338,6 +2420,7 @@ impl KiuUiState {
             continue_active: on_continue_pre,
             restart_active: on_restart_pre,
             menu_board_spec,
+            menu_board_collapse_t: self.menu_board_collapse_t,
         }
     }
 
@@ -2475,7 +2558,16 @@ impl KiuUiState {
             || on_restart_ready
             || guest_idol_toss_post.is_some()
             || guest_together_post.is_some();
-        let menu_board_post = if !in_battle && !on_title_active && !on_auth_bespoke_post {
+        let how_to_play_post = read_guest_how_to_play(memory);
+        self.how_to_play = how_to_play_post;
+        if how_to_play_post.is_none() {
+            self.how_to_play_skip_frames = 0;
+        }
+        let menu_board_post = if !in_battle
+            && !on_title_active
+            && !on_auth_bespoke_post
+            && how_to_play_post.is_none()
+        {
             read_active_menu_id(memory).and_then(|(_, id)| menu_board::lookup_board(id))
         } else {
             None
@@ -2484,11 +2576,6 @@ impl KiuUiState {
         let menu_board_ready = menu_board_post
             .as_ref()
             .is_some_and(|s| gpu_mb_id == s.menu_id);
-        let how_to_play_post = read_guest_how_to_play(memory);
-        self.how_to_play = how_to_play_post;
-        if how_to_play_post.is_none() {
-            self.how_to_play_skip_frames = 0;
-        }
         let bottom_blank = gpu_flags.bottom_blank.load(Ordering::Relaxed);
 
         let gpu_rendered_valid = gpu_flags.together_rendered_valid.load(Ordering::Acquire);
@@ -2791,12 +2878,21 @@ impl KiuUiState {
                 bot_rect: spec.bot_rect,
                 chroma_mode: spec.chroma_key.shader_code(),
                 modal_dim: if modal { spec.modal_dim } else { 0.0 },
+                tab_rect: if modal {
+                    [0.0; 4]
+                } else {
+                    spec.effective_tab_rect(self.menu_board_collapse_t)
+                },
+                tab_dir: if self.menu_board_collapse_t >= 0.5 { -1.0 } else { 1.0 },
+                ar_text_lift: spec.ar_text_lift,
             };
             self.menu_board = Some(spec);
             Some(params)
         } else {
             self.menu_board = None;
             self.menu_board_modal = false;
+            self.menu_board_collapsed = false;
+            self.menu_board_collapse_t = 0.0;
             None
         };
 
@@ -2870,6 +2966,7 @@ impl KiuUiState {
                     integer,
                     spec,
                     self.menu_board_modal,
+                    self.menu_board_collapsed,
                     x,
                     y,
                 )
@@ -4775,7 +4872,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_to_idols_switches_to_large_top_immediately_without_top_only_snap() {
+    fn vault_to_unmerged_menu_switches_to_large_top_and_collapsible_resets() {
         use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
 
         let mut mem = Memory::new(false, 64 * 1024 * 1024);
@@ -4792,20 +4889,40 @@ mod tests {
         mem.write_bytes(0x0820_0000 + 0x0C, &0x0821_0000u32.to_le_bytes());
 
         let flags = Flags::default();
-        // Start settled in Vault (`MenuID = 16`, `ScreenLayout::MenuBoard`).
+        // Start settled in Vault (`MenuID = 16`, non-collapsible `ScreenLayout::MenuBoard`).
         mem.write_bytes(0x0821_0000 + 0x72C, &16u32.to_le_bytes());
         flags.on_menu_board_gpu_id.store(16, Ordering::Release);
         let mut ui = KiuUiState::new();
         let pre_v = ui.pre_frame(&flags, &mut mem, 0, false);
         let post_v = ui.post_frame(&flags, &mut mem, pre_v, false, true);
         assert_eq!(post_v.layout, ScreenLayout::MenuBoard);
+        assert!(!ui.toggle_menu_board_collapse());
 
-        // Transitioning Vault (16) -> Idols (46) switches straight to `LargeTop` on Frame 0.
+        // Transitioning Vault (16) -> Idols (46, merged `MenuBoard`) holds `TopOnly` (no LargeTop flash!).
         mem.write_bytes(0x0821_0000 + 0x72C, &46u32.to_le_bytes());
         flags.on_menu_board_gpu_id.store(0, Ordering::Release);
         let pre_i = ui.pre_frame(&flags, &mut mem, 0, false);
         let post_i = ui.post_frame(&flags, &mut mem, pre_i, false, true);
-        assert_eq!(post_i.layout, ScreenLayout::LargeTop);
+        assert_eq!(post_i.layout, ScreenLayout::TopOnly);
+
+        // Once GPU latches Idols (46), toggle collapses & resets cleanly when leaving to MenuID 11.
+        flags.on_menu_board_gpu_id.store(46, Ordering::Release);
+        let pre_i2 = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post_i2 = ui.post_frame(&flags, &mut mem, pre_i2, false, true);
+        assert_eq!(post_i2.layout, ScreenLayout::MenuBoard);
+        assert!(ui.toggle_menu_board_collapse());
+        let pre_i3 = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre_i3.menu_board_collapse_t > 0.0);
+
+        // Transitioning Idols (46) -> unmerged dual menu (39) switches straight to `LargeTop`
+        // and resets `menu_board_collapsed` / `menu_board_collapse_t`.
+        mem.write_bytes(0x0821_0000 + 0x72C, &39u32.to_le_bytes());
+        flags.on_menu_board_gpu_id.store(0, Ordering::Release);
+        let pre_a = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(!ui.menu_board_collapsed);
+        assert_eq!(ui.menu_board_collapse_t, 0.0);
+        let post_a = ui.post_frame(&flags, &mut mem, pre_a, false, true);
+        assert_eq!(post_a.layout, ScreenLayout::LargeTop);
 
         // Transitioning Vault (16) -> ModeSelect (4) before `on_mode` latches still debounces via `TopOnly`.
         mem.write_bytes(0x0821_0000 + 0x72C, &16u32.to_le_bytes());
@@ -4819,6 +4936,51 @@ mod tests {
         let pre_m = ui.pre_frame(&flags, &mut mem, 0, false);
         let post_m = ui.post_frame(&flags, &mut mem, pre_m, false, true);
         assert_eq!(post_m.layout, ScreenLayout::TopOnly);
+
+        aot_overrides::set_menu_board_tagging_active(false);
+        aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
+    }
+
+    #[test]
+    fn how_to_play_standalone_suppresses_menu_board_to_top_only() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        let flow = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        let menu = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x0820_0000, flow.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        mem.map(0x0821_0000, menu.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        let scene_p = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x00D6_3000, scene_p.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        let scene_obj_p = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x0822_0000, scene_obj_p.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        let stage_flags_p = mem.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        mem.map(0x00EB_B000, stage_flags_p.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+
+        mem.write_bytes(kiu_bss(KIU_SCENE_MGR_GLOBAL), &0x0822_0000u32.to_le_bytes());
+        mem.write_bytes(0x0822_0000 + KIU_SCENE_MGR_FLOW_OFFSET, &0x0820_0000u32.to_le_bytes());
+        mem.write_bytes(0x0820_0000 + 0x0C, &0x0821_0000u32.to_le_bytes());
+        mem.write_bytes(kiu_bss(0x00D6_36B8), &1u32.to_le_bytes());
+        mem.write_bytes(0x0821_0000 + 0x72C, &8u32.to_le_bytes());
+
+        let flags = Flags::default();
+        let mut ui = KiuUiState::new();
+
+        // Non-standalone MenuID 8 selects `ScreenLayout::MenuBoard`.
+        mem.write_bytes(0x00EB_B778, &0u32.to_le_bytes());
+        flags.on_menu_board_gpu_id.store(8, Ordering::Release);
+        let pre_menu = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(pre_menu.menu_board_spec.is_some());
+        let post_menu = ui.post_frame(&flags, &mut mem, pre_menu, false, true);
+        assert_eq!(post_menu.layout, ScreenLayout::MenuBoard);
+
+        // `HowToPlayMode::Standalone` (0x4000) suppresses `MenuBoard` and drops immediately to `TopOnly`.
+        mem.write_bytes(0x00EB_B778, &0x0000_4000u32.to_le_bytes());
+        let pre_movie = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert_eq!(pre_movie.how_to_play, Some(HowToPlayMode::Standalone));
+        assert!(pre_movie.menu_board_spec.is_none());
+        let post_movie = ui.post_frame(&flags, &mut mem, pre_movie, false, true);
+        assert_eq!(post_movie.layout, ScreenLayout::TopOnly);
 
         aot_overrides::set_menu_board_tagging_active(false);
         aot_overrides::set_menu_board_blocked_hover_bodies(&[]);

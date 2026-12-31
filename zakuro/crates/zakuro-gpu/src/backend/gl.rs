@@ -720,6 +720,18 @@ impl Presenter for GlPresenter {
                             set_uniform_f32(gl, program, "crop.pad1", pad1);
                             if self.arrangement == ScreenLayout::MenuBoard {
                                 set_uniform_vec4(gl, program, "crop.bot_rect", self.menu_board_params.bot_rect);
+                                set_uniform_vec4(gl, program, "crop.tab_rect", self.menu_board_params.tab_rect);
+                                set_uniform_vec4(
+                                    gl,
+                                    program,
+                                    "crop.extra",
+                                    [
+                                        self.menu_board_params.tab_dir,
+                                        self.menu_board_params.ar_text_lift,
+                                        0.0,
+                                        0.0,
+                                    ],
+                                );
                             } else if self.arrangement != ScreenLayout::Together {
                                 set_uniform_i32(gl, program, "crop.layout_kind", kind);
                             }
@@ -1572,6 +1584,7 @@ mod tests {
                     bot_rect: [0.0, 0.0, 320.0, 240.0],
                     chroma_mode: cmode,
                     modal_dim: if cmode == 1 { 0.5 } else { 0.0 },
+                    ..Default::default()
                 });
                 presenter.present(ScreenImage { ..top }, ScreenImage { ..bot }, ScreenImage { ..empty }, &overlay).unwrap();
                 assert_eq!(gl.get_error(), glow::NO_ERROR);

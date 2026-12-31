@@ -171,3 +171,779 @@ action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, of
 screen = "bottom"
 model = "*"
 action = { type = "transform", scale_x = 0.57, scale_y = 0.76, offset_x = 67.0, offset_y = -20.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 38 — Music Gallery (380.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 38
+name = "Music Gallery"
+# Green chroma key protects the pink/red active cursor, blue play icon, and banner flourish.
+chroma_key = "green"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+blocked_hover_bodies = ["list_panel"]
+
+# Keep parchment chrome/marquee and title banner untouched; shift Palutena statue left.
+[[boards.rules]]
+screen = "top"
+model = "MenCollectionTopUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenColSdtstMusicUp0002"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenColSdtstMusicUp0001"
+action = { type = "transform", scale_x = 0.76, scale_y = 0.76, offset_x = -52.0, offset_y = 16.0, pivot = { kind = "center" } }
+
+# Hide flat bottom backdrop.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColSdtstMusicBt0100"
+action = { type = "hide" }
+
+# Paint scroll clip masks in lockstep with the tracklist so scrolled rows clip cleanly above marquee.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColSdtstMusicBt0105"
+action = { type = "paint_chroma", scale_x = 0.54, scale_y = 0.72, offset_x = 68.0, offset_y = -24.0, pivot = { kind = "center" } }
+
+# Pin Back button bottom-left, clear of the centered Now Playing marquee.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColViewerBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Place tracklist rows, play/stop icons, cursor, scrollbar, and CD_* text cleanly in the right column.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 68.0, offset_y = -24.0, pivot = { kind = "center" }, touch_box = [50.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 47 — Power Portrait (470.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 47
+name = "Power Portrait"
+# Cyan chroma key protects the green completion ring, white 83% interior, and Back button.
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+collapsible = true
+
+# Hide flat lavender bottom backdrop and subtitle text for maximum artwork headroom.
+[[boards.rules]]
+screen = "bottom"
+model = "MenCmnBg0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "counter"
+is_text = true
+action = { type = "hide" }
+
+# Pin Back button bottom-left; hide together with badge when dismissed via H / Start (+).
+[[boards.rules]]
+screen = "bottom"
+model = "CmnBack0000"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 4.0, offset_y = -2.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+collapsed_action = { type = "hide" }
+
+# Float CURRENT COMPLETION badge neatly in the bottom-right corner; hide via H / Start (+).
+[[boards.rules]]
+screen = "bottom"
+model = "MenColPazBt0001"
+action = { type = "transform", scale_x = 0.42, scale_y = 0.56, offset_x = 90.0, offset_y = 58.0, pivot = { kind = "center" } }
+collapsed_action = { type = "hide" }
+
+# ---------------------------------------------------------------------------
+# MenuID 46 — Idols (460.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 46
+name = "Idols"
+# Blue chroma key protects teal header, sage/cream borders, olive scrollbar, and dark icons
+# while eliminating the thin purple AA fringe over the dark navy showroom.
+chroma_key = "blue"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = false
+collapsible = true
+# Teal SDF pull-tab [expanded_x, collapsed_x, y, w, h] in logical 426.66666 x 240.0 coords.
+collapse_tab = [220.5, 414.5, 95.0, 12.2, 36.0]
+
+# Keep dark navy showroom & faction emblem untouched; shift Idol + maru_kage floor shadow left
+# together so shadows stay grounded cleanly, and lerp back to dead-center 1.0x when collapsed.
+[[boards.rules]]
+screen = "top"
+model = "MenColViewerUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+is_text = false
+action = { type = "transform", scale_x = 0.86, scale_y = 0.86, offset_x = -68.0, offset_y = 8.0, pivot = { kind = "center" } }
+collapsed_action = { type = "transform", scale_x = 1.0, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+# Hide untagged 3DS battery icon in the top-right corner.
+[[boards.rules]]
+screen = "top"
+model = "*"
+native_bbox = [360.0, 0.0, 400.0, 28.0]
+action = { type = "hide" }
+
+# Hide flat sage-green bottom backdrop and opaque sousa_base strip behind the controls legend.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColViewerBt0000"
+node = "bg"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenColViewerBt0000"
+node = "sousa_base"
+action = { type = "hide" }
+
+# Pin Back bottom-left and AR Camera shortcut bottom-right (remain clickable while collapsed).
+[[boards.rules]]
+screen = "bottom"
+model = "MenColViewerBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 4.0, offset_y = -2.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenColViewerBt0002"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = -8.0, offset_y = -4.0, pivot = { kind = "custom", x = 320.0, y = 240.0 }, touch_box = [264.0, 194.0, 320.0, 240.0] }
+
+# Float lore card, teal header, sousa legend, scrollbar, and BtViewerBg text right;
+# slide cleanly off the right screen edge when collapsed via pull-tab or H / Start (+).
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 84.0, offset_y = -6.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 218.0] }
+collapsed_action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 260.0, offset_y = -6.0, pivot = { kind = "center" } }
+
+# ---------------------------------------------------------------------------
+# MenuID 48 — Offering (480.zrc Palutena / 481.zrc Viridi)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 48
+name = "Offering"
+# Cyan chroma key avoids eating Palutena's pink/gold or Viridi's emerald/nature palettes.
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = false
+
+# Keep celestial sky and goddess model (BosPalu00 in both 480.zrc & 481.zrc) unobstructed;
+# narrow the gold total-offered plaque + upCounter onto the bottom-left dock slot.
+[[boards.rules]]
+screen = "top"
+model = "MenColGifUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "BosPalu00"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenColGifUp0002"
+action = { type = "transform", scale_x = 0.50, scale_y = 0.80, offset_x = -105.0, offset_y = 0.0, pivot = { kind = "custom", x = 200.0, y = 215.0 } }
+
+[[boards.rules]]
+screen = "top"
+model = "upCounter"
+is_text = true
+action = { type = "transform", scale_x = 0.50, scale_y = 0.80, offset_x = -105.0, offset_y = 0.0, pivot = { kind = "custom", x = 200.0, y = 215.0 } }
+
+# Hide flat lavender bottom backdrop.
+[[boards.rules]]
+screen = "bottom"
+model = "MenCmnBg0000"
+action = { type = "hide" }
+
+# Center the intro warning parchment dialog cleanly below Palutena in the sky beam.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColGifBt0005"
+action = { type = "transform", scale_x = 0.50, scale_y = 0.6667, offset_x = 0.0, offset_y = 14.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "warning"
+is_text = true
+action = { type = "transform", scale_x = 0.50, scale_y = 0.6667, offset_x = 0.0, offset_y = 14.0, pivot = { kind = "center" } }
+
+# Compact Back button in the top-left corner.
+[[boards.rules]]
+screen = "bottom"
+model = "CmnBack0000"
+action = { type = "transform", scale_x = 0.525, scale_y = 0.70, offset_x = 4.5, offset_y = -194.0, pivot = { kind = "custom", x = 0.0, y = 204.0 }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Heart Pouch + counter split into the top-right corner.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColGifBt0002"
+node = "heart"
+action = { type = "transform", scale_x = 0.60, scale_y = 0.80, offset_x = -6.0, offset_y = -176.0, pivot = { kind = "custom", x = 320.0, y = 182.0 } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenColGifBt0002"
+node = "Plt_MenColGifBt0002"
+action = { type = "transform", scale_x = 0.60, scale_y = 0.80, offset_x = -6.0, offset_y = -176.0, pivot = { kind = "custom", x = 320.0, y = 182.0 } }
+
+# Hide the bottom black frame/semicircle cradle (`NN_B2000` with `Bt0002_base`) so Palutena
+# and the standalone pink OFFER heart have zero black backdrop artifacts.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColGifBt0002"
+node = "NN_B2000"
+mat = "Bt0002_base"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "counter"
+is_text = true
+action = { type = "transform", scale_x = 0.60, scale_y = 0.80, offset_x = -6.0, offset_y = -176.0, pivot = { kind = "custom", x = 320.0, y = 182.0 } }
+
+# Standalone pink OFFER heart button placed right beside the tumbler.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColGifBt0004"
+action = { type = "transform", scale_x = 0.5625, scale_y = 0.75, offset_x = 131.0, offset_y = 9.0, pivot = { kind = "custom", x = 160.0, y = 206.0 }, touch_box = [122.0, 178.0, 198.0, 238.0] }
+
+# 7-digit Offering tumbler ONLY (pixel-exact scissor trims top semicircle dish & bottom black cradle).
+[[boards.rules]]
+screen = "bottom"
+model = "MenColGifBt0002"
+action = { type = "transform", scale_x = 0.3365, scale_y = 0.4487, offset_x = 47.5, offset_y = 83.2, pivot = { kind = "custom", x = 160.0, y = 131.5 }, clip_rect = [154.0, 192.0, 261.0, 237.5], touch_box = [0.0, 82.0, 320.0, 181.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenColGifBt0003"
+action = { type = "transform", scale_x = 0.3365, scale_y = 0.4487, offset_x = 47.5, offset_y = 83.2, pivot = { kind = "custom", x = 160.0, y = 131.5 } }
+
+# ---------------------------------------------------------------------------
+# MenuID 54 — AR Cards (540.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 54
+name = "AR Cards"
+# Magenta chroma key strips pale mint lined paper without eating green UI icons/text.
+chroma_key = "magenta"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+# Gently brighten dark-green AR text when rendered over dark/no-camera top feeds.
+ar_text_lift = 0.74
+
+# Hide flat pale-mint lined backdrop.
+[[boards.rules]]
+screen = "bottom"
+model = "MenCmnBg0000"
+action = { type = "hide" }
+
+# Pin top-left L? and top-right ?R hints into the outer viewfinder corners.
+[[boards.rules]]
+screen = "bottom"
+model = "MenCollectionArBt0009"
+node = "Lbase"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 4.0, offset_y = 2.0, pivot = { kind = "origin" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "CameraIcon"
+is_text = true
+native_bbox = [0.0, 0.0, 160.0, 48.0]
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 4.0, offset_y = 2.0, pivot = { kind = "origin" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenCollectionArBt0009"
+node = "Rbase"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = -4.0, offset_y = 2.0, pivot = { kind = "custom", x = 320.0, y = 0.0 } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "CameraIcon"
+is_text = true
+native_bbox = [160.0, 0.0, 320.0, 48.0]
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = -4.0, offset_y = 2.0, pivot = { kind = "custom", x = 320.0, y = 0.0 } }
+
+# Pin Back button bottom-left.
+[[boards.rules]]
+screen = "bottom"
+model = "CmnBack0000"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 4.0, offset_y = -2.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Float center prompt + AR card icon lower-center over the live 16:9 camera feed.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.5625, scale_y = 0.75, offset_x = 0.0, offset_y = 46.0, pivot = { kind = "center" }, touch_box = [0.0, 48.0, 320.0, 194.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 8 — How to Play (080.zrc — shared Palutena & Viridi)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 8
+name = "How to Play"
+chroma_key = "magenta"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+# Keep full-bleed white backdrop untouched; uniformly scale blue header + 3-panel
+# movie preview + STEP title left at exact 1:1 native aspect (zero squashing).
+[[boards.rules]]
+screen = "top"
+model = "MenHowtoplayUp0000"
+node = "bse"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenHowtoplayUp0000"
+action = { type = "transform", scale_x = 0.525, scale_y = 0.525, offset_x = -86.0, offset_y = -2.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpBG"
+is_text = true
+action = { type = "transform", scale_x = 0.525, scale_y = 0.525, offset_x = -86.0, offset_y = -2.0, pivot = { kind = "center" } }
+
+# Hide untagged 3DS battery icon in top-right corner if present.
+[[boards.rules]]
+screen = "top"
+model = "*"
+native_bbox = [360.0, 0.0, 400.0, 28.0]
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "transform", scale_x = 0.525, scale_y = 0.525, offset_x = -86.0, offset_y = -2.0, pivot = { kind = "center" } }
+
+# Hide green/yellow bottom backdrop and opaque top black strip (`MenHowtoplayBt0002 / NN_B0003`).
+[[boards.rules]]
+screen = "bottom"
+model = "MenHowtoplayBt0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenHowtoplayBt0002"
+node = "NN_B0003"
+action = { type = "hide" }
+
+# Paint scroll-clip mask (`MenHowtoplayBt9999 / NN_B0002`) in exact lockstep with the list.
+[[boards.rules]]
+screen = "bottom"
+model = "MenHowtoplayBt9999"
+node = "NN_B0002"
+action = { type = "paint_chroma", scale_x = 0.45, scale_y = 0.60, offset_x = 88.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+# Move native top-left Back button (`NN_B0000`) down to bottom-left corner at exact 1:1 square pixels.
+[[boards.rules]]
+screen = "bottom"
+model = "MenHowtoplayBt9999"
+node = "NN_B0000"
+action = { type = "transform", scale_x = 0.5625, scale_y = 0.75, offset_x = 10.0, offset_y = 200.0, pivot = { kind = "origin" }, touch_box = [0.0, 0.0, 56.0, 44.0] }
+
+# Place View All pill, 6-row tutorial list, red selection ribbon, scrollbar & text on the right,
+# scissor-clipped cleanly below row 6 so row 7 never peeks beneath the bottom mask.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 88.0, offset_y = 0.0, pivot = { kind = "center" }, clip_rect = [0.0, 0.0, 320.0, 187.5], touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 10 — Practice Hub (100.zrc / 101.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 10
+name = "Practice Hub"
+chroma_key = "magenta"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+# Keep top banner and rainbow parchment filigree full-bleed untouched.
+[[boards.rules]]
+screen = "top"
+model = "MenTrymissionUp*"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "UpBG"
+is_text = true
+action = { type = "keep" }
+
+# Hide untagged 3DS battery icon in top-right corner if present.
+[[boards.rules]]
+screen = "top"
+model = "*"
+native_bbox = [360.0, 0.0, 400.0, 28.0]
+action = { type = "hide" }
+
+# Hide flat purple bottom backdrop.
+[[boards.rules]]
+screen = "bottom"
+model = "MenTrymissionBt0000"
+action = { type = "hide" }
+
+# Pin Back button bottom-left.
+[[boards.rules]]
+screen = "bottom"
+model = "MenTrymissionBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 4.0, offset_y = -2.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Lift Air Battle & Land Battle arrows cleanly into the open parchment below the black banner,
+# with a generous ~50-65 px gap above Gear and non-overlapping touch boxes.
+[[boards.rules]]
+screen = "bottom"
+model = "MenTrymissionBt0001"
+action = { type = "transform", scale_x = 0.36, scale_y = 0.48, offset_x = 92.0, offset_y = 28.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 90.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenTrymissionBt0002"
+action = { type = "transform", scale_x = 0.36, scale_y = 0.48, offset_x = 92.0, offset_y = 28.0, pivot = { kind = "center" }, touch_box = [0.0, 91.0, 320.0, 188.0] }
+
+# Place Gear spear cleanly below with generous open parchment gap.
+[[boards.rules]]
+screen = "bottom"
+model = "MenTrymissionBt0003"
+action = { type = "transform", scale_x = 0.42, scale_y = 0.56, offset_x = 84.0, offset_y = 34.0, pivot = { kind = "center" }, touch_box = [60.0, 189.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 11 — Arms Altar Hub (110.zrc / 111.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 11
+name = "Arms Altar"
+# Green chroma key protects pink Redeem Hearts glow, blue/gold Gear, and violet Fuse Weapons.
+chroma_key = "green"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+# Keep full-width background & description strip untouched; shift Sanctuary beam,
+# 3D weapon, props (including Viridi's MenAlterUp1000) & title onto the left half.
+[[boards.rules]]
+screen = "top"
+model = "UpBG"
+is_text = true
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterUp0000"
+action = { type = "keep" }
+
+# Viridi's Domain (`111.zrc`) adds `MenAlterUp1000` inside `mdl/25.bcres` as part of the full-bleed backdrop.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterUp1000"
+action = { type = "keep" }
+
+# Shift title left to clear the right-hand buttons; center the 3D weapon/chalice inside the Sanctuary arch.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterUp0001"
+node = "NN_U0000"
+action = { type = "transform", scale_x = 0.88, scale_y = 0.88, offset_x = -148.0, offset_y = 14.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterUp0001"
+node = "NN_U0004"
+action = { type = "transform", scale_x = 0.88, scale_y = 0.88, offset_x = -148.0, offset_y = 14.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterUp0001"
+node = "NN_U0005"
+action = { type = "transform", scale_x = 0.88, scale_y = 0.88, offset_x = -148.0, offset_y = 14.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterUp*"
+action = { type = "transform", scale_x = 0.85, scale_y = 0.85, offset_x = -96.0, offset_y = 16.0, pivot = { kind = "center" } }
+
+# Hide untagged 3DS battery icon in top-right corner if present.
+[[boards.rules]]
+screen = "top"
+model = "*"
+native_bbox = [360.0, 0.0, 400.0, 28.0]
+action = { type = "hide" }
+
+# Hide flat bottom backdrop.
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterBt0000"
+action = { type = "hide" }
+
+# Pin Back button bottom-left.
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 4.0, offset_y = -2.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Group all 4 altar buttons cohesively on the right preserving native bottom-screen orientation.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.42, scale_y = 0.56, offset_x = 84.0, offset_y = -6.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 12 — Buy Weapons (120.zrc / 121.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 12
+name = "Buy Weapons"
+# Cyan chroma key protects pink selection highlight, crimson Equipped tab, and red prices.
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.72
+modal_rect = [156.0, 46.0, 232.0, 174.0]
+hover_safe = true
+
+# Keep full-bleed background, top black header bar, and swirls untouched.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0100"
+action = { type = "keep" }
+
+# Move 3D weapon (`Dynamic_00`) down and further right beneath the 6 modifier bars.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0101"
+node = "NN_U0001"
+action = { type = "transform", scale_x = 0.72, scale_y = 0.72, offset_x = 208.0, offset_y = 64.0, pivot = { kind = "center" } }
+
+# Hide native weapon blue drop-shadow (`NN_U0004` `Dynamic_01`) so it doesn't float behind the Shop List.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0101"
+node = "NN_U0004"
+action = { type = "hide" }
+
+# Keep Palutena + wooden price sign (`NN_U0102` `lm03`) flush bottom-left.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0101"
+node = "NN_U0102"
+action = { type = "keep" }
+
+# Move weapon-category medallion (`NN_U0000` `Dynamic_03`) cleanly down to hug the left of the 3D weapon.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0101"
+node = "NN_U0000"
+action = { type = "transform", scale_x = 0.74, scale_y = 0.74, offset_x = 18.0, offset_y = 6.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0103"
+action = { type = "keep" }
+
+# Hide off-screen floating mini-heart sprites (`heart*`) that shift into slot 6.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+node = "heart"
+native_bbox = [350.0, 0.0, 600.0, 240.0]
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+node = "heart1"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+node = "heart2"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+node = "heart3"
+action = { type = "hide" }
+
+# Shift Heart Pouch (462730) + digits cleanly beside Palutena's price sign bottom-center-left.
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+action = { type = "transform", scale_x = 0.78, scale_y = 0.78, offset_x = -170.0, offset_y = 6.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpHeart"
+is_text = true
+action = { type = "transform", scale_x = 0.78, scale_y = 0.78, offset_x = -170.0, offset_y = 6.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpPrice"
+is_text = true
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "UpStatusBg"
+is_text = true
+action = { type = "keep" }
+
+# Hide untagged 3DS battery icon in top-right corner if present.
+[[boards.rules]]
+screen = "top"
+model = "*"
+native_bbox = [360.0, 0.0, 400.0, 28.0]
+action = { type = "hide" }
+
+# Hide flat bottom wallpaper and dark maroon footer slab under the list.
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterbuyBt0100"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterbuyBt0101"
+action = { type = "hide" }
+
+# Purchase confirmation modal (`No` / `Yes` + prompt text).
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterbuyBt0130"
+action = { type = "modal_latch" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+after_modal = true
+action = { type = "modal_latch" }
+
+# Compact Back button nestled cleanly at top-left inside the black header bar (zero overlap with Y Equipped).
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterbuyBt9999"
+action = { type = "transform", scale_x = 0.42, scale_y = 0.56, offset_x = 6.0, offset_y = -200.0, pivot = { kind = "custom", x = 0.0, y = 204.0 }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Expanded upper-left Shop List (Y Equipped + 7 rows), clearing both top black header bar and Palutena.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.465, scale_y = 0.62, offset_x = -83.0, offset_y = -15.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 13 — Treasure Hunt (130.zrc — shared Palutena & Viridi)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 13
+name = "Treasure Hunt"
+chroma_key = "green"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+# Keep full-bleed board aura + thorny vines, centered top black arched header + title,
+# and full-width bottom reward pill (`Idol | Orne` / `Power | ...`) untouched.
+[[boards.rules]]
+screen = "top"
+model = "MenStockroomUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenStockroomUp0001"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "UpWin1"
+is_text = true
+action = { type = "keep" }
+
+# Cream objective card: large, crisp, and completely clear of the right grid & bottom pill.
+[[boards.rules]]
+screen = "top"
+model = "MenStockroomUp0002"
+action = { type = "transform", scale_x = 0.74, scale_y = 0.68, offset_x = -144.0, offset_y = 14.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpWin2"
+is_text = true
+action = { type = "transform", scale_x = 0.74, scale_y = 0.68, offset_x = -144.0, offset_y = 14.0, pivot = { kind = "center" } }
+
+# Hide untagged 3DS battery icon in top-right corner if present.
+[[boards.rules]]
+screen = "top"
+model = "*"
+native_bbox = [360.0, 0.0, 400.0, 28.0]
+action = { type = "hide" }
+
+# Center 3D Idol / Aura / Power reward icon above the cream objective card in the left column.
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "transform", scale_x = 0.64, scale_y = 0.64, offset_x = -32.0, offset_y = -48.0, pivot = { kind = "center" } }
+
+# Hide flat bottom backdrop.
+[[boards.rules]]
+screen = "bottom"
+model = "MenStockroomBt0000"
+action = { type = "hide" }
+
+# Confirmation / Golden Feather modal dialog.
+[[boards.rules]]
+screen = "bottom"
+model = "MenCmnWindowBt0000"
+action = { type = "modal_latch" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+after_modal = true
+action = { type = "modal_latch" }
+
+# Pin compact Back button bottom-left clear of the reward pill.
+[[boards.rules]]
+screen = "bottom"
+model = "MenStockroomBt9999"
+action = { type = "transform", scale_x = 0.525, scale_y = 0.70, offset_x = 2.0, offset_y = 0.0, pivot = { kind = "custom", x = 0.0, y = 240.0 }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Lift 12x10 mural grid, feathers, L/R tabs & counter neatly between top header and bottom pill.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 79.0, offset_y = -8.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }

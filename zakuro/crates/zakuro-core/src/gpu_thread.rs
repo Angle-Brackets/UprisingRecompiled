@@ -39,7 +39,7 @@ pub(crate) enum Gx {
     Register { offset: u32, value: u32 },
     SetTogetherState { menu_active: bool, hud_active: bool, sub: u8, dialog_active: bool },
     SetIdolTossState { active: bool, modal: bool, reveal: bool },
-    SetMenuBoard(Option<std::sync::Arc<zakuro_gpu::MenuBoardSpec>>),
+    SetMenuBoard { spec: Option<std::sync::Arc<zakuro_gpu::MenuBoardSpec>>, collapse_t: f32 },
     EndFrame,
 }
 
@@ -57,7 +57,7 @@ impl Gx {
             Gx::Dma { .. } => 7,
             Gx::SetTogetherState { .. } => 8,
             Gx::SetIdolTossState { .. } => 9,
-            Gx::SetMenuBoard(_) => 10,
+            Gx::SetMenuBoard { .. } => 10,
         }
     }
 }
@@ -150,7 +150,7 @@ fn execute_job(gpu: &mut Gpu, gx: Gx, guest: &mut GuestMemory<'_>, renderer: &mu
         Gx::SetIdolTossState { active, modal, reveal } => {
             gpu.set_idol_toss_state(active, modal, reveal)
         }
-        Gx::SetMenuBoard(spec) => gpu.set_menu_board(spec),
+        Gx::SetMenuBoard { spec, collapse_t } => gpu.set_menu_board(spec, collapse_t),
         Gx::EndFrame => renderer.end_frame(),
     }
 }

@@ -1251,8 +1251,8 @@ impl Gpu {
         }
     }
 
-    /// Sets the active declarative `MenuBoardSpec` in-band on the GPU command stream.
-    pub fn set_menu_board(&mut self, spec: Option<std::sync::Arc<MenuBoardSpec>>) {
+    /// Sets the active declarative `MenuBoardSpec` and collapse lerp in-band on the GPU command stream.
+    pub fn set_menu_board(&mut self, spec: Option<std::sync::Arc<MenuBoardSpec>>, collapse_t: f32) {
         let same_id = match (&self.resources.portraits.menu_board, &spec) {
             (Some(a), Some(b)) => a.menu_id == b.menu_id,
             (None, None) => true,
@@ -1260,6 +1260,7 @@ impl Gpu {
         };
         self.resources.portraits.menu_board = spec;
         if self.resources.portraits.menu_board.is_some() {
+            self.resources.portraits.menu_board_collapse_t = collapse_t.clamp(0.0, 1.0);
             self.resources.portraits.clear_legacy_screen_detectors();
             self.give_flags();
         }
@@ -1267,6 +1268,10 @@ impl Gpu {
             self.resources.portraits.menu_board_bot_painted = false;
             self.resources.portraits.menu_board_bot_tagged_seen = false;
             self.resources.portraits.menu_board_modal_seen = false;
+            self.resources.portraits.menu_board_scissor = None;
+            if self.resources.portraits.menu_board.is_none() {
+                self.resources.portraits.menu_board_collapse_t = 0.0;
+            }
             self.resources.portraits.active_draw_tag = None;
             self.flags
                 .on_menu_board_gpu_id

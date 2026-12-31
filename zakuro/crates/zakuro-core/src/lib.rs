@@ -1284,9 +1284,13 @@ impl System {
         self.queue_gx(Gx::SetIdolTossState { active, modal, reveal }, None);
     }
 
-    /// Queues a declarative `MenuBoardSpec` in-band on the GPU command stream.
-    pub fn set_menu_board(&mut self, spec: Option<std::sync::Arc<zakuro_gpu::MenuBoardSpec>>) {
-        self.queue_gx(Gx::SetMenuBoard(spec), None);
+    /// Queues a declarative `MenuBoardSpec` and collapse lerp in-band on the GPU command stream.
+    pub fn set_menu_board(
+        &mut self,
+        spec: Option<std::sync::Arc<zakuro_gpu::MenuBoardSpec>>,
+        collapse_t: f32,
+    ) {
+        self.queue_gx(Gx::SetMenuBoard { spec, collapse_t }, None);
     }
 
     pub fn set_framebuffer(

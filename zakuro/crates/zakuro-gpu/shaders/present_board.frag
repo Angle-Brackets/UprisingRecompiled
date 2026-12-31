@@ -26,7 +26,23 @@ layout(push_constant) uniform BoardCrop {
     int pad2;
     int mode;
     vec4 bot_rect;
+    vec4 tab_rect;
+    vec4 extra; // x = tab_dir (+1 right chevron, -1 left chevron), y = ar_text_lift (0..1)
 } crop;
+
+float sd_segment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a;
+    vec2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+float sd_rounded_left_box(vec2 p, vec2 half_size, float rad) {
+    vec2 q = p;
+    float r = (q.x < 0.0) ? rad : 0.0;
+    vec2 d = abs(q) - half_size + vec2(r, r);
+    return min(max(d.x, d.y), 0.0) + length(max(d, vec2(0.0))) - r;
+}
 
 vec3 sample_top(vec2 local_uv, vec2 local_duv) {
     vec2 at = crop.top_area.xy + local_uv * crop.top_area.zw;
@@ -198,9 +214,57 @@ void main() {
                         fg_unpremul.g -= sp;
                     }
                 }
+                vec3 top_col = col;
                 vec3 premul_fg = clamp(fg_unpremul, 0.0, 1.0) * ref_clamped;
-                col = clamp(col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
+                // Optional AR Cards readability lift: gently brighten dark-green UI text
+                // when composited over dark/no-camera top pixels (leaving neutral black Back intact).
+                if (crop.extra.y > 0.001 && fg_a > 0.01) {
+                    float top_luma = dot(top_col, vec3(0.299, 0.587, 0.114));
+                    float green_dom = max(fg_unpremul.g - fg_unpremul.r, fg_unpremul.g - fg_unpremul.b);
+                    if (fg_unpremul.g > fg_unpremul.r + 0.025 && fg_unpremul.g > fg_unpremul.b + 0.01 && green_dom > 0.025) {
+                        float dark_amt = smoothstep(0.30, 0.08, top_luma);
+                        vec3 lifted = mix(fg_unpremul, vec3(0.76, 0.94, 0.78), clamp(crop.extra.y * dark_amt, 0.0, 0.85));
+                        premul_fg = clamp(lifted, 0.0, 1.0) * ref_clamped;
+                    }
+                }
+                col = clamp(top_col * (1.0 - fg_a) + premul_fg, 0.0, 1.0);
             }
+        }
+    }
+
+    // Optional sleek teal SDF pull-tab for collapsible boards (e.g. Idols lore card).
+    if (crop.tab_rect.z > 0.5 && crop.tab_rect.w > 0.5) {
+        vec2 t_min = crop.tab_rect.xy;
+        vec2 t_size = crop.tab_rect.zw;
+        vec2 t_half = t_size * 0.5;
+        vec2 t_center = t_min + t_half;
+        vec2 lp = p - t_center;
+        float aa = max(length(dp) * 0.7, 0.12);
+        float sd = sd_rounded_left_box(lp, t_half, min(4.0, t_half.y * 0.5));
+        float fill_a = (1.0 - smoothstep(-aa, aa, sd)) * 0.94;
+        if (fill_a > 0.001) {
+            vec3 tab_col = vec3(0.114, 0.349, 0.349);
+            // Crisp pale-teal border on left/top/bottom edges (skip right edge flush to card/screen).
+            float on_right = smoothstep(t_half.x - 1.2, t_half.x - 0.15, lp.x);
+            float border = (1.0 - smoothstep(0.0, 0.65 + aa, abs(sd))) * (1.0 - on_right);
+            tab_col = mix(tab_col, vec3(0.659, 0.808, 0.784), clamp(border, 0.0, 1.0));
+            // Anti-aliased chevron (> when crop.extra.x >= 0, < when negative).
+            float dir = (crop.extra.x >= 0.0) ? 1.0 : -1.0;
+            vec2 chev_c = vec2(0.0, -2.0);
+            float cw = 2.0 * dir;
+            float ch = 3.7;
+            float d1 = sd_segment(lp, chev_c + vec2(-cw, -ch), chev_c + vec2(cw, 0.0));
+            float d2 = sd_segment(lp, chev_c + vec2(cw, 0.0), chev_c + vec2(-cw, ch));
+            float chev = 1.0 - smoothstep(0.45 - aa * 0.5, 0.75 + aa * 0.5, min(d1, d2));
+            tab_col = mix(tab_col, vec3(0.957, 0.980, 0.973), chev);
+            // Three tiny grip dots below the chevron.
+            float ddot = min(
+                length(lp - vec2(0.0, 6.2)),
+                min(length(lp - vec2(0.0, 8.8)), length(lp - vec2(0.0, 11.4)))
+            );
+            float dots = (1.0 - smoothstep(0.48 - aa * 0.5, 0.70 + aa * 0.5, ddot)) * 0.78;
+            tab_col = mix(tab_col, vec3(0.725, 0.855, 0.831), dots);
+            col = mix(col, tab_col, fill_a);
         }
     }
     colour = vec4(clamp(col, 0.0, 1.0), 1.0);

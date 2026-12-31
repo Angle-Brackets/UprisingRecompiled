@@ -32,7 +32,7 @@ const STEREO_CONSTANTS: u32 = 80;
 const CAULDRON_CONSTANTS: u32 = 80;
 const CHAPTER_CONSTANTS: u32 = 80;
 const HUB_CONSTANTS: u32 = 80;
-const BOARD_CONSTANTS: u32 = 96;
+const BOARD_CONSTANTS: u32 = 128;
 const TOGETHER_CONSTANTS: u32 = 80;
 
 /// how many frames may be recorded before waiting on the oldest.
@@ -1653,6 +1653,19 @@ impl VulkanPresenter {
                             let rect = self.menu_board_params.bot_rect;
                             for (i, &c) in rect.iter().enumerate() {
                                 constants[80 + i * 4..84 + i * 4].copy_from_slice(&c.to_le_bytes());
+                            }
+                            let tab = self.menu_board_params.tab_rect;
+                            for (i, &c) in tab.iter().enumerate() {
+                                constants[96 + i * 4..100 + i * 4].copy_from_slice(&c.to_le_bytes());
+                            }
+                            let extra = [
+                                self.menu_board_params.tab_dir,
+                                self.menu_board_params.ar_text_lift,
+                                0.0_f32,
+                                0.0_f32,
+                            ];
+                            for (i, &c) in extra.iter().enumerate() {
+                                constants[112 + i * 4..116 + i * 4].copy_from_slice(&c.to_le_bytes());
                             }
                             &constants[..BOARD_CONSTANTS as usize]
                         } else {
