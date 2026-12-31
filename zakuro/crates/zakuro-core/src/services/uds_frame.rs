@@ -60,6 +60,8 @@ pub(crate) enum WifiPacketType {
     NodeMap = 0x05,
     /// Zakuro Download Play sub-protocol (namespaced outside Azahar's `0x00..=0x05`).
     Dlp = 0x80,
+    /// Zakuro StreetPass Weapon Gem sideband exchange (namespaced outside Azahar's `0x00..=0x05`).
+    StreetPass = 0x81,
 }
 
 impl WifiPacketType {
@@ -72,6 +74,7 @@ impl WifiPacketType {
             0x04 => Some(Self::Deauthentication),
             0x05 => Some(Self::NodeMap),
             0x80 => Some(Self::Dlp),
+            0x81 => Some(Self::StreetPass),
             _ => None,
         }
     }

@@ -12,6 +12,7 @@ dev-tools = []
 [dependencies]
 recomp-abi.workspace = true
 serde.workspace = true
+sha2 = "0.10"
 toml = "1"
 zakuro-aot.workspace = true
 zakuro-core.workspace = true

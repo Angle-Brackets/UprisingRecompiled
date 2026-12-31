@@ -473,10 +473,68 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
             buffer.set(&mut system.memory, 3, destination);
             true
         }
-        // ReceiveDeliverArg / SetWirelessRebootInfo and the rest of the
-        // hand-off machinery.
-        0x0035 | 0x0046 | 0x0047 => {
+        // ReceiveDeliverArg / SetWirelessRebootInfo.
+        0x0035 => {
             buffer.reply(&mut system.memory, command, &[0, 0]);
+            true
+        }
+        // APT:Wrap (0x0046) and APT:Unwrap (0x0047).
+        // KIU's CFL Mii library wraps/unwraps 96-byte CFLStoreData <-> 112-byte blob
+        // with nonce_offset=12, nonce_size=10 (verified at 0x0034BD04 / 0x003D3578 / 0x003744BC).
+        0x0046 | 0x0047 => {
+            let out_size = buffer.get(&mut system.memory, 1);
+            let in_size = buffer.get(&mut system.memory, 2);
+            let nonce_offset = buffer.get(&mut system.memory, 3);
+            let nonce_size = buffer.get(&mut system.memory, 4);
+            let in_desc = buffer.get(&mut system.memory, 5);
+            let in_ptr = buffer.get(&mut system.memory, 6);
+            let out_desc = buffer.get(&mut system.memory, 7);
+            let out_ptr = buffer.get(&mut system.memory, 8);
+            const MAX_WRAP_SIZE: u32 = 0x1_0000;
+            const TAG_LEN: usize = 16;
+            const APT_UNWRAP_FAILED: u32 = 0xC880_07FA;
+
+            let in_ok = matches!(
+                Descriptor::parse(in_desc),
+                Descriptor::MappedBuffer { size, permission } if size >= in_size && (permission == 0xA || permission == 0xE)
+            );
+            let out_ok = matches!(
+                Descriptor::parse(out_desc),
+                Descriptor::MappedBuffer { size, permission } if size >= out_size && (permission == 0xC || permission == 0xE)
+            );
+            let result = if !in_ok || !out_ok || in_ptr == 0 || out_ptr == 0 {
+                APT_UNWRAP_FAILED
+            } else if command == 0x0046 {
+                if in_size > MAX_WRAP_SIZE || out_size != in_size.saturating_add(TAG_LEN as u32) {
+                    APT_UNWRAP_FAILED
+                } else {
+                    let mut plain = vec![0u8; in_size as usize];
+                    system.memory.read_bytes(in_ptr, &mut plain);
+                    let tag = apt_wrap_tag(nonce_offset, nonce_size, &plain);
+                    plain.extend_from_slice(&tag);
+                    system.write_from_service(out_ptr, &plain);
+                    0
+                }
+            } else if out_size > MAX_WRAP_SIZE || in_size != out_size.saturating_add(TAG_LEN as u32) {
+                APT_UNWRAP_FAILED
+            } else {
+                let mut wrapped = vec![0u8; in_size as usize];
+                system.memory.read_bytes(in_ptr, &mut wrapped);
+                let plain = &wrapped[..out_size as usize];
+                let expected = apt_wrap_tag(nonce_offset, nonce_size, plain);
+                if crate::services::cecd::eq_ct(&wrapped[out_size as usize..], &expected) {
+                    system.write_from_service(out_ptr, plain);
+                    0
+                } else {
+                    APT_UNWRAP_FAILED
+                }
+            };
+            buffer.set(&mut system.memory, 0, Header::new(command, 1, 4).0);
+            buffer.set(&mut system.memory, 1, result);
+            buffer.set(&mut system.memory, 2, in_desc);
+            buffer.set(&mut system.memory, 3, in_ptr);
+            buffer.set(&mut system.memory, 4, out_desc);
+            buffer.set(&mut system.memory, 5, out_ptr);
             true
         }
         // AppletUtility -> result plus one output word.
@@ -583,4 +641,115 @@ fn capture_block(system: &mut System, size: u32) -> Option<ObjectId> {
         }
     }
     Some(object)
+}
+
+/// Deterministic 16-byte integrity tag used by HLE `APT:Wrap` / `APT:Unwrap` so wrapped
+/// `CFLStoreData` Mii blobs round-trip cleanly across UprisingNX clients while rejecting
+/// corrupt or tampered payloads.
+pub fn apt_wrap_tag(nonce_offset: u32, nonce_size: u32, plaintext: &[u8]) -> [u8; 16] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"UNX_APT_WRAP_V1");
+    h.update(nonce_offset.to_le_bytes());
+    h.update(nonce_size.to_le_bytes());
+    h.update(plaintext);
+    let digest = h.finalize();
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&digest[..16]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::{MemoryRegion, MemoryState, Permission};
+    use crate::services::{handle_request, Target};
+
+    #[test]
+    fn apt_wrap_and_unwrap_round_trip_and_reject_tampering() {
+        let (mut system, buffer) = crate::services::tests::system_with_thread();
+        let p = system.memory.phys.allocate(MemoryRegion::Base, 0x1000).unwrap();
+        system.memory.map(0x0800_0000, p.addr, 0x1000, Permission::READ | Permission::WRITE, MemoryState::Private);
+        let plain_addr = 0x0800_0000u32;
+        let wrap_addr = 0x0800_0100u32;
+        let out_addr = 0x0800_0200u32;
+        let sample: Vec<u8> = (0u8..96).map(|i| i.wrapping_mul(3).wrapping_add(7)).collect();
+        system.memory.write_bytes(plain_addr, &sample);
+
+        // Wrap (0x0046): 96 -> 112 bytes with nonce_offset=12, nonce_size=10.
+        buffer.set(&mut system.memory, 0, Header::new(0x0046, 4, 4).0);
+        buffer.set(&mut system.memory, 1, 112);
+        buffer.set(&mut system.memory, 2, 96);
+        buffer.set(&mut system.memory, 3, 12);
+        buffer.set(&mut system.memory, 4, 10);
+        buffer.set(&mut system.memory, 5, (96 << 4) | 0xA);
+        buffer.set(&mut system.memory, 6, plain_addr);
+        buffer.set(&mut system.memory, 7, (112 << 4) | 0xC);
+        buffer.set(&mut system.memory, 8, wrap_addr);
+        handle_request(&mut system, Target::service("APT:A".into(), 0));
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+
+        // Unwrap (0x0047): 112 -> 96 bytes recovers exact plaintext.
+        buffer.set(&mut system.memory, 0, Header::new(0x0047, 4, 4).0);
+        buffer.set(&mut system.memory, 1, 96);
+        buffer.set(&mut system.memory, 2, 112);
+        buffer.set(&mut system.memory, 3, 12);
+        buffer.set(&mut system.memory, 4, 10);
+        buffer.set(&mut system.memory, 5, (112 << 4) | 0xA);
+        buffer.set(&mut system.memory, 6, wrap_addr);
+        buffer.set(&mut system.memory, 7, (96 << 4) | 0xC);
+        buffer.set(&mut system.memory, 8, out_addr);
+        handle_request(&mut system, Target::service("APT:A".into(), 0));
+        assert_eq!(buffer.get(&mut system.memory, 1), 0);
+        let mut recovered = vec![0u8; 96];
+        system.memory.read_bytes(out_addr, &mut recovered);
+        assert_eq!(recovered, sample);
+
+        // Tamper 1 bit of ciphertext -> rejected, out_addr untouched.
+        let mut bad = vec![0u8; 112];
+        system.memory.read_bytes(wrap_addr, &mut bad);
+        bad[20] ^= 0x01;
+        system.memory.write_bytes(wrap_addr, &bad);
+        system.memory.write_bytes(out_addr, &[0xAAu8; 96]);
+        buffer.set(&mut system.memory, 0, Header::new(0x0047, 4, 4).0);
+        buffer.set(&mut system.memory, 1, 96);
+        buffer.set(&mut system.memory, 2, 112);
+        buffer.set(&mut system.memory, 3, 12);
+        buffer.set(&mut system.memory, 4, 10);
+        buffer.set(&mut system.memory, 5, (112 << 4) | 0xA);
+        buffer.set(&mut system.memory, 6, wrap_addr);
+        buffer.set(&mut system.memory, 7, (96 << 4) | 0xC);
+        buffer.set(&mut system.memory, 8, out_addr);
+        handle_request(&mut system, Target::service("APT:A".into(), 0));
+        assert_ne!(buffer.get(&mut system.memory, 1), 0);
+        let mut still_aa = vec![0u8; 96];
+        system.memory.read_bytes(out_addr, &mut still_aa);
+        assert!(still_aa.iter().all(|&b| b == 0xAA));
+
+        // Bad sizes rejected cleanly.
+        buffer.set(&mut system.memory, 0, Header::new(0x0046, 4, 4).0);
+        buffer.set(&mut system.memory, 1, 96);
+        buffer.set(&mut system.memory, 2, 96);
+        buffer.set(&mut system.memory, 5, (96 << 4) | 0xA);
+        buffer.set(&mut system.memory, 6, plain_addr);
+        buffer.set(&mut system.memory, 7, (96 << 4) | 0xC);
+        buffer.set(&mut system.memory, 8, wrap_addr);
+        handle_request(&mut system, Target::service("APT:A".into(), 0));
+        assert_ne!(buffer.get(&mut system.memory, 1), 0);
+
+        // Wrong nonce_offset on unwrap rejected cleanly.
+        bad[20] ^= 0x01; // restore
+        system.memory.write_bytes(wrap_addr, &bad);
+        buffer.set(&mut system.memory, 0, Header::new(0x0047, 4, 4).0);
+        buffer.set(&mut system.memory, 1, 96);
+        buffer.set(&mut system.memory, 2, 112);
+        buffer.set(&mut system.memory, 3, 13);
+        buffer.set(&mut system.memory, 4, 10);
+        buffer.set(&mut system.memory, 5, (112 << 4) | 0xA);
+        buffer.set(&mut system.memory, 6, wrap_addr);
+        buffer.set(&mut system.memory, 7, (96 << 4) | 0xC);
+        buffer.set(&mut system.memory, 8, out_addr);
+        handle_request(&mut system, Target::service("APT:A".into(), 0));
+        assert_ne!(buffer.get(&mut system.memory, 1), 0);
+    }
 }

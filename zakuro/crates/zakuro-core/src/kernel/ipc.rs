@@ -60,7 +60,7 @@ impl Descriptor {
                 size: (raw >> 14) & 0x3FFFF,
                 buffer_id: (raw >> 10) & 0xF,
             },
-            0x8 | 0xA | 0xC => Descriptor::MappedBuffer {
+            0x8 | 0xA | 0xC | 0xE => Descriptor::MappedBuffer {
                 size: raw >> 4,
                 permission: raw & 0xF,
             },
@@ -186,6 +186,13 @@ mod tests {
             Descriptor::MappedBuffer {
                 size: 0x100,
                 permission: 0xC
+            }
+        );
+        assert_eq!(
+            Descriptor::parse(0x0000_000E | (0x8 << 4)),
+            Descriptor::MappedBuffer {
+                size: 0x8,
+                permission: 0xE
             }
         );
     }

@@ -237,6 +237,7 @@ impl System {
         // linger as a ghost network
         crate::services::uds::end_after_load(self);
         crate::services::soc::end_after_load(self);
+        crate::services::cecd::end_after_load(self);
         // the recompiled code of the modules goes where the state has them
         if let Some(library) = &mut self.recompiled {
             for module in &self.cro.modules {

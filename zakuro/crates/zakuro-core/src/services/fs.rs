@@ -1255,13 +1255,17 @@ fn open_file(
                 MEDIA_NAND => open_system_archive(system, archive_path),
                 MEDIA_GAMECARD => {
                     let kind = system.memory.read32(path_ptr + 8);
-                    open_ncch_kind(system, kind)
+                    let exefs_name = (kind == SELF_NCCH_EXEFS && path_size >= 20)
+                        .then(|| read_exefs_name(system, path_ptr + 12));
+                    open_ncch_kind(system, kind, exefs_name.as_deref())
                 }
                 MEDIA_SDMC => {
                     let content_index = system.memory.read32(path_ptr + 4) as u16;
                     let kind = system.memory.read32(path_ptr + 8);
+                    let exefs_name = (kind == SELF_NCCH_EXEFS && path_size >= 20)
+                        .then(|| read_exefs_name(system, path_ptr + 12));
                     let title_id = (archive_path.high_program_id as u64) << 32 | archive_path.low_program_id as u64;
-                    open_sd_title(system, title_id, content_index, kind)
+                    open_sd_title(system, title_id, content_index, kind, exefs_name.as_deref())
                 }
                 other => {
                     log::warn!(
@@ -1280,6 +1284,13 @@ fn open_file(
     }
 }
 
+fn read_exefs_name(system: &mut System, ptr: u32) -> String {
+    let mut raw = [0u8; 8];
+    system.memory.read_bytes(ptr, &mut raw);
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
 fn open_self_ncch(
     system: &mut System,
     path_type: u32,
@@ -1287,14 +1298,17 @@ fn open_self_ncch(
     path_ptr: u32,
 ) -> Option<u32> {
     // a binary path selects which part of the NCCH, an empty path means RomFS.
-    let kind = if path_type == PATH_BINARY && path_size >= 4 {
+    let (kind, exefs_name) = if path_type == PATH_BINARY && path_size >= 4 {
         use zakuro_cpu::Bus;
-        system.memory.read32(path_ptr)
+        let kind = system.memory.read32(path_ptr);
+        let name = (kind == SELF_NCCH_EXEFS && path_size >= 12)
+            .then(|| read_exefs_name(system, path_ptr + 4));
+        (kind, name)
     } else {
-        SELF_NCCH_ROMFS
+        (SELF_NCCH_ROMFS, None)
     };
 
-    open_ncch_kind(system, kind)
+    open_ncch_kind(system, kind, exefs_name.as_deref())
 }
 
 /// opens one of the system's shared data archives on NAND.
@@ -1327,7 +1341,7 @@ fn system_archive_data(path: NcchArchivePath, data_dir: Option<&std::path::Path>
     }
 }
 
-fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
+fn open_ncch_kind(system: &mut System, kind: u32, exefs_name: Option<&str>) -> Option<u32> {
     let title = system.title.as_ref()?;
     match kind {
         // the update's RomFS, which a game opens besides its own, its own
@@ -1341,10 +1355,18 @@ fn open_ncch_kind(system: &mut System, kind: u32) -> Option<u32> {
             log::debug!("fs: opened {path}, {} MiB", backing.size() / (1024 * 1024));
             Some(system.services.fs.add_file(OpenFile::new(path.into(), backing)))
         }
-        SELF_NCCH_CODE | SELF_NCCH_EXEFS => {
+        SELF_NCCH_CODE => {
             let data: std::sync::Arc<[u8]> = title.exefs_file(".code")?.into();
             Some(system.services.fs.add_file(OpenFile::new(
                 "exefs:/.code".into(),
+                FileBacking::Memory(data),
+            )))
+        }
+        SELF_NCCH_EXEFS => {
+            let name = exefs_name.filter(|s| !s.is_empty()).unwrap_or(".code");
+            let data: std::sync::Arc<[u8]> = title.exefs_file(name)?.into();
+            Some(system.services.fs.add_file(OpenFile::new(
+                format!("exefs:/{name}"),
                 FileBacking::Memory(data),
             )))
         }
@@ -1369,13 +1391,23 @@ fn romfs_backing(title: &zakuro_fs::Title) -> Option<FileBacking> {
 
 /// opens a title on the SD card through the NCCH archive, the game itself
 /// installed from a CIA, its update, or the content of an index of its DLC.
-fn open_sd_title(system: &mut System, title_id: u64, content_index: u16, kind: u32) -> Option<u32> {
+fn open_sd_title(
+    system: &mut System,
+    title_id: u64,
+    content_index: u16,
+    kind: u32,
+    exefs_name: Option<&str>,
+) -> Option<u32> {
     let title = system.title.as_ref()?;
     if title_id == title.program_id() {
-        return open_ncch_kind(system, kind);
+        return open_ncch_kind(system, kind, exefs_name);
     }
     if title.update().is_some_and(|update| update.title_id == title_id) {
-        return open_ncch_kind(system, if kind == SELF_NCCH_ROMFS { SELF_NCCH_UPDATE_ROMFS } else { kind });
+        return open_ncch_kind(
+            system,
+            if kind == SELF_NCCH_ROMFS { SELF_NCCH_UPDATE_ROMFS } else { kind },
+            exefs_name,
+        );
     }
     let Some(dlc) = system.dlc.iter().find(|dlc| dlc.title_id == title_id) else {
         log::warn!("fs: {title_id:016X} is not on the SD card");

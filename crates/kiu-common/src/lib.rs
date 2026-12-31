@@ -18,6 +18,8 @@ pub mod hints;
 pub mod menu_board;
 pub mod releases;
 pub mod rom;
+pub mod streetpass;
+pub mod streetpass_tables;
 
 pub use aot_overrides::{
     aot_compile_options, default_plugin_state, expand_land_pitch, land_camera_distance,
@@ -2019,6 +2021,8 @@ pub struct KiuUiState {
     /// True while KIU's live guest state is the Together Practice Range waiting room (`sub 7`),
     /// including while KIU's in-game Pause (`START` / `P`) overlay is open over Practice Range.
     pub in_together_practice: bool,
+    /// True while KIU is inside Solo Practice Range / Controls `Try It!` (`TryStage`, bit 1).
+    pub in_try_practice: bool,
     /// True while a native KIU Yes/No/OK dialog modal is open over a Together menu screen.
     pub together_modal: bool,
     /// True while KIU's live `Dialog::UpdateInput` was active on the previous frame (passed
@@ -2235,6 +2239,7 @@ impl KiuUiState {
             pause_hidden: false,
             together_sub: 0,
             in_together_practice: false,
+            in_try_practice: false,
             together_modal: false,
             together_dialog_active: false,
             together_drawer: false,
@@ -3092,6 +3097,15 @@ impl KiuUiState {
         // letting the 8-frame debounce expire mid-transition!
         const LARGE_TOP_DEBOUNCE_FRAMES: u8 = 8;
         let guest_flow_post = read_guest_flow_kind(memory);
+        self.in_try_practice = matches!(guest_flow_post, Some(GuestFlowKind::Stage))
+            && {
+                let stage_mgr = memory.peek32(kiu_bss(KIU_GAME_STAGE_MGR_GLOBAL));
+                (0x00D0_0000..0x2000_0000).contains(&stage_mgr)
+                    && (stage_mgr & 3) == 0
+                    && (memory.peek32(stage_mgr + KIU_GAME_STAGE_FLAGS_OFFSET)
+                        & KIU_STAGE_FLAG_TRY_PRACTICE)
+                        != 0
+            };
         let desired_layout = if raw_desired_layout == ScreenLayout::LargeTop {
             let known_unmerged_menu = !matches!(guest_flow_post, Some(GuestFlowKind::Transition))
                 && read_active_menu_id(memory).is_some_and(|(_, id)| {
@@ -3469,6 +3483,325 @@ pub fn write_usa_overrides(dir: &std::path::Path) -> std::io::Result<()> {
         std::fs::write(dir.join(name), source)?;
     }
     Ok(())
+}
+
+/// Global `.bss` pointer to KIU's `SaveDataMgr` (`0x00D6_36C4` USA/EUR, `-0x68` JPN).
+const KIU_SAVE_DATA_MGR_GLOBAL: u32 = 0x00D6_36C4;
+/// `TypeInfo*` key for `MenuOptionSound` (`MenuID 21`).
+const KIU_MENU_OPTION_SOUND_KEY: u32 = 0x00D7_49E4;
+/// `TypeInfo*` key for `MenuChangeFrameWork` (drives the `barHandle` frame position at `+0x1C`).
+const KIU_MENU_CHANGE_FRAME_WORK_KEY: u32 = 0x00D7_676C;
+/// `TypeInfo*` key for `actor_param::MenuOptionFrameAnimParam` (`+0x1C` -> param struct:
+/// `+0x48` target frame `f32`, `+0x4C` current frame `f32`).
+const KIU_MENU_OPTION_FRAME_ANIM_PARAM_KEY: u32 = 0x00D7_1AE0;
+/// `TypeInfo*` key for `MenuBasicOption` (100 bytes; `+0x44` vis object, `+0x50` target `f32`,
+/// `+0x54` current `f32`, `+0x60` flags bit 1 = snap frame).
+const KIU_MENU_BASIC_OPTION_KEY: u32 = 0x00D7_5968;
+
+/// Tracks two-way synchronization between Parchment's Audio sliders and KIU's native
+/// `Options -> Volume` / `SaveDataMgr` / `SoundManager` state (Music, Voice, SFX).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KiuAudioMirrorState {
+    initialized: bool,
+    /// `[music, voice, sfx]` last applied/observed on the host (Voice allows `0.0..=2.0`).
+    last_host: [f32; 3],
+    /// `[music, voice, sfx]` last written/observed in `SaveDataMgr` (`0.0..=1.0`).
+    last_guest: [f32; 3],
+}
+
+fn read_guest_u8(memory: &mut Memory, addr: u32) -> u8 {
+    let mut b = [0u8; 1];
+    memory.read_bytes(addr, &mut b);
+    b[0]
+}
+
+fn read_guest_ascii_short(memory: &mut Memory, addr: u32) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    if (0x0010_0000..0x4000_0000).contains(&addr) {
+        memory.read_bytes(addr, &mut out);
+    }
+    out
+}
+
+fn copy_guest_hash_string(memory: &mut Memory, dst: u32, src: u32) {
+    let valid_ptr = |p: u32| (0x0010_0000..0x4000_0000).contains(&p);
+    if !valid_ptr(dst) || !valid_ptr(src) {
+        return;
+    }
+    let hash = memory.peek32(src);
+    let src_str = memory.peek32(src.wrapping_add(4));
+    let dst_str = memory.peek32(dst.wrapping_add(4));
+    memory.write_bytes(dst, &hash.to_le_bytes());
+    if valid_ptr(src_str) && valid_ptr(dst_str) {
+        let mut buf = [0u8; 32];
+        memory.read_bytes(src_str, &mut buf);
+        let len = buf.iter().position(|&b| b == 0).map_or(buf.len(), |i| i + 1);
+        memory.write_bytes(dst_str, &buf[..len]);
+    }
+}
+
+fn write_sound_ui_bars(memory: &mut Memory, comp: u32, ui_m: f32, ui_s: f32, ui_v: f32) {
+    let valid_ptr = |p: u32| (0x0010_0000..0x4000_0000).contains(&p) && (p & 3) == 0;
+    let work_key = kiu_bss(KIU_MENU_WORK_KEY);
+    let cfw_key = kiu_bss(KIU_MENU_CHANGE_FRAME_WORK_KEY);
+    let param_key = kiu_bss(KIU_MENU_OPTION_FRAME_ANIM_PARAM_KEY);
+    let basic_opt_key = kiu_bss(KIU_MENU_BASIC_OPTION_KEY);
+    for (actor_off, val) in [(0x100u32, ui_m), (0x104, ui_s), (0x108, ui_v)] {
+        let actor = memory.peek32(comp.wrapping_add(actor_off));
+        if !valid_ptr(actor) {
+            continue;
+        }
+        let gauge = val.round().clamp(0.0, 100.0) as i32;
+        let frame = gauge as f32;
+        if let Some(work) = find_actor_component(memory, actor, work_key) {
+            memory.write_bytes(work.wrapping_add(0x54), &gauge.to_le_bytes());
+        }
+        if let Some(cfw) = find_actor_component(memory, actor, cfw_key) {
+            memory.write_bytes(cfw.wrapping_add(0x1C), &frame.to_le_bytes());
+        }
+        if let Some(param_comp) = find_actor_component(memory, actor, param_key) {
+            let param = memory.peek32(param_comp.wrapping_add(0x1C));
+            if valid_ptr(param) {
+                memory.write_bytes(param.wrapping_add(0x48), &frame.to_le_bytes());
+                memory.write_bytes(param.wrapping_add(0x4C), &(-1.0_f32).to_le_bytes());
+            }
+        }
+        if let Some(anim) = find_actor_component(memory, actor, basic_opt_key) {
+            memory.write_bytes(anim.wrapping_add(0x50), &frame.to_le_bytes());
+            memory.write_bytes(anim.wrapping_add(0x54), &frame.to_le_bytes());
+            let flags = read_guest_u8(memory, anim.wrapping_add(0x60)) | 0x02;
+            memory.write_bytes(anim.wrapping_add(0x60), &[flags]);
+            let vis = memory.peek32(anim.wrapping_add(0x44));
+            if valid_ptr(vis) {
+                let mut vis_flags = memory.peek32(vis.wrapping_add(0xC0));
+                if gauge > 0 {
+                    vis_flags |= 0x2;
+                } else {
+                    vis_flags &= !0x2;
+                }
+                memory.write_bytes(vis.wrapping_add(0xC0), &vis_flags.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn apply_kiu_sound_category_volumes(
+    memory: &mut Memory,
+    snd_mgr: u32,
+    vols: [f32; 3], // [music (0), voice (1), sfx (2)]
+    players_only_mask: u8,
+) {
+    for (cat, &vol) in vols.iter().enumerate() {
+        if (players_only_mask & (1 << cat)) == 0 {
+            let bits = vol.clamp(0.0, 2.0).to_bits();
+            memory.write_bytes(snd_mgr.wrapping_add(0x208 + (cat as u32) * 4), &bits.to_le_bytes());
+        }
+    }
+    let sentinel = memory.peek32(snd_mgr.wrapping_add(532));
+    let mut node = memory.peek32(snd_mgr.wrapping_add(536));
+    for _ in 0..64 {
+        if !(0x0010_0000..0x4000_0000).contains(&node) || (node & 3) != 0 {
+            break;
+        }
+        let entry = memory.peek32(node);
+        if entry == 0
+            || entry == sentinel
+            || (entry & 3) != 0
+            || !(0x0010_0000..0x4000_0000).contains(&entry)
+        {
+            break;
+        }
+        let cat = read_guest_u8(memory, entry.wrapping_add(22)) as i8;
+        if (0..=2).contains(&cat) && (players_only_mask == 0 || cat == 1) {
+            let desired_bits = vols[cat as usize].clamp(0.0, 2.0).to_bits();
+            let count = memory.peek32(entry.wrapping_add(624)).min(64);
+            let players = memory.peek32(entry.wrapping_add(628));
+            if (0x0010_0000..0x4000_0000).contains(&players) && (players & 3) == 0 {
+                for i in 0..count {
+                    let vol_addr = players.wrapping_add(i * 72 + 44);
+                    if memory.peek32(vol_addr) != desired_bits {
+                        memory.write_bytes(vol_addr, &desired_bits.to_le_bytes());
+                    }
+                }
+            }
+        }
+        let next = memory.peek32(node.wrapping_add(4));
+        if next == 0 || next == node {
+            break;
+        }
+        node = next;
+    }
+}
+
+/// Synchronizes Music (`0..=1`), SFX (`0..=1`), and Voice (`0..=2`) two-way between
+/// Parchment's Audio tab and KIU's `SaveDataMgr`, live `SoundManager`, and open
+/// `MenuOptionSound` (`MenuID 21`) UI. Returns `true` when host settings changed and
+/// should be saved to disk (debounced by caller).
+pub fn sync_kiu_audio_volumes(
+    memory: &mut Memory,
+    sound_engine_ptr: u32,
+    music: &mut f32,
+    sfx: &mut f32,
+    voice: &mut f32,
+    migrated: &mut bool,
+    state: &mut KiuAudioMirrorState,
+) -> bool {
+    let valid_ptr = |p: u32| (0x0010_0000..0x4000_0000).contains(&p) && (p & 3) == 0;
+    let snd_mgr = memory.peek32(sound_engine_ptr);
+    if !valid_ptr(snd_mgr) || read_guest_u8(memory, snd_mgr.wrapping_add(232)) == 0 {
+        return false;
+    }
+    let save_mgr = memory.peek32(kiu_bss(KIU_SAVE_DATA_MGR_GLOBAL));
+    if !valid_ptr(save_mgr) {
+        return false;
+    }
+    // SaveDataMgr: +0x640C Music, +0x6410 Voice, +0x6414 SFX (all f32 in 0.0..=1.0).
+    let guest_save = [
+        f32::from_bits(memory.peek32(save_mgr.wrapping_add(0x640C))),
+        f32::from_bits(memory.peek32(save_mgr.wrapping_add(0x6410))),
+        f32::from_bits(memory.peek32(save_mgr.wrapping_add(0x6414))),
+    ];
+    if guest_save.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+        return false;
+    }
+
+    let flow = read_guest_flow_kind(memory);
+    let menu_id = read_active_menu_id(memory).map(|(_, id)| id);
+    let sound_menu_comp = find_menu_component_by_key(memory, 21, KIU_MENU_OPTION_SOUND_KEY);
+    // Only `Options -> Volume` (`MenuID 21`) and in-battle `Pause -> Sound` (`Stage`) let
+    // the player edit KIU volumes. Elsewhere (e.g. `FileSelect` loading `01.SAV`), host
+    // `settings.toml` must win and re-apply into `SaveDataMgr` + `SoundManager`.
+    let allow_guest_to_host =
+        sound_menu_comp.is_some() || matches!(flow, Some(GuestFlowKind::Stage));
+    let save_loaded =
+        matches!(flow, Some(GuestFlowKind::Stage)) || menu_id.is_some_and(|id| id >= 4);
+
+    let mut host_dirty = false;
+    if !state.initialized {
+        if !*migrated {
+            if !save_loaded {
+                return false;
+            }
+            *music = guest_save[0].clamp(0.0, 1.0);
+            *sfx = guest_save[2].clamp(0.0, 1.0);
+            *voice = (guest_save[1] * voice.clamp(0.0, 2.0)).clamp(0.0, 2.0);
+            *migrated = true;
+            host_dirty = true;
+        }
+        let cur = [
+            music.clamp(0.0, 1.0),
+            voice.clamp(0.0, 2.0),
+            sfx.clamp(0.0, 1.0),
+        ];
+        let clamped = [cur[0], cur[1].min(1.0), cur[2]];
+        memory.write_bytes(save_mgr.wrapping_add(0x640C), &clamped[0].to_le_bytes());
+        memory.write_bytes(save_mgr.wrapping_add(0x6410), &clamped[1].to_le_bytes());
+        memory.write_bytes(save_mgr.wrapping_add(0x6414), &clamped[2].to_le_bytes());
+        apply_kiu_sound_category_volumes(memory, snd_mgr, cur, 0);
+        state.initialized = true;
+        state.last_host = cur;
+        state.last_guest = clamped;
+        return host_dirty;
+    }
+
+    let cur_host = [
+        music.clamp(0.0, 1.0),
+        voice.clamp(0.0, 2.0),
+        sfx.clamp(0.0, 1.0),
+    ];
+    let clamped_host = [cur_host[0], cur_host[1].min(1.0), cur_host[2]];
+    let host_changed = (0..3).any(|i| (cur_host[i] - state.last_host[i]).abs() > 1e-4);
+    let guest_drifted_outside_sound_ui = !allow_guest_to_host
+        && (0..3).any(|i| (guest_save[i] - clamped_host[i]).abs() > 0.005);
+    if host_changed || guest_drifted_outside_sound_ui {
+        memory.write_bytes(save_mgr.wrapping_add(0x640C), &clamped_host[0].to_le_bytes());
+        memory.write_bytes(save_mgr.wrapping_add(0x6410), &clamped_host[1].to_le_bytes());
+        memory.write_bytes(save_mgr.wrapping_add(0x6414), &clamped_host[2].to_le_bytes());
+        apply_kiu_sound_category_volumes(memory, snd_mgr, cur_host, 0);
+
+        // If `MenuOptionSound` (`MenuID 21`) is open, mirror straight into its cached values
+        // (NOTE swapped order: +0xD8 Music, +0xDC SFX, +0xE0 Voice!) and live bar widgets.
+        if let Some(comp) = sound_menu_comp {
+            let ui_m = cur_host[0] * 100.0;
+            let ui_s = cur_host[2] * 100.0;
+            let ui_v = clamped_host[1] * 100.0;
+            memory.write_bytes(comp.wrapping_add(0xD8), &ui_m.to_le_bytes());
+            memory.write_bytes(comp.wrapping_add(0xDC), &ui_s.to_le_bytes());
+            memory.write_bytes(comp.wrapping_add(0xE0), &ui_v.to_le_bytes());
+            write_sound_ui_bars(memory, comp, ui_m, ui_s, ui_v);
+
+            let sptr = memory.peek32(comp.wrapping_add(0x44 + 4));
+            let name = read_guest_ascii_short(memory, sptr);
+            let focused_val = if name.starts_with(b"music\0") {
+                Some(ui_m)
+            } else if name.starts_with(b"se\0") {
+                Some(ui_s)
+            } else if name.starts_with(b"voice\0") {
+                Some(ui_v)
+            } else {
+                None
+            };
+            if let Some(fv) = focused_val {
+                let handle_actor = memory.peek32(comp.wrapping_add(0x110));
+                if valid_ptr(handle_actor) {
+                    let change_frame_key = kiu_bss(KIU_MENU_CHANGE_FRAME_WORK_KEY);
+                    if let Some(cfw) = find_actor_component(memory, handle_actor, change_frame_key) {
+                        memory.write_bytes(cfw.wrapping_add(0x1C), &fv.to_le_bytes());
+                    }
+                }
+                copy_guest_hash_string(memory, comp.wrapping_add(0x9C), comp.wrapping_add(0x44));
+                memory.write_bytes(comp.wrapping_add(0xE4), &1u32.to_le_bytes());
+                memory.write_bytes(comp.wrapping_add(0xE8), &0u32.to_le_bytes());
+                let f = (read_guest_u8(memory, comp.wrapping_add(0xD4)) & !0x02) | 0x01;
+                memory.write_bytes(comp.wrapping_add(0xD4), &[f]);
+            }
+        }
+        state.last_host = cur_host;
+        state.last_guest = clamped_host;
+        return false;
+    }
+
+    if allow_guest_to_host {
+        let mut guest_mirrored = false;
+        if (guest_save[0] - state.last_guest[0]).abs() > 0.005 {
+            *music = guest_save[0].clamp(0.0, 1.0);
+            guest_mirrored = true;
+        }
+        if (guest_save[2] - state.last_guest[2]).abs() > 0.005 {
+            *sfx = guest_save[2].clamp(0.0, 1.0);
+            guest_mirrored = true;
+        }
+        if (guest_save[1] - state.last_guest[1]).abs() > 0.005 {
+            // Keep >100% Parchment Voice boost intact when KIU rests at 1.0.
+            if *voice <= 1.001 || guest_save[1] < 0.995 {
+                *voice = guest_save[1].clamp(0.0, 1.0);
+                guest_mirrored = true;
+            }
+        }
+        if guest_mirrored {
+            *migrated = true;
+            let next_host = [
+                music.clamp(0.0, 1.0),
+                voice.clamp(0.0, 2.0),
+                sfx.clamp(0.0, 1.0),
+            ];
+            state.last_host = next_host;
+            state.last_guest = guest_save;
+            host_dirty = true;
+        }
+    }
+
+    // Keep newly spawned Voice SoundPlayers boosted when Parchment Voice > 100%.
+    if cur_host[1] > 1.0001 {
+        apply_kiu_sound_category_volumes(
+            memory,
+            snd_mgr,
+            [cur_host[0], cur_host[1], cur_host[2]],
+            0b101, // skip rewriting Music/SFX category headers, keep Voice players boosted
+        );
+    }
+
+    host_dirty
 }
 
 #[cfg(test)]
@@ -5370,9 +5703,9 @@ mod tests {
         let pre_i3 = ui.pre_frame(&flags, &mut mem, 0, false);
         assert!(pre_i3.menu_board_collapse_t < 1.0);
 
-        // Transitioning Idols (46) -> unmerged dual menu (39) switches straight to `LargeTop`
+        // Transitioning Idols (46) -> unmerged dual menu (41) switches straight to `LargeTop`
         // and resets `menu_board_collapsed` / `menu_board_collapse_t`.
-        mem.write_bytes(0x0821_0000 + 0x72C, &39u32.to_le_bytes());
+        mem.write_bytes(0x0821_0000 + 0x72C, &41u32.to_le_bytes());
         flags.on_menu_board_gpu_id.store(0, Ordering::Release);
         let pre_a = ui.pre_frame(&flags, &mut mem, 0, false);
         assert!(!ui.menu_board_collapsed);
@@ -5566,6 +5899,283 @@ mod tests {
         );
         let post212 = ui.post_frame(&flags, &mut mem, pre212, false, true);
         assert_eq!(post212.layout, ScreenLayout::MenuBoard);
+
+        aot_overrides::set_menu_board_tagging_active(false);
+        aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
+    }
+
+    #[test]
+    fn sync_kiu_audio_volumes_migrates_persists_across_save_load_and_mirrors_live_bars() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        let map_rw = |m: &mut Memory, vaddr: u32, size: u32| {
+            let p = m.phys.allocate(MemoryRegion::Base, size).unwrap();
+            m.map(vaddr, p.addr, size, Permission::READ | Permission::WRITE, MemoryState::Private);
+        };
+        let put_u32 = |m: &mut Memory, addr: u32, val: u32| {
+            m.write_bytes(addr, &val.to_le_bytes());
+        };
+        let put_f32 = |m: &mut Memory, addr: u32, val: f32| {
+            m.write_bytes(addr, &val.to_le_bytes());
+        };
+        let get_f32 = |m: &mut Memory, addr: u32| f32::from_bits(m.peek32(addr));
+
+        // Code/vtable stubs for MenuFlow (tick=bx lr, event=nop).
+        map_rw(&mut mem, 0x0010_0000, 0x1000);
+        put_u32(&mut mem, 0x0010_0000, 0xE12F_FF1E); // bx lr
+        put_u32(&mut mem, 0x0010_0004, 0xE1A0_0000); // nop
+        put_u32(&mut mem, 0x0010_0100 + 0x10, 0x0010_0000); // MenuFlow tick = noop
+        put_u32(&mut mem, 0x0010_0100 + 0x18, 0x0010_0004); // MenuFlow event = active
+
+        map_rw(&mut mem, 0x00D6_3000, 0x1000);
+        map_rw(&mut mem, 0x0820_0000, 0x1000); // flow
+        map_rw(&mut mem, 0x0821_0000, 0x1000); // menu_mgr
+        map_rw(&mut mem, 0x0822_0000, 0x1000); // scene_obj
+        map_rw(&mut mem, 0x0823_0000, 0x1000); // snd_mgr
+        map_rw(&mut mem, 0x0824_0000, 0x7000); // save_mgr (+0x640C..0x6418)
+        map_rw(&mut mem, 0x0825_0000, 0x1000); // sound_engine_ptr slot
+        map_rw(&mut mem, 0x0826_0000, 0x1000); // list_head + list_node
+        map_rw(&mut mem, 0x0827_0000, 0x2000); // menu actor + rb nodes + comp + work
+        map_rw(&mut mem, 0x0828_0000, 0x4000); // bar actors + components + vis + strings
+
+        let scene_obj = 0x0822_0000u32;
+        let flow = 0x0820_0000u32;
+        let menu_mgr = 0x0821_0000u32;
+        let snd_mgr = 0x0823_0000u32;
+        let save_mgr = 0x0824_0000u32;
+        let snd_ptr_addr = 0x0825_0000u32;
+
+        put_u32(&mut mem, kiu_bss(KIU_SCENE_MGR_GLOBAL), scene_obj);
+        put_u32(&mut mem, scene_obj + KIU_SCENE_MGR_FLOW_OFFSET, flow);
+        put_u32(&mut mem, flow, 0x0010_0100);
+        put_u32(&mut mem, flow + 0x0C, menu_mgr);
+        put_u32(&mut mem, kiu_bss(KIU_SAVE_DATA_MGR_GLOBAL), save_mgr);
+        put_u32(&mut mem, snd_ptr_addr, snd_mgr);
+        mem.write_bytes(snd_mgr + 232, &[1u8]); // initialized
+
+        // Wire MenuOptionSound (MenuID 21) actor in KIU_MENU_ACTOR_LIST.
+        let list_head = 0x0826_0000u32;
+        let list_node = 0x0826_0100u32;
+        let menu_actor = 0x0827_0000u32;
+        let rb_comp = 0x0827_0400u32;
+        let rb_work = 0x0827_0500u32;
+        let comp = 0x0827_0800u32;
+        let work = 0x0827_0C00u32;
+        put_u32(&mut mem, kiu_bss(KIU_MENU_ACTOR_LIST_GUARD), 1);
+        put_u32(&mut mem, kiu_bss(KIU_MENU_ACTOR_LIST_PTR), list_head);
+        put_u32(&mut mem, list_head + 0x04, list_node);
+        put_u32(&mut mem, list_node + 0x00, menu_actor);
+        put_u32(&mut mem, list_node + 0x04, list_head);
+        put_u32(&mut mem, menu_actor + 0x1AC, rb_comp);
+        put_u32(&mut mem, rb_comp + 0x00, comp);
+        put_u32(&mut mem, rb_comp + 0x0C, rb_work);
+        put_u32(&mut mem, rb_comp + 0x10, 1);
+        put_u32(&mut mem, rb_comp + 0x14, kiu_bss(KIU_MENU_OPTION_SOUND_KEY));
+        put_u32(&mut mem, rb_work + 0x00, work);
+        put_u32(&mut mem, rb_work + 0x10, 1);
+        put_u32(&mut mem, rb_work + 0x14, kiu_bss(KIU_MENU_WORK_KEY));
+        put_u32(&mut mem, comp + 0x30, menu_actor);
+        put_u32(&mut mem, work + 0x20, menu_mgr);
+
+        // Focused body hash string "music\0" at comp+0x44, destination at comp+0x9C.
+        put_u32(&mut mem, comp + 0x44, 0x1234_5678);
+        put_u32(&mut mem, comp + 0x48, 0x0828_3000);
+        mem.write_bytes(0x0828_3000, b"music\0");
+        put_u32(&mut mem, comp + 0xA0, 0x0828_3100);
+
+        // Helper to attach sorted RB-tree components to a bar actor.
+        let keys = [
+            kiu_bss(KIU_MENU_OPTION_FRAME_ANIM_PARAM_KEY), // 0x00D7_1AE0
+            kiu_bss(KIU_MENU_BASIC_OPTION_KEY),            // 0x00D7_5968
+            kiu_bss(KIU_MENU_CHANGE_FRAME_WORK_KEY),       // 0x00D7_676C
+            kiu_bss(KIU_MENU_WORK_KEY),                    // 0x00D7_681C
+        ];
+        assert!(keys.windows(2).all(|w| w[0] < w[1]));
+
+        let setup_bar = |m: &mut Memory, base: u32, actor_slot: u32| {
+            let actor = base;
+            let param_comp = base + 0x200;
+            let param_struct = base + 0x280;
+            let basic_opt = base + 0x300;
+            let vis = base + 0x380;
+            let cfw = base + 0x480;
+            let bwork = base + 0x500;
+            let n0 = base + 0x600;
+            let n1 = base + 0x620;
+            let n2 = base + 0x640;
+            let n3 = base + 0x660;
+            put_u32(m, comp + actor_slot, actor);
+            put_u32(m, actor + 0x1AC, n1);
+            // n1 (BASIC_OPTION) -> left n0 (PARAM), right n2 (CFW) -> right n3 (WORK)
+            put_u32(m, n0 + 0x00, param_comp);
+            put_u32(m, n0 + 0x10, 1);
+            put_u32(m, n0 + 0x14, keys[0]);
+            put_u32(m, n1 + 0x00, basic_opt);
+            put_u32(m, n1 + 0x08, n0);
+            put_u32(m, n1 + 0x0C, n2);
+            put_u32(m, n1 + 0x10, 1);
+            put_u32(m, n1 + 0x14, keys[1]);
+            put_u32(m, n2 + 0x00, cfw);
+            put_u32(m, n2 + 0x0C, n3);
+            put_u32(m, n2 + 0x10, 1);
+            put_u32(m, n2 + 0x14, keys[2]);
+            put_u32(m, n3 + 0x00, bwork);
+            put_u32(m, n3 + 0x10, 1);
+            put_u32(m, n3 + 0x14, keys[3]);
+            put_u32(m, param_comp + 0x1C, param_struct);
+            put_u32(m, basic_opt + 0x44, vis);
+            put_u32(m, vis + 0xC0, 0x2);
+            (param_struct, basic_opt, vis, cfw, bwork)
+        };
+        let music_bar = setup_bar(&mut mem, 0x0828_0000, 0x100);
+        let sfx_bar = setup_bar(&mut mem, 0x0828_0800, 0x104);
+        let voice_bar = setup_bar(&mut mem, 0x0828_1000, 0x108);
+
+        // Handle actor (`comp + 0x110`) with MenuChangeFrameWork.
+        let handle_actor = 0x0828_1800u32;
+        let handle_node = 0x0828_1A00u32;
+        let handle_cfw = 0x0828_1B00u32;
+        put_u32(&mut mem, comp + 0x110, handle_actor);
+        put_u32(&mut mem, handle_actor + 0x1AC, handle_node);
+        put_u32(&mut mem, handle_node + 0x00, handle_cfw);
+        put_u32(&mut mem, handle_node + 0x10, 1);
+        put_u32(&mut mem, handle_node + 0x14, keys[2]);
+
+        // 1. Deferred first-time migration: stays deferred on FileSelect (`MenuID 2`),
+        // then migrates from SaveDataMgr once ModeSelect (`MenuID 4`) is active.
+        put_f32(&mut mem, save_mgr + 0x640C, 0.40); // music
+        put_f32(&mut mem, save_mgr + 0x6410, 0.50); // voice
+        put_f32(&mut mem, save_mgr + 0x6414, 0.60); // sfx
+        let (mut music, mut sfx, mut voice) = (1.0f32, 1.0f32, 1.5f32);
+        let mut migrated = false;
+        let mut state = KiuAudioMirrorState::default();
+
+        put_u32(&mut mem, menu_mgr + 0x72C, 2); // FileSelect
+        assert!(!sync_kiu_audio_volumes(
+            &mut mem, snd_ptr_addr, &mut music, &mut sfx, &mut voice, &mut migrated, &mut state
+        ));
+        assert!(!migrated);
+        assert!(!state.initialized);
+
+        put_u32(&mut mem, menu_mgr + 0x72C, 4); // ModeSelect
+        assert!(sync_kiu_audio_volumes(
+            &mut mem, snd_ptr_addr, &mut music, &mut sfx, &mut voice, &mut migrated, &mut state
+        ));
+        assert!(migrated);
+        assert!(state.initialized);
+        assert!((music - 0.40).abs() < 1e-4);
+        assert!((voice - 0.75).abs() < 1e-4); // 0.50 * 1.50
+        assert!((sfx - 0.60).abs() < 1e-4);
+
+        // 2. Save-load persistence outside Sound UI: reloading stale 01.SAV values on MenuID 4
+        // must NOT overwrite host settings; host re-writes SaveDataMgr + SoundManager.
+        put_f32(&mut mem, save_mgr + 0x640C, 0.22);
+        put_f32(&mut mem, save_mgr + 0x6410, 0.79);
+        put_f32(&mut mem, save_mgr + 0x6414, 0.83);
+        assert!(!sync_kiu_audio_volumes(
+            &mut mem, snd_ptr_addr, &mut music, &mut sfx, &mut voice, &mut migrated, &mut state
+        ));
+        assert!((music - 0.40).abs() < 1e-4);
+        assert!((voice - 0.75).abs() < 1e-4);
+        assert!((sfx - 0.60).abs() < 1e-4);
+        assert!((get_f32(&mut mem, save_mgr + 0x640C) - 0.40).abs() < 1e-4);
+        assert!((get_f32(&mut mem, snd_mgr + 0x208) - 0.40).abs() < 1e-4);
+
+        // 3. Live MenuOptionSound (`MenuID 21`) host -> guest sync writes swapped cache
+        // (+0xD8 Music, +0xDC SFX, +0xE0 Voice), MenuBasicOption (`0x00D7_5968`), vis bit, and handle.
+        put_u32(&mut mem, menu_mgr + 0x72C, 21);
+        music = 0.87;
+        sfx = 0.0; // verifies vis+0xC0 bit 1 cleared at 0%
+        voice = 1.40; // >100% boost clamps to 1.0 in UI/SaveDataMgr while SoundManager gets 1.40
+        assert!(!sync_kiu_audio_volumes(
+            &mut mem, snd_ptr_addr, &mut music, &mut sfx, &mut voice, &mut migrated, &mut state
+        ));
+        assert!((get_f32(&mut mem, comp + 0xD8) - 87.0).abs() < 1e-3);
+        assert!((get_f32(&mut mem, comp + 0xDC) - 0.0).abs() < 1e-3);
+        assert!((get_f32(&mut mem, comp + 0xE0) - 100.0).abs() < 1e-3);
+        assert!((get_f32(&mut mem, snd_mgr + 0x20C) - 1.40).abs() < 1e-4);
+        assert_eq!(mem.peek32(music_bar.4 + 0x54), 87);
+        assert!((get_f32(&mut mem, music_bar.3 + 0x1C) - 87.0).abs() < 1e-3);
+        assert!((get_f32(&mut mem, music_bar.0 + 0x48) - 87.0).abs() < 1e-3);
+        assert!((get_f32(&mut mem, music_bar.0 + 0x4C) - (-1.0)).abs() < 1e-3);
+        assert!((get_f32(&mut mem, music_bar.1 + 0x50) - 87.0).abs() < 1e-3);
+        assert!((get_f32(&mut mem, music_bar.1 + 0x54) - 87.0).abs() < 1e-3);
+        assert_ne!(read_guest_u8(&mut mem, music_bar.1 + 0x60) & 0x02, 0);
+        assert_ne!(mem.peek32(music_bar.2 + 0xC0) & 0x02, 0);
+        assert_eq!(mem.peek32(sfx_bar.4 + 0x54), 0);
+        assert_eq!(mem.peek32(sfx_bar.2 + 0xC0) & 0x02, 0);
+        assert_eq!(mem.peek32(voice_bar.4 + 0x54), 100);
+        assert_ne!(mem.peek32(voice_bar.2 + 0xC0) & 0x02, 0);
+        assert!((get_f32(&mut mem, handle_cfw + 0x1C) - 87.0).abs() < 1e-3);
+
+        // 4. Live MenuOptionSound guest -> host sync updates Music/SFX while preserving >100% Voice.
+        put_f32(&mut mem, save_mgr + 0x640C, 0.25);
+        put_f32(&mut mem, save_mgr + 0x6410, 1.00);
+        put_f32(&mut mem, save_mgr + 0x6414, 0.55);
+        assert!(sync_kiu_audio_volumes(
+            &mut mem, snd_ptr_addr, &mut music, &mut sfx, &mut voice, &mut migrated, &mut state
+        ));
+        assert!((music - 0.25).abs() < 1e-4);
+        assert!((sfx - 0.55).abs() < 1e-4);
+        assert!((voice - 1.40).abs() < 1e-4);
+        assert!((get_f32(&mut mem, snd_mgr + 0x20C) - 1.40).abs() < 1e-4);
+    }
+
+    #[test]
+    fn in_try_practice_tracks_stage_flag_and_clears_outside_stage() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        let map_rw = |m: &mut Memory, vaddr: u32, size: u32| {
+            let p = m.phys.allocate(MemoryRegion::Base, size).unwrap();
+            m.map(vaddr, p.addr, size, Permission::READ | Permission::WRITE, MemoryState::Private);
+        };
+        let put_u32 = |m: &mut Memory, addr: u32, val: u32| {
+            m.write_bytes(addr, &val.to_le_bytes());
+        };
+
+        map_rw(&mut mem, 0x0010_0000, 0x1000);
+        put_u32(&mut mem, 0x0010_0000, 0xE12F_FF1E); // bx lr
+        put_u32(&mut mem, 0x0010_0004, 0xE1A0_0000); // nop
+        // StageFlow vtable: tick active, event noop.
+        put_u32(&mut mem, 0x0010_0100 + 0x10, 0x0010_0004);
+        put_u32(&mut mem, 0x0010_0100 + 0x18, 0x0010_0000);
+        // MenuFlow vtable: tick noop, event active.
+        put_u32(&mut mem, 0x0010_0200 + 0x10, 0x0010_0000);
+        put_u32(&mut mem, 0x0010_0200 + 0x18, 0x0010_0004);
+
+        map_rw(&mut mem, 0x00D6_3000, 0x1000);
+        map_rw(&mut mem, 0x0820_0000, 0x1000); // flow
+        map_rw(&mut mem, 0x0822_0000, 0x1000); // scene_obj
+        map_rw(&mut mem, 0x0824_0000, 0x5000); // stage_mgr
+
+        put_u32(&mut mem, kiu_bss(KIU_SCENE_MGR_GLOBAL), 0x0822_0000);
+        put_u32(&mut mem, 0x0822_0000 + KIU_SCENE_MGR_FLOW_OFFSET, 0x0820_0000);
+        put_u32(&mut mem, kiu_bss(KIU_GAME_STAGE_MGR_GLOBAL), 0x0824_0000);
+
+        let flags = Flags::default();
+        let mut ui = KiuUiState::new();
+
+        // StageFlow + KIU_STAGE_FLAG_TRY_PRACTICE -> true.
+        put_u32(&mut mem, 0x0820_0000, 0x0010_0100);
+        put_u32(&mut mem, 0x0824_0000 + KIU_GAME_STAGE_FLAGS_OFFSET, KIU_STAGE_FLAG_TRY_PRACTICE);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let _ = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert!(ui.in_try_practice);
+
+        // StageFlow without TRY_PRACTICE flag -> false.
+        put_u32(&mut mem, 0x0824_0000 + KIU_GAME_STAGE_FLAGS_OFFSET, 0);
+        let pre2 = ui.pre_frame(&flags, &mut mem, 0, false);
+        let _ = ui.post_frame(&flags, &mut mem, pre2, false, true);
+        assert!(!ui.in_try_practice);
+
+        // MenuFlow even with stale flag bit -> false.
+        put_u32(&mut mem, 0x0820_0000, 0x0010_0200);
+        put_u32(&mut mem, 0x0824_0000 + KIU_GAME_STAGE_FLAGS_OFFSET, KIU_STAGE_FLAG_TRY_PRACTICE);
+        let pre3 = ui.pre_frame(&flags, &mut mem, 0, false);
+        let _ = ui.post_frame(&flags, &mut mem, pre3, false, true);
+        assert!(!ui.in_try_practice);
 
         aot_overrides::set_menu_board_tagging_active(false);
         aot_overrides::set_menu_board_blocked_hover_bodies(&[]);

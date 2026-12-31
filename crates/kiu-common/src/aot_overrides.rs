@@ -465,7 +465,17 @@ struct KiuAddresses {
     // Idol Viewer 1-press Back & dedicated List/Detail pill tab hooks
     fn_idol_viewer_back: u32,
     fn_idol_viewer_pad_b: u32,
+    // Options Controls (`MenuID 19`) direct Page 2 + exit-to-Hub & Other (`MenuID 22`) SpotPass disable hooks
+    fn_opt_ctrl_init: u32,
+    fn_opt_ctrl_on_b: u32,
+    fn_opt_ctrl_on_a: u32,
+    fn_opt_ctrl_on_touch: u32,
+    fn_opt_other_init: u32,
     // Non-overridden guest helpers & return-address / data constants
+    fn_opt_ctrl_get_param: u32,
+    fn_opt_ctrl_apply_focus: u32,
+    fn_opt_ctrl_sync_toggles: u32,
+    fn_opt_other_get_param: u32,
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
     fn_item_get_state: u32,
@@ -615,6 +625,15 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_disp_string_draw: 0x0090_9ACC,
     fn_idol_viewer_back: 0x0029_97BC,
     fn_idol_viewer_pad_b: 0x0024_E040,
+    fn_opt_ctrl_init: 0x0024_2360,
+    fn_opt_ctrl_on_b: 0x002E_19D0,
+    fn_opt_ctrl_on_a: 0x0031_87E4,
+    fn_opt_ctrl_on_touch: 0x002E_14DC,
+    fn_opt_other_init: 0x0020_71B8,
+    fn_opt_ctrl_get_param: 0x0032_70EC,
+    fn_opt_ctrl_apply_focus: 0x002E_1CF8,
+    fn_opt_ctrl_sync_toggles: 0x0031_8DD0,
+    fn_opt_other_get_param: 0x002F_3000,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
     fn_item_get_state: 0x0054_A3A0,
@@ -696,6 +715,15 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_disp_string_draw: 0x0090_9C64,
     fn_idol_viewer_back: 0x0029_983C,
     fn_idol_viewer_pad_b: 0x0024_E044,
+    fn_opt_ctrl_init: 0x0024_2364,
+    fn_opt_ctrl_on_b: 0x002E_1A68,
+    fn_opt_ctrl_on_a: 0x0031_887C,
+    fn_opt_ctrl_on_touch: 0x002E_1574,
+    fn_opt_other_init: 0x0020_7198,
+    fn_opt_ctrl_get_param: 0x0032_7184,
+    fn_opt_ctrl_apply_focus: 0x002E_1D90,
+    fn_opt_ctrl_sync_toggles: 0x0031_8E68,
+    fn_opt_other_get_param: 0x002F_3098,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
     fn_item_get_state: 0x0054_A470,
@@ -777,6 +805,15 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_disp_string_draw: 0x0090_9944,
     fn_idol_viewer_back: 0, // JPN ROM unavailable to verify exact offset
     fn_idol_viewer_pad_b: 0,
+    fn_opt_ctrl_init: 0,
+    fn_opt_ctrl_on_b: 0,
+    fn_opt_ctrl_on_a: 0,
+    fn_opt_ctrl_on_touch: 0,
+    fn_opt_other_init: 0,
+    fn_opt_ctrl_get_param: 0,
+    fn_opt_ctrl_apply_focus: 0,
+    fn_opt_ctrl_sync_toggles: 0,
+    fn_opt_other_get_param: 0,
     fn_menu_raycast: 0x00A3_8410,
     fn_menu_dispatch_down: 0x00A3_8814,
     fn_item_get_state: 0x0054_A298,
@@ -898,9 +935,9 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 54] {
     ]
 }
 
-const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 56] {
+const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 61] {
     let base = overrides_for_region::<R>();
-    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 56];
+    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 61];
     let mut i = 0;
     while i < 54 {
         out[i] = base[i];
@@ -908,11 +945,16 @@ const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 56] {
     }
     out[54] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
     out[55] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
+    out[56] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
+    out[57] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
+    out[58] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
+    out[59] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
+    out[60] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
     out
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 56] = overrides_with_extra::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 56] = overrides_with_extra::<Eur>();
+const USA_OVERRIDES: [(u32, OverrideFn); 61] = overrides_with_extra::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 61] = overrides_with_extra::<Eur>();
 const JPN_OVERRIDES: [(u32, OverrideFn); 54] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
@@ -1166,6 +1208,29 @@ unsafe fn call_original(aot_ctx: *mut AotExecContext, orig_body: *const u8, gues
     let ec = unsafe { &mut *aot_ctx };
     ec.ctx.depth -= 1;
     ec.ctx.exit == 0
+}
+
+#[inline]
+unsafe fn call_original_with_budget(
+    aot_ctx: *mut AotExecContext,
+    orig_body: *const u8,
+    guest_pc: u32,
+    min_budget: u64,
+) -> bool {
+    let orig_budget = unsafe { (*aot_ctx).ctx.budget };
+    let boosted = orig_budget.max(min_budget.min(i32::MAX as u64) as i32);
+    unsafe { (*aot_ctx).ctx.budget = boosted };
+    let ok = unsafe { call_original(aot_ctx, orig_body, guest_pc) };
+    let remaining = unsafe { (*aot_ctx).ctx.budget };
+    let spent = boosted.saturating_sub(remaining).max(0);
+    unsafe {
+        (*aot_ctx).ctx.budget = if orig_budget > 0 {
+            orig_budget.saturating_sub(spent).max(0)
+        } else {
+            orig_budget
+        };
+    }
+    ok
 }
 
 #[inline]
@@ -6520,6 +6585,357 @@ def_override!(fn override_idol_viewer_pad_b<R: KiuRegion>(aot_ctx: *mut AotExecC
     }
 });
 
+const KIU_GAME_INFO_GLOBAL_AOT: u32 = 0x00D6_36B4;
+const KIU_MENU_WORK_KEY_AOT: u32 = 0x00D7_681C;
+
+/// Copies a KIU `HashString` (`+0x00` hash, `+0x04` `char*` to inline buffer) without
+/// clobbering the destination's self-referential `char*` pointer.
+#[inline]
+unsafe fn copy_hash_string_in_place(ctx: &mut Context, dst: u32, src: u32) {
+    if !valid_kiu_ptr(dst) || !valid_kiu_ptr(src) {
+        return;
+    }
+    unsafe {
+        let hash = mem_read32(ctx, src);
+        let src_str = mem_read32(ctx, src.wrapping_add(4));
+        let dst_str = mem_read32(ctx, dst.wrapping_add(4));
+        mem_write32(ctx, dst, hash);
+        if valid_kiu_ptr(src_str) && valid_kiu_ptr(dst_str) {
+            for i in 0..32u32 {
+                let b = mem_read8(ctx, src_str.wrapping_add(i));
+                mem_write8(ctx, dst_str.wrapping_add(i), b);
+                if b == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Patches `MenuOptionOther`'s in-RAM D-pad navigation list to bypass `itunomani` (SpotPass).
+unsafe fn patch_opt_other_nav_list(
+    ctx: &mut Context,
+    list_ptr: u32,
+    caption_hs: u32,
+    secret_hs: u32,
+    return_hs: u32,
+    story_cleared: bool,
+) {
+    if !valid_kiu_ptr(list_ptr) {
+        return;
+    }
+    unsafe {
+        let caption_hash = mem_read32(ctx, caption_hs);
+        let secret_hash = mem_read32(ctx, secret_hs);
+        let return_hash = mem_read32(ctx, return_hs);
+        let sentinel = mem_read32(ctx, list_ptr);
+        let mut node = mem_read32(ctx, list_ptr.wrapping_add(4));
+        for _ in 0..16 {
+            if !valid_kiu_ptr(node) || node == sentinel {
+                break;
+            }
+            let item = mem_read32(ctx, node);
+            if valid_kiu_ptr(item) && item != sentinel {
+                let body_hash = mem_read32(ctx, item.wrapping_add(0x0C));
+                if story_cleared {
+                    if body_hash == caption_hash {
+                        // down -> secret, downLeft -> return
+                        copy_hash_string_in_place(ctx, item.wrapping_add(0xBC), secret_hs);
+                        copy_hash_string_in_place(ctx, item.wrapping_add(0x16C), return_hs);
+                    } else if body_hash == secret_hash || body_hash == return_hash {
+                        // up -> caption
+                        copy_hash_string_in_place(ctx, item.wrapping_add(0x90), caption_hs);
+                    }
+                } else if body_hash == caption_hash {
+                    // down -> return
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0xBC), return_hs);
+                } else if body_hash == return_hash {
+                    // up -> caption
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0x90), caption_hs);
+                }
+            }
+            let next = mem_read32(ctx, node.wrapping_add(4));
+            if next == 0 || next == node {
+                break;
+            }
+            node = next;
+        }
+    }
+}
+
+static OPT_CTRL_RETURN_HASH: AtomicU32 = AtomicU32::new(0);
+static OPT_CTRL_RETURN_ADD_HASH: AtomicU32 = AtomicU32::new(0);
+
+#[inline]
+unsafe fn mem_read16_le(ctx: &mut Context, addr: u32) -> u16 {
+    let lo = unsafe { mem_read8(ctx, addr) } as u16;
+    let hi = unsafe { mem_read8(ctx, addr.wrapping_add(1)) } as u16;
+    lo | (hi << 8)
+}
+
+#[inline]
+unsafe fn write_hash_string_ascii(ctx: &mut Context, dst: u32, hash: u32, ascii_nul: &[u8]) {
+    if !valid_kiu_ptr(dst) {
+        return;
+    }
+    unsafe {
+        mem_write32(ctx, dst, hash);
+        let dst_str = mem_read32(ctx, dst.wrapping_add(4));
+        if valid_kiu_ptr(dst_str) {
+            for (i, &b) in ascii_nul.iter().enumerate() {
+                mem_write8(ctx, dst_str.wrapping_add(i as u32), b);
+            }
+        }
+    }
+}
+
+// `MenuOptionControl::OnInit(r0=self)`:
+// Skips Page 1 (`Control Configuration` / `Reticle/Camera`) by forcing KIU's native
+// return-from-`Try It!` branch (`GameInfo+0x2B554 = 3`) before `call_original`, caches
+// `"return"` / `"returnAdd"` hashes, and moves initial cursor focus from `test` to `guide`
+// on fresh entry from Options Hub (`17`).
+def_override!(fn override_opt_ctrl_init<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let self_ptr = (*aot_ctx).ctx.r[0];
+        let game_info = mem_read32(&mut (*aot_ctx).ctx, R::ADDRS.bss(KIU_GAME_INFO_GLOBAL_AOT));
+        let mut prev_idx = 0u32;
+        let idx_addr = if valid_kiu_ptr(game_info) {
+            let addr = game_info.wrapping_add(0x2B554);
+            prev_idx = mem_read32(&mut (*aot_ctx).ctx, addr);
+            mem_write32(&mut (*aot_ctx).ctx, addr, 3);
+            addr
+        } else {
+            0
+        };
+
+        let completed = call_original_with_budget(aot_ctx, orig_body, R::ADDRS.fn_opt_ctrl_init, 2_000_000);
+        // Clear `GameInfo+0x2B554` back to 0 so `MenuOptionControl::OnUpdate`
+        // (`0x241788`) does not take the return-from-`Try It!` branch on Frame 2
+        // and snap cursor focus from `guide` back onto `test`.
+        if prev_idx != 3
+            && idx_addr != 0
+            && (completed || (*aot_ctx).ctx.r[15] > R::ADDRS.fn_opt_ctrl_init.wrapping_add(0x364))
+        {
+            mem_write32(&mut (*aot_ctx).ctx, idx_addr, 0);
+        }
+        if completed && valid_kiu_ptr(self_ptr) {
+            let saved_r = (*aot_ctx).ctx.r;
+            let actor = mem_read32(&mut (*aot_ctx).ctx, self_ptr.wrapping_add(0x30));
+            if valid_kiu_ptr(actor) && R::ADDRS.fn_opt_ctrl_get_param != 0 {
+                (*aot_ctx).ctx.r[0] = actor;
+                if call_guest_fn_with_budget(aot_ctx, R::ADDRS.fn_opt_ctrl_get_param, 200_000) {
+                    let param = (*aot_ctx).ctx.r[0];
+                    if valid_kiu_ptr(param) {
+                        {
+                            let ctx = &mut (*aot_ctx).ctx;
+                            OPT_CTRL_RETURN_HASH.store(
+                                mem_read32(ctx, param.wrapping_add(0x1A4)),
+                                Ordering::Relaxed,
+                            );
+                            OPT_CTRL_RETURN_ADD_HASH.store(
+                                mem_read32(ctx, param.wrapping_add(0x1D0)),
+                                Ordering::Relaxed,
+                            );
+                        }
+                        if prev_idx != 3 {
+                            {
+                                let ctx = &mut (*aot_ctx).ctx;
+                                copy_hash_string_in_place(ctx, self_ptr.wrapping_add(0x9C), param.wrapping_add(0x178));
+                                mem_write8(ctx, self_ptr.wrapping_add(0x118), 1);
+                                let flags = mem_read8(ctx, self_ptr.wrapping_add(0x11D));
+                                mem_write8(ctx, self_ptr.wrapping_add(0x11D), flags & !0x08);
+                            }
+
+                            if R::ADDRS.fn_opt_ctrl_apply_focus != 0 {
+                                (*aot_ctx).ctx.r[0] = self_ptr;
+                                let _ = call_guest_fn_with_budget(aot_ctx, R::ADDRS.fn_opt_ctrl_apply_focus, 200_000);
+                            }
+                            if R::ADDRS.fn_opt_ctrl_sync_toggles != 0 && (*aot_ctx).ctx.exit == 0 {
+                                (*aot_ctx).ctx.r[0] = self_ptr;
+                                (*aot_ctx).ctx.r[1] = self_ptr.wrapping_add(0x44);
+                                let _ = call_guest_fn_with_budget(aot_ctx, R::ADDRS.fn_opt_ctrl_sync_toggles, 200_000);
+                            }
+
+                            if (*aot_ctx).ctx.exit == 0 {
+                                let ctx3 = &mut (*aot_ctx).ctx;
+                                let work_key = R::ADDRS.bss(KIU_MENU_WORK_KEY_AOT);
+                                let test_actor = mem_read32(ctx3, self_ptr.wrapping_add(0xFC));
+                                if valid_kiu_ptr(test_actor) {
+                                    let work = find_actor_component(ctx3, test_actor, work_key);
+                                    if valid_kiu_ptr(work) {
+                                        let wf = mem_read32(ctx3, work.wrapping_add(0x64));
+                                        mem_write32(ctx3, work.wrapping_add(0x64), wf & !0x2);
+                                    }
+                                }
+                                let guide_actor = mem_read32(ctx3, self_ptr.wrapping_add(0xD8));
+                                if valid_kiu_ptr(guide_actor) {
+                                    let work = find_actor_component(ctx3, guide_actor, work_key);
+                                    if valid_kiu_ptr(work) {
+                                        let wf = mem_read32(ctx3, work.wrapping_add(0x64));
+                                        mem_write32(ctx3, work.wrapping_add(0x64), wf | 0x2);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (*aot_ctx).ctx.exit == 0 {
+                (*aot_ctx).ctx.r = saved_r;
+            }
+        }
+    }
+});
+
+// `MenuOptionControl::OnBButton(r0=self, r1=btn_state)`:
+// Temporarily clears the Page-2 flag (`self+0x11D` bit 0) on B-press so KIU executes its
+// own native exit-to-Options-Hub (`MenuID 17`) path (`bl 0x2BFD6C` + save + reset_cursor)
+// with zero nested `call_guest_fn` calls.
+def_override!(fn override_opt_ctrl_on_b<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let self_ptr = (*aot_ctx).ctx.r[0];
+        let btn_ptr = (*aot_ctx).ctx.r[1];
+        let mut cleared_page2 = false;
+        if valid_kiu_ptr(self_ptr) && valid_kiu_ptr(btn_ptr) {
+            let ctx = &mut (*aot_ctx).ctx;
+            if (mem_read16_le(ctx, btn_ptr) & 1) != 0 {
+                let flags = mem_read8(ctx, self_ptr.wrapping_add(0x11D));
+                if (flags & 1) != 0 {
+                    mem_write8(ctx, self_ptr.wrapping_add(0x11D), flags & !1);
+                    cleared_page2 = true;
+                }
+            }
+        }
+        let completed = call_original_with_budget(aot_ctx, orig_body, R::ADDRS.fn_opt_ctrl_on_b, 500_000);
+        if completed && cleared_page2 && valid_kiu_ptr(self_ptr) {
+            let ctx = &mut (*aot_ctx).ctx;
+            if mem_read8(ctx, self_ptr.wrapping_add(0x34)) == 0 {
+                let flags = mem_read8(ctx, self_ptr.wrapping_add(0x11D));
+                mem_write8(ctx, self_ptr.wrapping_add(0x11D), flags | 1);
+            }
+        }
+    }
+});
+
+// `MenuOptionControl::OnA(r0=self)`:
+// Redirects confirming `"returnAdd"` (Page-2 Back) to `"return"` so KIU executes its
+// own native exit-to-Options-Hub (`MenuID 17`) path with zero nested `call_guest_fn` calls.
+def_override!(fn override_opt_ctrl_on_a<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let self_ptr = (*aot_ctx).ctx.r[0];
+        let ret_hash = OPT_CTRL_RETURN_HASH.load(Ordering::Relaxed);
+        let ret_add_hash = OPT_CTRL_RETURN_ADD_HASH.load(Ordering::Relaxed);
+        if valid_kiu_ptr(self_ptr) && ret_hash != 0 && ret_add_hash != 0 {
+            let ctx = &mut (*aot_ctx).ctx;
+            if mem_read32(ctx, self_ptr.wrapping_add(0x44)) == ret_add_hash {
+                write_hash_string_ascii(ctx, self_ptr.wrapping_add(0x44), ret_hash, b"return\0");
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_opt_ctrl_on_a);
+    }
+});
+
+// `MenuOptionControl::OnTouch(r0=self, r1=touch_state)`:
+// Temporarily clears the Page-2 flag (`self+0x11D` bit 0) when `"return"` (`self+0x100`)
+// is hit so KIU executes its own native exit-to-Options-Hub (`MenuID 17`) path on a single click.
+def_override!(fn override_opt_ctrl_on_touch<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let self_ptr = (*aot_ctx).ctx.r[0];
+        let touch_ptr = (*aot_ctx).ctx.r[1];
+        let mut cleared_page2 = false;
+        if valid_kiu_ptr(self_ptr) && valid_kiu_ptr(touch_ptr) {
+            let ctx = &mut (*aot_ctx).ctx;
+            if (mem_read16_le(ctx, touch_ptr) & 1) != 0
+                && mem_read32(ctx, touch_ptr.wrapping_add(0x20)) != 0
+            {
+                let hit_body = mem_read32(ctx, touch_ptr.wrapping_add(0x14));
+                if valid_kiu_ptr(hit_body) {
+                    let hit_actor = mem_read32(ctx, hit_body.wrapping_add(0x38));
+                    let ret_actor = mem_read32(ctx, self_ptr.wrapping_add(0x100));
+                    if hit_actor != 0 && hit_actor == ret_actor {
+                        let flags = mem_read8(ctx, self_ptr.wrapping_add(0x11D));
+                        if (flags & 1) != 0 {
+                            mem_write8(ctx, self_ptr.wrapping_add(0x11D), flags & !1);
+                            cleared_page2 = true;
+                        }
+                    }
+                }
+            }
+        }
+        let completed = call_original_with_budget(aot_ctx, orig_body, R::ADDRS.fn_opt_ctrl_on_touch, 500_000);
+        if completed && cleared_page2 && valid_kiu_ptr(self_ptr) {
+            let ctx = &mut (*aot_ctx).ctx;
+            if mem_read8(ctx, self_ptr.wrapping_add(0x34)) == 0 {
+                let flags = mem_read8(ctx, self_ptr.wrapping_add(0x11D));
+                mem_write8(ctx, self_ptr.wrapping_add(0x11D), flags | 1);
+            }
+        }
+    }
+});
+
+// `MenuOptionOther::OnInit(r0=self)`:
+// Dummies out SpotPass (`itunomani`) completely (off-screen, unraycastable, bypassed in both
+// story-not-cleared and story-cleared D-pad nav lists) and nudges `Hidden Options` up to fill the gap.
+def_override!(fn override_opt_other_init<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let self_ptr = (*aot_ctx).ctx.r[0];
+        let game_info = mem_read32(&mut (*aot_ctx).ctx, R::ADDRS.bss(KIU_GAME_INFO_GLOBAL_AOT));
+        if valid_kiu_ptr(game_info) {
+            let idx_addr = game_info.wrapping_add(0x2B560);
+            if mem_read32(&mut (*aot_ctx).ctx, idx_addr) == 2 {
+                mem_write32(&mut (*aot_ctx).ctx, idx_addr, 0);
+            }
+        }
+
+        let completed = call_original_with_budget(aot_ctx, orig_body, R::ADDRS.fn_opt_other_init, 2_000_000);
+        if completed && valid_kiu_ptr(self_ptr) {
+            let saved_r = (*aot_ctx).ctx.r;
+            let work_key = R::ADDRS.bss(KIU_MENU_WORK_KEY_AOT);
+            {
+                let ctx = &mut (*aot_ctx).ctx;
+                let itu_actor = mem_read32(ctx, self_ptr.wrapping_add(0xE0));
+                if valid_kiu_ptr(itu_actor) {
+                    mem_write32(ctx, itu_actor.wrapping_add(0x78), 100.0_f32.to_bits());
+                    let work = find_actor_component(ctx, itu_actor, work_key);
+                    if valid_kiu_ptr(work) {
+                        let wf = mem_read32(ctx, work.wrapping_add(0x64));
+                        mem_write32(ctx, work.wrapping_add(0x64), wf | 0x4);
+                    }
+                }
+            }
+            let actor = mem_read32(&mut (*aot_ctx).ctx, self_ptr.wrapping_add(0x30));
+            if valid_kiu_ptr(actor) && R::ADDRS.fn_opt_other_get_param != 0 {
+                (*aot_ctx).ctx.r[0] = actor;
+                if call_guest_fn_with_budget(aot_ctx, R::ADDRS.fn_opt_other_get_param, 200_000) {
+                    let param = (*aot_ctx).ctx.r[0];
+                    if valid_kiu_ptr(param) {
+                        let ctx = &mut (*aot_ctx).ctx;
+                        let caption_hs = param.wrapping_add(0xF4);
+                        let secret_hs = param.wrapping_add(0x178);
+                        let return_hs = param.wrapping_add(0x1A4);
+                        patch_opt_other_nav_list(ctx, param.wrapping_add(0x3B4), caption_hs, secret_hs, return_hs, false);
+                        patch_opt_other_nav_list(ctx, param.wrapping_add(0x3CC), caption_hs, secret_hs, return_hs, true);
+                    }
+                }
+            }
+            if (*aot_ctx).ctx.exit == 0 {
+                let ctx = &mut (*aot_ctx).ctx;
+                let save_mgr = mem_read32(ctx, R::ADDRS.bss(SAVE_DATA_MGR_GLOBAL));
+                if valid_kiu_ptr(save_mgr) && (mem_read8(ctx, save_mgr.wrapping_add(0x6691)) & 0x02) != 0 {
+                    let secret_actor = mem_read32(ctx, self_ptr.wrapping_add(0xF0));
+                    if valid_kiu_ptr(secret_actor) {
+                        let y = read_f32(ctx, secret_actor.wrapping_add(0x78));
+                        if y.is_finite() && y < 50.0 {
+                            mem_write32(ctx, secret_actor.wrapping_add(0x78), (y + 3.1_f32).to_bits());
+                        }
+                    }
+                }
+                (*aot_ctx).ctx.r = saved_r;
+            }
+        }
+    }
+});
+
 // `nw::gfx::MeshRenderer::Render(r0=renderer, r1=ResMeshData*, r2=Model*)`
 def_override!(fn override_mesh_render<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
@@ -6969,8 +7385,17 @@ mod tests {
 
     #[test]
     fn override_tables_stay_in_sync_and_within_aot_slot_limit() {
+        let usa_extra = [
+            0x0029_97BC,
+            0x0024_E040,
+            0x0024_2360,
+            0x002E_19D0,
+            0x0020_71B8,
+            0x0031_87E4,
+            0x002E_14DC,
+        ];
         let usa = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
-        assert_eq!(usa.len(), 56);
+        assert_eq!(usa.len(), 61);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 54);
         assert!(
             usa.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
@@ -6980,16 +7405,26 @@ mod tests {
         for (i, &addr) in KIU_USA_OVERRIDE_ADDRS.iter().enumerate() {
             assert_eq!(usa[i].0, addr);
         }
-        assert_eq!(usa[54].0, 0x0029_97BC);
-        assert_eq!(usa[55].0, 0x0024_E040);
+        for (offset, &addr) in usa_extra.iter().enumerate() {
+            assert_eq!(usa[54 + offset].0, addr);
+        }
         let usa_set: std::collections::BTreeSet<u32> = usa.iter().map(|&(a, _)| a).collect();
         assert_eq!(usa_set.len(), usa.len(), "duplicate USA override addr");
         for (i, &(addr, _)) in usa.iter().enumerate() {
             assert_eq!(addr & 3, 0, "USA override addr {i} not 4-byte aligned");
         }
 
+        let eur_extra = [
+            0x0029_983C,
+            0x0024_E044,
+            0x0024_2364,
+            0x002E_1A68,
+            0x0020_7198,
+            0x0031_887C,
+            0x002E_1574,
+        ];
         let eur = overrides_for(KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH);
-        assert_eq!(eur.len(), 56);
+        assert_eq!(eur.len(), 61);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 54);
         assert!(
             eur.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
@@ -7000,10 +7435,10 @@ mod tests {
             assert_eq!(eur[i].0, addr);
             assert_ne!(eur[i].0, usa[i].0);
         }
-        assert_eq!(eur[54].0, 0x0029_983C);
-        assert_eq!(eur[55].0, 0x0024_E044);
-        assert_ne!(eur[54].0, usa[54].0);
-        assert_ne!(eur[55].0, usa[55].0);
+        for (offset, &addr) in eur_extra.iter().enumerate() {
+            assert_eq!(eur[54 + offset].0, addr);
+            assert_ne!(eur[54 + offset].0, usa[54 + offset].0);
+        }
         let eur_set: std::collections::BTreeSet<u32> = eur.iter().map(|&(a, _)| a).collect();
         assert_eq!(eur_set.len(), eur.len(), "duplicate EUR override addr");
         for (i, &(addr, _)) in eur.iter().enumerate() {

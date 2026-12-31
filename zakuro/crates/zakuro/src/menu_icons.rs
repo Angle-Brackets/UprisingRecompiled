@@ -45,6 +45,8 @@ pub(crate) enum MenuIcon {
     Quit,
     /// a trash bin, for deleting a save file on File Select.
     Trash,
+    /// a left-pointing arrow, for exiting Solo Practice Range / Try It!.
+    Back,
 }
 
 /// the side of the square an icon is drawn in, in points, beside a label of
@@ -76,6 +78,7 @@ pub(crate) fn paint(painter: &Painter, icon: MenuIcon, center: Pos2, size: f32, 
         MenuIcon::Report => report(&pen),
         MenuIcon::Quit => quit(&pen),
         MenuIcon::Trash => trash(&pen),
+        MenuIcon::Back => back(&pen),
     }
 }
 
@@ -324,12 +327,17 @@ fn trash(pen: &Pen) {
     pen.painter.line_segment([pen.at(1.7, -1.8), pen.at(1.4, 4.4)], pen.stroke);
 }
 
+fn back(pen: &Pen) {
+    pen.line(&[(-0.5, -5.0), (-5.5, 0.0), (-0.5, 5.0)]);
+    pen.painter.line_segment([pen.at(-5.5, 0.0), pen.at(5.5, 0.0)], pen.stroke);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::pos2;
 
-    const ALL: [MenuIcon; 17] = [
+    const ALL: [MenuIcon; 18] = [
         MenuIcon::Resume,
         MenuIcon::Settings,
         MenuIcon::Fullscreen,
@@ -347,6 +355,7 @@ mod tests {
         MenuIcon::Report,
         MenuIcon::Quit,
         MenuIcon::Trash,
+        MenuIcon::Back,
     ];
 
     /// every icon draws something, in its colour, and inside its square.

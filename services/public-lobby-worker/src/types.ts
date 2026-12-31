@@ -13,9 +13,11 @@ export interface AnalyticsEngineDataset {
 export interface Env {
   DIRECTORY: DurableObjectNamespace;
   ROOM: DurableObjectNamespace;
+  STREETPASS: DurableObjectNamespace;
   ANALYTICS?: AnalyticsEngineDataset;
   MAX_ROOMS?: string;
   MAX_PLAYERS_PER_ROOM?: string;
+  STREETPASS_COOLDOWN_SEC?: string;
 }
 
 export type MacAddress = [number, number, number, number, number, number];
@@ -86,6 +88,7 @@ export interface ClientAttachment {
   colo?: string;
   tcpRttMs?: number | null;
   lastPingMetricAt?: number;
+  lastGemRelayAt?: number;
 }
 
 export interface MemberEntry {

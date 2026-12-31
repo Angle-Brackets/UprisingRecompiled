@@ -26,7 +26,6 @@ bot_rect = [0.0, 0.0, 426.66666, 240.0]
 modal_dim = 0.55
 modal_rect = [85.33333, 24.0, 256.0, 192.0]
 hover_safe = true
-blocked_hover_bodies = ["music", "se", "voice", "*barhandle*"]
 
 # Keep the Options chrome & footer untouched on Top, while moving swappable 3D
 # previews (`MenOptionTopUp0001..0004`) to the left showcase column.
@@ -666,15 +665,19 @@ model = "UpBG"
 is_text = true
 action = { type = "keep" }
 
+# Viridi's Domain (`111.zrc`) bottom black help gradient (`NN_U0022` / `mat = "Up0008"`) stops
+# ~16.6 px short of the widened 16:9 left edge (`x0 = +5.19` in 0..400 space); stretch slightly
+# from the right edge so it extends cleanly past x = 0 without touching Palutena (`mat = "lm012"`).
 [[boards.rules]]
 screen = "top"
 model = "MenAlterUp0000"
-action = { type = "keep" }
+node = "NN_U0022"
+mat = "Up0008"
+action = { type = "transform", scale_x = 1.03, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "custom", x = 400.0, y = 213.0 } }
 
-# Viridi's Domain (`111.zrc`) adds `MenAlterUp1000` inside `mdl/25.bcres` as part of the full-bleed backdrop.
 [[boards.rules]]
 screen = "top"
-model = "MenAlterUp1000"
+model = "MenAlterUp0000"
 action = { type = "keep" }
 
 # Keep all top-screen Arms Altar layers untouched so the title stays inside the upper-right
@@ -1127,3 +1130,318 @@ action = { type = "transform", scale_x = 0.525, scale_y = 0.70, offset_x = 2.0, 
 screen = "bottom"
 model = "*"
 action = { type = "transform", scale_x = 0.405, scale_y = 0.54, offset_x = 92.0, offset_y = -6.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 19 — Controls / More Controls (190.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 19
+name = "Controls"
+# Cyan chroma key protects purple buttons AND bright-green MN_G_On toggle pills.
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionControlUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionControlUp000*"
+action = { type = "transform", scale_x = 0.64, scale_y = 0.64, offset_x = -112.0, offset_y = 16.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionControlBt0000"
+action = { type = "hide" }
+
+# Belt-and-suspenders hide of skipped Page 1 buttons (`button`, `touch`, `opt`) and their text.
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionControlBt0001"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionControlBt0002"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionControlBt0006"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "button"
+is_text = true
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "touch"
+is_text = true
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "opt"
+is_text = true
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionControlBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Page 2 (`guide`, `lead`, `asis`, `auto`, `test`) + cursor hand at 1:1 square pixels (`0.555/0.74 = 0.75`).
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.555, scale_y = 0.74, offset_x = 52.0, offset_y = -18.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 21 — Sound / Volume (210.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 21
+name = "Sound"
+# Cyan chroma key protects the vivid-green SFX slider fill bar, red Music bar, and gold Voice bar.
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+blocked_hover_bodies = ["music", "se", "voice", "*barhandle*"]
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionSoundUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionSoundUp000*"
+action = { type = "transform", scale_x = 0.64, scale_y = 0.64, offset_x = -112.0, offset_y = 12.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionSoundBt0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionSoundBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+# Sliders, handle, Sound Test, soundBase, and all slider text labels in rigid 1:1 lockstep (`0.525/0.70 = 0.75`).
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.525, scale_y = 0.70, offset_x = 48.0, offset_y = -18.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 22 — Other Options (220.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 22
+name = "OtherOptions"
+# Cyan chroma key protects purple buttons and green/red toggle pills.
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionTopUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionOtherUp0005"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionOtherUp000*"
+action = { type = "transform", scale_x = 0.64, scale_y = 0.64, offset_x = -112.0, offset_y = 16.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionOtherBt0000"
+action = { type = "hide" }
+
+# Dummy out SpotPass (`itunomani`), its label text, and its confirmation modal.
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionOtherBt0004"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "itunomani"
+is_text = true
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenCmnWindowBt0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionOtherBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 50.0, offset_y = -16.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 23 — Subtitles (230.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 23
+name = "Subtitles"
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+# Full-bleed live gameplay screenshot preview.
+[[boards.rules]]
+screen = "top"
+model = "MenOptionOtherCaptionUp0000"
+action = { type = "keep" }
+
+# Live Upper-screen preview caption shifted clear above bottom footer hint (`wy ~ 170..194`).
+[[boards.rules]]
+screen = "top"
+model = "upperCaption"
+is_text = true
+action = { type = "transform", scale_x = 1.0, scale_y = 1.0, offset_x = 0.0, offset_y = -24.0, pivot = { kind = "center" } }
+
+# Hide opaque bottom backdrop (`lm05`) while keeping semi-transparent Lower preview bar (`lm06`).
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionOtherCaptionBt0000"
+mat = "lm05"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionOtherCaptionBt0000"
+mat = "lm06"
+action = { type = "transform", scale_x = 0.82, scale_y = 0.85, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "custom", x = 160.0, y = 0.0 } }
+
+# Live Lower-screen preview text (`fnt_00`, `Opt_caption__004`) at 1:1 square pixels inside the top strip.
+[[boards.rules]]
+screen = "bottom"
+model = "lowerCaption"
+node = "fnt_00"
+is_text = true
+action = { type = "transform", scale_x = 0.6375, scale_y = 0.85, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "custom", x = 160.0, y = 0.0 } }
+
+# Bottom footer prompt (`fnt_01`, `Opt_caption__005`) at 1:1 square pixels (`wy ~ 216..234`).
+[[boards.rules]]
+screen = "bottom"
+model = "lowerCaption"
+node = "fnt_01"
+is_text = true
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+# 3 subtitle buttons (`Upper`, `Lower`, `Off`) centered clearly between both live preview captions (`wy ~ 65..163`).
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 0.0, offset_y = -18.0, pivot = { kind = "center" }, touch_box = [0.0, 60.0, 320.0, 212.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 24 — Hidden Options (240.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 24
+name = "HiddenOptions"
+# Cyan chroma key protects green MN_G_On toggle pills.
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionTopUp0000"
+action = { type = "keep" }
+
+# `Up0002` (`pic_skin`) spans 488 native px wide, so scale tighter than `Up0001` (`pic_talk`) to stay left of buttons.
+[[boards.rules]]
+screen = "top"
+model = "MenOptionOtherExtraUp0002"
+action = { type = "transform", scale_x = 0.33, scale_y = 0.33, offset_x = -120.0, offset_y = 12.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionOtherExtraUp000*"
+action = { type = "transform", scale_x = 0.48, scale_y = 0.48, offset_x = -116.0, offset_y = 10.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionOtherExtraBt0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionOtherExtraBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 50.0, offset_y = -10.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 39 — Profile / Name (390.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 39
+name = "Profile"
+# Cyan chroma key protects purple chrome and neutral cream/wood profile cards.
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionTopUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenOptionNameUp000*"
+action = { type = "transform", scale_x = 0.64, scale_y = 0.64, offset_x = -118.0, offset_y = 12.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionNameBt0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionNameBt9999"
+action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 50.0, offset_y = -4.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }

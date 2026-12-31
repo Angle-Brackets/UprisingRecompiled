@@ -21,6 +21,8 @@ postcard = { version = "1.1.3", default-features = false, features = ["use-std"]
 lz4_flex = "0.14.0"
 # the hash a local wireless beacon carries of its network
 sha1 = "0.11.0"
+# StreetPass CEC HMAC-SHA256 and APT Wrap/Unwrap integrity tags (pure Rust, Switch-safe)
+sha2 = "0.10"
 thiserror.workspace = true
 bitflags.workspace = true
 recomp-abi.workspace = true

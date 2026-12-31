@@ -1376,6 +1376,9 @@ pub fn tick(system: &mut System) {
                 Some((WifiPacketType::Dlp, _, payload)) => {
                     crate::services::dlp::take_bytes(system, from, payload);
                 }
+                Some((WifiPacketType::StreetPass, _, payload)) => {
+                    crate::services::cecd::take_peer_bytes(system, from, payload);
+                }
                 Some((packet_type, channel, payload)) if system.services.uds.initialized => {
                     take_packet(system, from, packet_type, channel, payload);
                 }
@@ -1541,7 +1544,7 @@ fn take_packet(
         WifiPacketType::Deauthentication => handle_deauthentication(system, from),
         WifiPacketType::NodeMap => handle_node_map(system, from, payload),
         WifiPacketType::Data => handle_data_packet(system, from, payload),
-        WifiPacketType::Dlp => {}
+        WifiPacketType::Dlp | WifiPacketType::StreetPass => {}
     }
 }
 

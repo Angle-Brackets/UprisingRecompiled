@@ -160,11 +160,11 @@ fn write_config_block(system: &mut System, block_id: u32, out: u32, size: u32) {
                 };
             }
         }
-        // EULA version.
+        // EULA version (high agreed version so USA/EUR/JPN titles pass any SMDH requirement).
         0x000D_0000 => {
             if data.len() >= 2 {
-                data[0] = 1;
-                data[1] = 1;
+                data[0] = 0xFF;
+                data[1] = 0x7F;
             }
         }
         // parental controls, disabled.

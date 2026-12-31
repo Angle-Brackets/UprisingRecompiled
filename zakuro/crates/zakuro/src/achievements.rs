@@ -1022,7 +1022,13 @@ impl AchievementToastQueue {
         self.active.is_some() || !self.queue.is_empty() || self.gap_until.is_some()
     }
 
+    /// Returns the wall-clock instant the currently animating achievement toast began.
+    pub fn active_started(&self) -> Option<Instant> {
+        self.active.map(|(_, started)| started)
+    }
+
     /// Advances the toast state machine to the current wall-clock instant.
+    #[allow(dead_code)]
     pub fn tick(&mut self) -> Option<ActiveToastFrame> {
         self.tick_at(Instant::now())
     }

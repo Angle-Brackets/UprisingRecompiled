@@ -287,11 +287,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_menu_boards_parse_all_thirteen_screens() {
+    fn embedded_menu_boards_parse_all_twenty_screens() {
         let reg = MenuBoardRegistry::parse_toml(EMBEDDED_MENU_BOARDS_TOML)
             .expect("embedded menu_boards.toml must parse");
-        assert!(reg.len() >= 13);
-        for id in [8u8, 10, 11, 12, 13, 16, 17, 36, 38, 46, 47, 48, 54] {
+        assert_eq!(reg.len(), 20);
+        for id in [
+            8u8, 10, 11, 12, 13, 16, 17, 19, 21, 22, 23, 24, 36, 38, 39, 46, 47, 48, 54, 212,
+        ] {
             let spec = reg.get(id).expect("board missing");
             assert!(!spec.name.is_empty());
             assert!(!spec.rules.is_empty());
@@ -429,6 +431,29 @@ mod tests {
             touch_on_menu_board(1280, 720, 426.66666, false, &altar, false, false, 320.0, 360.0),
             None
         );
+        let grad_idx = altar
+            .rules
+            .iter()
+            .position(|r| {
+                r.screen == BoardScreen::Top
+                    && r.model == "MenAlterUp0000"
+                    && r.node == "NN_U0022"
+                    && r.mat == "Up0008"
+                    && matches!(r.action, NodeAction::Transform { scale_x, .. } if scale_x > 1.0)
+            })
+            .expect("Viridi Arms Altar bottom gradient stretch rule");
+        let keep_idx = altar
+            .rules
+            .iter()
+            .position(|r| {
+                r.screen == BoardScreen::Top
+                    && r.model == "MenAlterUp0000"
+                    && r.node.is_empty()
+                    && r.mat.is_empty()
+                    && matches!(r.action, NodeAction::Keep)
+            })
+            .expect("MenAlterUp0000 keep rule");
+        assert!(grad_idx < keep_idx, "Viridi gradient rule must precede MenAlterUp0000 keep");
 
         // MenuID 12 — Buy Weapons: compact top-left Back, left shop list, inert right showcase, modal.
         let buy = lookup_board(12).expect("Buy Weapons board");
@@ -509,5 +534,60 @@ mod tests {
             heart_rule.action,
             NodeAction::Transform { flight_lift: Some([12.0, 7.5]), .. }
         ));
+    }
+
+    #[test]
+    fn options_submenu_boards_use_cyan_chroma_and_invert_touch_hitboxes() {
+        for id in [19u8, 21, 22, 23, 24, 39] {
+            let spec = lookup_board(id).expect("Options submenu board missing");
+            assert_eq!(spec.chroma_key, zakuro_gpu::ChromaKey::Cyan, "board {id}");
+        }
+
+        let sound = lookup_board(21).expect("Sound board");
+        assert_eq!(
+            sound.blocked_hover_bodies,
+            vec!["music", "se", "voice", "*barhandle*"]
+        );
+
+        // Right-column Options submenus: pinned Back (72, 660), content center, inert left showcase.
+        for (id, cx, cy) in [
+            (19u8, 848.0, 306.0),
+            (21, 832.0, 306.0),
+            (22, 840.0, 312.0),
+            (24, 840.0, 330.0),
+            (39, 840.0, 348.0),
+        ] {
+            let spec = lookup_board(id).expect("board");
+            assert_eq!(
+                touch_on_menu_board(1280, 720, 426.66666, false, &spec, false, false, 72.0, 660.0),
+                Some((24, 220)),
+                "back button on board {id}"
+            );
+            assert_eq!(
+                touch_on_menu_board(1280, 720, 426.66666, false, &spec, false, false, cx, cy),
+                Some((160, 120)),
+                "content center on board {id}"
+            );
+            assert_eq!(
+                touch_on_menu_board(1280, 720, 426.66666, false, &spec, false, false, 300.0, 360.0),
+                None,
+                "inert left showcase on board {id}"
+            );
+        }
+
+        // MenuID 23 (Subtitles): centered buttons, inert top/bottom edges.
+        let sub = lookup_board(23).expect("Subtitles board");
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sub, false, false, 640.0, 306.0),
+            Some((160, 120))
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sub, false, false, 640.0, 60.0),
+            None
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sub, false, false, 640.0, 690.0),
+            None
+        );
     }
 }

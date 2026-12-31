@@ -41,6 +41,8 @@ mod screen_awake;
 mod sdl_pad;
 mod settings;
 mod storage;
+#[cfg(not(target_os = "horizon"))]
+mod streetpass;
 mod touch_overlay;
 pub mod ui_sfx;
 mod updater;
@@ -725,6 +727,8 @@ fn init_app(
         p2p_client_key: p2p::generate_client_key(),
         room_connecting: None,
         room_has_password: false,
+        #[cfg(not(target_os = "horizon"))]
+        pending_room_join_gem_broadcast: false,
         ws_public_rooms_rx: None,
         public_rooms_rx: None,
         lan_browser: None,
@@ -1055,10 +1059,18 @@ struct Running {
     /// Guest address of KIU's `PlayCoinManager` singleton (`[addr + 0]` holds the live `u16`
     /// Play Coin count cached from `gamecoin.dat`, resolved via `.text` scan at boot).
     kiu_play_coin_singleton: Option<u32>,
-    /// True once host Voice Lines volume scaling has modified `nw::snd::SoundPlayer::mVolume`.
-    kiu_voice_vol_active: bool,
     /// Last observed `kiu_common::native_60fps_active()` state so transitions reset interpolation pacing cleanly.
     prev_native_60fps_active: bool,
+    /// Two-way Parchment <-> in-game `Options -> Volume` mirror state (Music, Voice, SFX).
+    kiu_audio_mirror: kiu_common::KiuAudioMirrorState,
+    /// Debounced deadline for saving `settings.toml` after an in-game Volume slider change.
+    kiu_audio_save_at: Option<Instant>,
+    /// Host-side StreetPass Weapon Gem manager (exchange queue + safe Inbox injector).
+    #[cfg(not(target_os = "horizon"))]
+    streetpass: streetpass::StreetPassManager,
+    /// Previous screen layout for detecting `FileSelect -> ModeSelect` save-load trigger.
+    #[cfg(not(target_os = "horizon"))]
+    prev_kiu_layout: zakuro_gpu::ScreenLayout,
 }
 
 impl Running {
@@ -1099,6 +1111,11 @@ impl Running {
         if system.cheats.iter().any(|cheat| cheat.enabled && !cheat.builtin) {
             recomp_ach.casual("cheats");
         }
+        #[cfg(not(target_os = "horizon"))]
+        let streetpass = streetpass::StreetPassManager::new(
+            system.services.fs.user_dir.clone(),
+            system.kernel.program_id,
+        );
         Running {
             system,
             path,
@@ -1125,8 +1142,13 @@ impl Running {
             kiu_save_tracker,
             kiu_sound_engine_ptr,
             kiu_play_coin_singleton,
-            kiu_voice_vol_active: false,
             prev_native_60fps_active: false,
+            kiu_audio_mirror: kiu_common::KiuAudioMirrorState::default(),
+            kiu_audio_save_at: None,
+            #[cfg(not(target_os = "horizon"))]
+            streetpass,
+            #[cfg(not(target_os = "horizon"))]
+            prev_kiu_layout: zakuro_gpu::ScreenLayout::TopOnly,
         }
     }
 
@@ -1254,6 +1276,7 @@ fn find_kiu_play_coin_singleton(
     None
 }
 
+#[cfg(test)]
 #[inline]
 fn mem_read_u32(memory: &mut zakuro_core::memory::Memory, addr: u32) -> u32 {
     let mut buf = [0u8; 4];
@@ -1261,86 +1284,10 @@ fn mem_read_u32(memory: &mut zakuro_core::memory::Memory, addr: u32) -> u32 {
     u32::from_le_bytes(buf)
 }
 
-#[inline]
-fn mem_read_u8(memory: &mut zakuro_core::memory::Memory, addr: u32) -> u8 {
-    let mut buf = [0u8; 1];
-    memory.read_bytes(addr, &mut buf);
-    buf[0]
-}
-
+#[cfg(test)]
 #[inline]
 fn mem_write_u32(memory: &mut zakuro_core::memory::Memory, addr: u32, val: u32) {
     memory.write_bytes(addr, &val.to_le_bytes());
-}
-
-/// Scales KIU's live `nw::snd::SoundPlayer` Voice category (`cat == 1`) volume by
-/// `voice_volume` (`0.0..=2.0`) relative to KIU's own unmodified Voice category setting
-/// (`[engine + 524]`). Works mid-sentence without modifying `01.SAV`, preserving KIU's
-/// in-game Sound Options slider and Dialogue On/Off toggle.
-fn sync_kiu_voice_volume(
-    memory: &mut zakuro_core::memory::Memory,
-    sound_engine_ptr: u32,
-    voice_volume: f32,
-    active: &mut bool,
-) {
-    let scale = voice_volume.clamp(0.0, 2.0);
-    let is_default = (scale - 1.0).abs() < 1e-4;
-    if is_default && !*active {
-        return;
-    }
-
-    let engine = mem_read_u32(memory, sound_engine_ptr);
-    if !(0x0010_0000..0x4000_0000).contains(&engine) || (engine & 3) != 0 {
-        return;
-    }
-    if mem_read_u8(memory, engine.wrapping_add(232)) == 0 {
-        return;
-    }
-
-    let kiu_voice = f32::from_bits(mem_read_u32(memory, engine.wrapping_add(524)));
-    if !kiu_voice.is_finite() || !(0.0..=2.0).contains(&kiu_voice) {
-        return;
-    }
-    let desired_bits = (kiu_voice * scale).clamp(0.0, 2.0).to_bits();
-
-    let sentinel = mem_read_u32(memory, engine.wrapping_add(532));
-    let mut node = mem_read_u32(memory, engine.wrapping_add(536));
-    let mut touched_any = false;
-    for _ in 0..64 {
-        if !(0x0010_0000..0x4000_0000).contains(&node) || (node & 3) != 0 {
-            break;
-        }
-        let entry = mem_read_u32(memory, node);
-        if entry == 0 || entry == sentinel || (entry & 3) != 0 || !(0x0010_0000..0x4000_0000).contains(&entry) {
-            break;
-        }
-        if mem_read_u8(memory, entry.wrapping_add(22)) as i8 == 1 {
-            let count = mem_read_u32(memory, entry.wrapping_add(624)).min(64);
-            let players = mem_read_u32(memory, entry.wrapping_add(628));
-            if (0x0010_0000..0x4000_0000).contains(&players) && (players & 3) == 0 {
-                for i in 0..count {
-                    let vol_addr = players.wrapping_add(i * 72 + 44);
-                    if mem_read_u32(memory, vol_addr) != desired_bits {
-                        mem_write_u32(memory, vol_addr, desired_bits);
-                    }
-                    touched_any = true;
-                }
-            }
-        }
-        let next = mem_read_u32(memory, node.wrapping_add(4));
-        if next == 0 || next == node {
-            break;
-        }
-        node = next;
-    }
-
-    if is_default {
-        if touched_any {
-            *active = false;
-        }
-    } else if touched_any {
-        *active = true;
-    }
 }
 
 const KIU_WINDOW_TITLE: &str = "Kid Icarus: Uprising Recompiled";
@@ -2098,6 +2045,25 @@ impl ActiveRoom {
         }
     }
 
+    #[cfg(not(target_os = "horizon"))]
+    fn send_streetpass_gem(&self, system: &mut zakuro_core::System, gem_b64: String, raw_cec: &[u8]) {
+        match self {
+            Self::PublicWs(conn) => conn.send_streetpass_gem(gem_b64),
+            Self::Direct { .. } | Self::P2pHost(_) | Self::P2pClient(_) => {
+                let _ = zakuro_core::services::cecd::send_peer_gem(system, raw_cec);
+            }
+            Self::Citra { .. } => {}
+        }
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    fn take_ws_streetpass_gems(&self) -> Vec<ws_room::ReceivedPeerGem> {
+        match self {
+            Self::PublicWs(conn) => conn.take_streetpass_gems(),
+            _ => Vec::new(),
+        }
+    }
+
     fn update_advertiser(&self, game_name: &str) {
         if let Self::Direct { conn, lan: Some(adv), .. } = self {
             adv.update_state(conn.members().len().max(1), game_name);
@@ -2279,6 +2245,8 @@ struct App {
     /// Pending background room host/join worker so connecting never stalls UI/audio.
     room_connecting: Option<std::sync::mpsc::Receiver<Result<ActiveRoom, String>>>,
     room_has_password: bool,
+    #[cfg(not(target_os = "horizon"))]
+    pending_room_join_gem_broadcast: bool,
     /// Pending background fetch of IP-protected Cloudflare Durable Object public rooms.
     ws_public_rooms_rx:
         Option<std::sync::mpsc::Receiver<Result<Vec<ws_room::WsPublicRoom>, String>>>,
@@ -7322,6 +7290,8 @@ impl App {
             if let Some(game) = &mut self.game {
                 game.system.config.data_dir = Some(new_dir.clone());
                 game.system.services.fs.user_dir = new_dir.join("user");
+                #[cfg(not(target_os = "horizon"))]
+                game.streetpass.set_user_dir(new_dir.join("user"));
                 if let Some(old_dir) = &old_data_dir {
                     if let Ok(rel) = game.path.strip_prefix(old_dir) {
                         let remapped = new_dir.join(rel);
@@ -7520,14 +7490,24 @@ impl App {
             self.settings.fps_limit,
             native_60_active,
         );
+        let mut save_audio_now = false;
         if let Some(game) = &mut self.game {
             if let Some(ptr) = game.kiu_sound_engine_ptr {
-                sync_kiu_voice_volume(
+                if kiu_common::sync_kiu_audio_volumes(
                     &mut game.system.memory,
                     ptr,
-                    self.settings.voice_volume,
-                    &mut game.kiu_voice_vol_active,
-                );
+                    &mut self.settings.music_volume,
+                    &mut self.settings.sfx_volume,
+                    &mut self.settings.voice_volume,
+                    &mut self.settings.audio_mix_migrated,
+                    &mut game.kiu_audio_mirror,
+                ) {
+                    game.kiu_audio_save_at = Some(Instant::now() + Duration::from_millis(400));
+                }
+            }
+            if game.kiu_audio_save_at.is_some_and(|at| Instant::now() >= at) {
+                game.kiu_audio_save_at = None;
+                save_audio_now = true;
             }
             if !cli_res_pinned && game.system.gpu.scale() != wanted_res {
                 let actual = game.system.set_resolution(wanted_res);
@@ -7569,6 +7549,10 @@ impl App {
                     zakuro_core::services::ac::disconnect(&mut game.system);
                 }
             }
+        }
+        if save_audio_now {
+            self.ensure_data_dir_initialized();
+            self.settings.save();
         }
         self.next_present = Instant::now();
         self.last_replay_rendered = None;
@@ -8025,6 +8009,9 @@ impl App {
             Action::TogetherPracticePlayers => {
                 self.trigger_practice_tab(82, 14);
             }
+            Action::ExitTryPractice => {
+                self.trigger_practice_tab(24, 22);
+            }
             Action::Reset => {
                 if let Some(path) = self.game.as_ref().map(|game| game.path.clone()) {
                     self.menus.mods.worker.romfs_restart_needed = false;
@@ -8158,6 +8145,26 @@ impl App {
             Action::CheckForUpdates => {
                 self.updater.start_check(self.settings.update_prereleases, self.data_dir.as_deref());
                 self.menus.update_state = self.updater.state().clone();
+            }
+            #[cfg(not(target_os = "horizon"))]
+            Action::CheckStreetPassNow => {
+                if let Some(game) = &mut self.game {
+                    if let Some(t) = game.streetpass.trigger_exchange(
+                        self.settings.streetpass_enabled,
+                        &self.settings.streetpass_endpoint_url,
+                        &self.settings.public_room_server_url,
+                        true,
+                    ) {
+                        self.menus.toast = Some((t, Instant::now()));
+                    }
+                    let drawer = self.menus.streetpass.endpoint_drawer_open;
+                    self.menus.streetpass = game.streetpass.ui_state(drawer);
+                } else {
+                    self.menus.toast = Some((
+                        format!("{}Load the game first to sync.", streetpass::STREETPASS_TOAST_PREFIX),
+                        Instant::now(),
+                    ));
+                }
             }
             Action::InstallUpdate => {
                 self.updater.start_install(self.data_dir.as_deref());
@@ -9525,12 +9532,21 @@ impl App {
                 }
             }
             if let Some(ptr) = game.kiu_sound_engine_ptr {
-                sync_kiu_voice_volume(
+                if kiu_common::sync_kiu_audio_volumes(
                     &mut game.system.memory,
                     ptr,
-                    self.settings.voice_volume,
-                    &mut game.kiu_voice_vol_active,
-                );
+                    &mut self.settings.music_volume,
+                    &mut self.settings.sfx_volume,
+                    &mut self.settings.voice_volume,
+                    &mut self.settings.audio_mix_migrated,
+                    &mut game.kiu_audio_mirror,
+                ) {
+                    game.kiu_audio_save_at = Some(Instant::now() + Duration::from_millis(400));
+                }
+            }
+            if game.kiu_audio_save_at.is_some_and(|at| Instant::now() >= at) {
+                game.kiu_audio_save_at = None;
+                self.settings.save();
             }
             #[cfg(not(target_os = "horizon"))]
             if game.is_kiu {
@@ -9558,6 +9574,14 @@ impl App {
                                 }
                                 log::info!(
                                     "kiu: awarded +{coins} Play Coin(s) for clearing Chapter {chapter} at Intensity {intensity:.1} ({old_coins} -> {new_coins})"
+                                );
+                            }
+                            if self.settings.streetpass_enabled {
+                                let _ = game.streetpass.trigger_exchange(
+                                    true,
+                                    &self.settings.streetpass_endpoint_url,
+                                    &self.settings.public_room_server_url,
+                                    false,
                                 );
                             }
                         }
@@ -10294,6 +10318,104 @@ impl App {
                     }
                 }
                 if post.layout_changed {
+                    #[cfg(not(target_os = "horizon"))]
+                    if self.settings.streetpass_enabled
+                        && game.prev_kiu_layout == zakuro_gpu::ScreenLayout::FileSelect
+                        && post.layout == zakuro_gpu::ScreenLayout::ModeSelect
+                        && game.streetpass.take_save_load_trigger()
+                    {
+                        let _ = game.streetpass.trigger_exchange(
+                            true,
+                            &self.settings.streetpass_endpoint_url,
+                            &self.settings.public_room_server_url,
+                            false,
+                        );
+                    }
+                }
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    game.prev_kiu_layout = post.layout;
+                    if game.is_kiu {
+                        let together_sub = post.together_state.map(|(s, _)| s);
+                        let match_ended = game.streetpass.observe_together_sub(together_sub);
+                        let join_broadcast =
+                            std::mem::replace(&mut self.pending_room_join_gem_broadcast, false);
+                        let outbox_dirty = if self.settings.streetpass_enabled && self.room.is_some() {
+                            zakuro_core::services::cecd::take_outbox_dirty(&mut game.system)
+                        } else {
+                            false
+                        };
+                        if self.settings.streetpass_enabled && (match_ended || outbox_dirty || join_broadcast) {
+                            if let Some(room) = &self.room {
+                                if let Some(raw_outbox) = zakuro_core::services::cecd::read_outbox_message(
+                                    &game.system.services.fs.user_dir,
+                                    kiu_common::streetpass::KIU_CEC_PROGRAM_ID,
+                                ) {
+                                    if let Ok(checked) = kiu_common::streetpass::validate_and_canonicalize_cec_gem(&raw_outbox) {
+                                        let b64 = kiu_common::streetpass::base64_encode(&checked.canonical_cec);
+                                        room.send_streetpass_gem(&mut game.system, b64, &checked.canonical_cec);
+                                    }
+                                }
+                            }
+                            if match_ended {
+                                let _ = game.streetpass.trigger_exchange(
+                                    true,
+                                    &self.settings.streetpass_endpoint_url,
+                                    &self.settings.public_room_server_url,
+                                    false,
+                                );
+                            }
+                        }
+                        if self.settings.streetpass_enabled {
+                            let mut accepted_any = false;
+                            if let Some(room) = &self.room {
+                                for pg in room.take_ws_streetpass_gems() {
+                                    if let Ok(raw) = kiu_common::streetpass::base64_decode(&pg.gem_b64) {
+                                        if let Some(entry) = game.streetpass.enqueue_peer_gem(&raw, &pg.from_nick) {
+                                            self.menus.streetpass_toasts.enqueue(entry);
+                                            accepted_any = true;
+                                        }
+                                    }
+                                }
+                            }
+                            // Public WS rooms MUST use validated JSON `streetpass_gem` only;
+                            // drain raw binary 0x81 sideband frames without enqueuing.
+                            let is_public_ws = matches!(self.room, Some(ActiveRoom::PublicWs(_)));
+                            for (mac, raw) in zakuro_core::services::cecd::take_received_peer_gems(&mut game.system) {
+                                if is_public_ws {
+                                    continue;
+                                }
+                                if let Some(entry) = game.streetpass.enqueue_peer_gem_from_mac(mac, &raw, "Together Peer") {
+                                    self.menus.streetpass_toasts.enqueue(entry);
+                                    accepted_any = true;
+                                }
+                            }
+                            if accepted_any {
+                                game.streetpass.flush_state();
+                            }
+                        } else {
+                            // Drain peer queues silently when relay is opted out.
+                            let _ = zakuro_core::services::cecd::take_received_peer_gems(&mut game.system);
+                            if let Some(room) = &self.room {
+                                let _ = room.take_ws_streetpass_gems();
+                            }
+                        }
+                        let sp_out = game.streetpass.tick(
+                            &mut game.system,
+                            post.layout,
+                            self.settings.streetpass_enabled,
+                        );
+                        for entry in sp_out.received_toasts {
+                            self.menus.streetpass_toasts.enqueue(entry);
+                        }
+                        if let Some(t) = sp_out.notice {
+                            self.menus.toast = Some((t, Instant::now()));
+                        }
+                        let drawer = self.menus.streetpass.endpoint_drawer_open;
+                        self.menus.streetpass = game.streetpass.ui_state(drawer);
+                    }
+                }
+                if post.layout_changed {
                     // Entering a new menu screen must never immediately fire a held gyro-pointer
                     // tap or inject a stationary hover event until the user moves again.
                     self.gyro_pointer_tap_blocked = true;
@@ -10749,6 +10871,10 @@ impl App {
                 self.room_connecting = None;
                 let nonce = room.lan_nonce();
                 self.room = Some(room);
+                #[cfg(not(target_os = "horizon"))]
+                {
+                    self.pending_room_join_gem_broadcast = true;
+                }
                 kiu_common::set_multiplayer_active(true);
                 if let Some(browser) = &self.lan_browser {
                     browser.update_local_nonce(nonce);
@@ -10778,6 +10904,10 @@ impl App {
         }
         self.room_connecting = None;
         self.room_has_password = false;
+        #[cfg(not(target_os = "horizon"))]
+        {
+            self.pending_room_join_gem_broadcast = false;
+        }
         self.dlp_guest = None;
         self.room = None;
         kiu_common::set_multiplayer_active(false);
@@ -11263,6 +11393,10 @@ impl App {
             .game
             .as_ref()
             .is_some_and(|g| g.is_kiu && g.kiu.in_together_practice);
+        let in_try_practice = self
+            .game
+            .as_ref()
+            .is_some_and(|g| g.is_kiu && g.kiu.in_try_practice);
         let in_idol_toss = self
             .game
             .as_ref()
@@ -11303,6 +11437,12 @@ impl App {
                 g.kiu.layout == zakuro_gpu::ScreenLayout::Together
                     && g.kiu.together_sub == kiu_common::TOGETHER_SUB_PRACTICE
             });
+        let show_try_practice_hint = in_try_practice
+            && practice_ui_clear
+            && self
+                .game
+                .as_ref()
+                .is_some_and(|g| g.kiu.layout == zakuro_gpu::ScreenLayout::TopOnly);
         let practice_kit_hint_text = if self.live_keys.binds(KeyCode::Backspace) {
             "Esc · Players & Teams"
         } else {
@@ -11585,6 +11725,41 @@ impl App {
                             });
                     });
             }
+            if show_try_practice_hint {
+                let hint_y = if show_fps { 36.0 } else { 10.0 };
+                let is_android = cfg!(target_os = "android");
+                egui::Area::new(egui::Id::new("kiu_try_practice_hint"))
+                    .anchor(egui::Align2::LEFT_TOP, egui::vec2(10.0, hint_y))
+                    .interactable(is_android)
+                    .show(ui.ctx(), |ui| {
+                        if is_android {
+                            let btn = egui::Button::new(
+                                egui::RichText::new("← Exit")
+                                    .small()
+                                    .color(egui::Color32::from_rgb(243, 235, 221)),
+                            )
+                            .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 190))
+                            .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 198, 114, 180)))
+                            .corner_radius(5);
+                            if ui.add(btn).clicked() {
+                                actions.push(menus::Action::ExitTryPractice);
+                            }
+                        } else {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgba_unmultiplied(20, 15, 12, 178))
+                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(228, 198, 114, 165)))
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Esc · Exit Practice")
+                                            .small()
+                                            .color(egui::Color32::from_rgb(243, 235, 221)),
+                                    );
+                                });
+                        }
+                    });
+            }
             if let Some(slot) = show_file_select_delete_slot {
                 let right_offset = if show_android_menu_btn {
                     -(16.0 + android_menu_insets[2] + 48.0)
@@ -11695,6 +11870,7 @@ impl App {
                 Some((name, fps, recompiled)) => {
                     menus.in_multiplayer = room.is_some() || room_connecting;
                     menus.in_together_practice = in_together_practice;
+                    menus.in_try_practice = in_try_practice;
                     menus.in_idol_toss = in_idol_toss;
                     menus.fullscreen = window_fullscreen;
                     if menus.in_multiplayer {
@@ -13102,7 +13278,7 @@ mod tests {
     }
 
     #[test]
-    fn kiu_voice_volume_sync_scales_only_voice_category_and_restores_cleanly() {
+    fn kiu_sound_engine_ptr_scan_resolves_singleton_pointer() {
         let mut mem = zakuro_core::memory::Memory::new(false, 0x0400_0000);
         mem.map(
             0x0010_0000,
@@ -13126,53 +13302,6 @@ mod tests {
         mem_write_u32(&mut mem, ldr_addr + 8 + 0x10, ptr_addr);
 
         assert_eq!(find_kiu_sound_engine_ptr(&mut mem, 0x0010_0000, 0x1000), Some(ptr_addr));
-
-        let engine: u32 = 0x0010_1200;
-        let sentinel: u32 = 0x0010_1F00;
-        let node_bgm: u32 = 0x0010_1800;
-        let node_voice: u32 = 0x0010_1810;
-        let entry_bgm: u32 = 0x0010_2000;
-        let entry_voice: u32 = 0x0010_2400;
-        let players_bgm: u32 = 0x0010_3000;
-        let players_voice: u32 = 0x0010_3400;
-
-        mem_write_u32(&mut mem, ptr_addr, engine);
-        mem.write_bytes(engine + 232, &[1u8]);
-        mem_write_u32(&mut mem, engine + 524, 0.8f32.to_bits());
-        mem_write_u32(&mut mem, engine + 532, sentinel);
-        mem_write_u32(&mut mem, engine + 536, node_bgm);
-
-        mem_write_u32(&mut mem, node_bgm, entry_bgm);
-        mem_write_u32(&mut mem, node_bgm + 4, node_voice);
-        mem_write_u32(&mut mem, node_voice, entry_voice);
-        mem_write_u32(&mut mem, node_voice + 4, 0);
-
-        mem.write_bytes(entry_bgm + 22, &[0u8]);
-        mem_write_u32(&mut mem, entry_bgm + 624, 1);
-        mem_write_u32(&mut mem, entry_bgm + 628, players_bgm);
-        mem_write_u32(&mut mem, players_bgm + 44, 0.8f32.to_bits());
-
-        mem.write_bytes(entry_voice + 22, &[1u8]);
-        mem_write_u32(&mut mem, entry_voice + 624, 2);
-        mem_write_u32(&mut mem, entry_voice + 628, players_voice);
-        mem_write_u32(&mut mem, players_voice + 44, 0.8f32.to_bits());
-        mem_write_u32(&mut mem, players_voice + 72 + 44, 0.8f32.to_bits());
-
-        let mut active = false;
-        sync_kiu_voice_volume(&mut mem, ptr_addr, 1.5, &mut active);
-        assert!(active);
-        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)) - 1.2).abs() < 1e-5);
-        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 72 + 44)) - 1.2).abs() < 1e-5);
-        assert!((f32::from_bits(mem_read_u32(&mut mem, players_bgm + 44)) - 0.8).abs() < 1e-5);
-        assert!((f32::from_bits(mem_read_u32(&mut mem, engine + 524)) - 0.8).abs() < 1e-5);
-
-        sync_kiu_voice_volume(&mut mem, ptr_addr, 0.0, &mut active);
-        assert_eq!(f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)), 0.0);
-        assert!((f32::from_bits(mem_read_u32(&mut mem, players_bgm + 44)) - 0.8).abs() < 1e-5);
-
-        sync_kiu_voice_volume(&mut mem, ptr_addr, 1.0, &mut active);
-        assert!(!active);
-        assert!((f32::from_bits(mem_read_u32(&mut mem, players_voice + 44)) - 0.8).abs() < 1e-5);
     }
 
     #[test]

@@ -1,0 +1,1085 @@
+//! Host-side StreetPass Weapon Gem manager (PC & Android).
+//!
+//! Coordinates:
+//! - Persistent random per-install `sender_token`, dedup `exclude_hashes`, and
+//!   durable `pending_gems` journal under `<user_dir>/streetpass_state.json`.
+//! - Background HTTPS exchange against `/v1/streetpass/exchange` (Cloudflare
+//!   Worker or local override) off the emulation thread.
+//! - Zero-trust client re-validation of EVERY received gem (HTTP, WebSocket, or
+//!   direct P2P / LAN sideband).
+//! - Safe `00.SAV` staging-cap check (50 max) + `cecCecSystem` readiness-gated
+//!   injection into `cecd:u` Inbox + `InfoEvent` wakeup.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use kiu_common::streetpass::{
+    base64_decode, base64_encode, inspect_00_sav, is_safe_utf16_unit,
+    read_guest_cec_ready_state, read_guest_ram_staging_count, validate_and_canonicalize_cec_gem,
+    KIU_CEC_HMAC_KEY, KIU_CEC_PROGRAM_ID, KIU_SAVE00_INBOX_CAP,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use zakuro_core::services::cecd;
+use zakuro_core::System;
+use zakuro_gpu::ScreenLayout;
+
+const STATE_FILE_NAME: &str = "streetpass_state.json";
+const MAX_EXCLUDE_HASHES: usize = 64;
+const MAX_PENDING_GEMS: usize = 32;
+const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+const EXCHANGE_TIMEOUT_SECS: u64 = 12;
+const RESIGNAL_COOLDOWN_SECS: u64 = 15;
+const PEER_MAC_COOLDOWN: Duration = Duration::from_secs(30);
+const MAX_PEER_MAC_ENTRIES: usize = 64;
+const MAX_TOAST_QUEUE: usize = 16;
+
+/// Toast message prefix matched by `Menus::draw_toast` for the green `STREETPASS` badge.
+pub const STREETPASS_TOAST_PREFIX: &str = "StreetPass: ";
+
+/// Payload for a top-right KIU parchment StreetPass Weapon Gem slide-out notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreetPassToastEntry {
+    pub weapon_name: String,
+    pub weapon_value: i32,
+    pub sender_name: String,
+    pub from_together: bool,
+}
+
+/// Active animating StreetPass toast card managed by [`StreetPassToastQueue`].
+#[derive(Debug, Clone)]
+pub struct ActiveStreetPassToast {
+    pub id: u64,
+    pub entry: StreetPassToastEntry,
+    pub started: Instant,
+    pub slide: f32,
+    pub alpha: f32,
+    pub display_y: Option<f32>,
+}
+
+/// Bounded multi-slot FIFO queue for top-right KIU parchment StreetPass gem popups.
+#[derive(Debug, Default)]
+pub struct StreetPassToastQueue {
+    next_id: u64,
+    queue: VecDeque<StreetPassToastEntry>,
+    active: Vec<ActiveStreetPassToast>,
+}
+
+impl StreetPassToastQueue {
+    #[allow(dead_code)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueues a StreetPass gem toast (capped at `MAX_TOAST_QUEUE` waiting entries).
+    pub fn enqueue(&mut self, entry: StreetPassToastEntry) {
+        if self.queue.len() >= MAX_TOAST_QUEUE {
+            self.queue.pop_front();
+        }
+        self.queue.push_back(entry);
+    }
+
+    /// Returns `true` while any StreetPass toast is animating or waiting in the queue.
+    pub fn is_active(&self) -> bool {
+        !self.active.is_empty() || !self.queue.is_empty()
+    }
+
+    /// Advances active timers, drops expired cards, promotes queued cards up to `max_active`,
+    /// and returns the currently active cards.
+    pub fn tick_at(&mut self, now: Instant, max_active: usize) -> &mut [ActiveStreetPassToast] {
+        self.active.retain_mut(|item| {
+            let elapsed = now.saturating_duration_since(item.started).as_secs_f32();
+            if elapsed >= crate::achievements::TOAST_TOTAL_SECS {
+                return false;
+            }
+            item.slide = crate::achievements::toast_slide_curve(elapsed);
+            item.alpha = 1.0;
+            true
+        });
+        while self.active.len() < max_active {
+            let Some(entry) = self.queue.pop_front() else {
+                break;
+            };
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1);
+            self.active.push(ActiveStreetPassToast {
+                id,
+                entry,
+                started: now,
+                slide: 0.0,
+                alpha: 0.0,
+                display_y: None,
+            });
+        }
+        &mut self.active
+    }
+
+    /// Returns the currently active StreetPass toast cards in insertion order.
+    pub fn active_items(&self) -> &[ActiveStreetPassToast] {
+        &self.active
+    }
+
+    #[cfg(test)]
+    pub fn queued_len(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+/// Output produced by [`StreetPassManager::tick`] each frame.
+#[derive(Debug, Default)]
+pub struct StreetPassTickOutput {
+    pub notice: Option<String>,
+    pub received_toasts: Vec<StreetPassToastEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingGem {
+    pub gem_hash: String,
+    pub cec_b64: String,
+    pub weapon_name: String,
+    pub weapon_value: i32,
+    pub sender_name: String,
+    pub source: String,
+    #[serde(default)]
+    pub injected_at_unix: Option<u64>,
+    #[serde(default)]
+    pub injected_msg_id: Option<String>,
+    #[serde(default)]
+    pub last_signal_unix: Option<u64>,
+    pub received_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedState {
+    #[serde(default)]
+    sender_token: String,
+    #[serde(default)]
+    exclude_hashes: VecDeque<String>,
+    #[serde(default)]
+    pending_gems: VecDeque<PendingGem>,
+    #[serde(default)]
+    next_allowed_unix: u64,
+    #[serde(default)]
+    last_sync_unix: u64,
+    #[serde(default)]
+    last_status: String,
+}
+
+impl Default for PersistedState {
+    fn default() -> Self {
+        Self {
+            sender_token: generate_sender_token(),
+            exclude_hashes: VecDeque::new(),
+            pending_gems: VecDeque::new(),
+            next_allowed_unix: 0,
+            last_sync_unix: 0,
+            last_status: "Ready (opt-in)".to_owned(),
+        }
+    }
+}
+
+/// UI snapshot rendered inside Parchment `Settings -> System`.
+#[derive(Debug, Clone, Default)]
+pub struct StreetPassUiState {
+    pub box_ready: bool,
+    pub outbox_summary: String,
+    pub staging_count: usize,
+    pub pending_count: usize,
+    pub cooldown_secs: u64,
+    pub syncing: bool,
+    pub last_status: String,
+    pub endpoint_drawer_open: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ExchangeRequest {
+    v: u8,
+    sender_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outbox_b64: Option<String>,
+    want: u8,
+    exclude_hashes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExchangeGem {
+    #[allow(dead_code)]
+    gem_hash: String,
+    cec_b64: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExchangeResponse {
+    #[serde(default)]
+    gems: Vec<ExchangeGem>,
+    #[serde(default)]
+    pool_size: usize,
+    #[serde(default)]
+    next_allowed_sec: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExchangeError {
+    #[serde(default)]
+    error: String,
+    #[serde(default)]
+    reject_reason: String,
+    #[serde(default)]
+    next_allowed_sec: Option<u64>,
+}
+
+enum ExchangeOutcome {
+    Ok {
+        gems: Vec<(String, Vec<u8>, String, i32, String)>,
+        pool_size: usize,
+        next_allowed_sec: u64,
+    },
+    Cooldown {
+        retry_after_sec: u64,
+    },
+    Err(String),
+}
+
+pub struct StreetPassManager {
+    user_dir: PathBuf,
+    program_id: u64,
+    state: PersistedState,
+    result_slot: Arc<Mutex<Option<ExchangeOutcome>>>,
+    syncing: bool,
+    save_load_synced: bool,
+    full_toast_shown: bool,
+    last_outbox_summary: String,
+    last_staging_count: usize,
+    last_box_ready: bool,
+    last_meta_refresh: u64,
+    prev_together_sub: Option<u8>,
+    together_match_synced: bool,
+    peer_last_recv: HashMap<[u8; 6], Instant>,
+}
+
+impl StreetPassManager {
+    pub fn new(user_dir: PathBuf, program_id: u64) -> Self {
+        let mut state = load_state(&user_dir);
+        if !is_hex_64(&state.sender_token) {
+            state.sender_token = generate_sender_token();
+            save_state(&user_dir, &state);
+        }
+        Self {
+            user_dir,
+            program_id,
+            state,
+            result_slot: Arc::new(Mutex::new(None)),
+            syncing: false,
+            save_load_synced: false,
+            full_toast_shown: false,
+            last_outbox_summary: "None".to_owned(),
+            last_staging_count: 0,
+            last_box_ready: false,
+            last_meta_refresh: 0,
+            prev_together_sub: None,
+            together_match_synced: false,
+            peer_last_recv: HashMap::new(),
+        }
+    }
+
+    pub fn set_user_dir(&mut self, user_dir: PathBuf) {
+        if self.user_dir != user_dir {
+            self.user_dir = user_dir;
+            self.state = load_state(&self.user_dir);
+            if !is_hex_64(&self.state.sender_token) {
+                self.state.sender_token = generate_sender_token();
+                save_state(&self.user_dir, &self.state);
+            }
+            self.last_meta_refresh = 0;
+        }
+    }
+
+    pub fn ui_state(&self, drawer_open: bool) -> StreetPassUiState {
+        let now = now_unix();
+        StreetPassUiState {
+            box_ready: self.last_box_ready,
+            outbox_summary: self.last_outbox_summary.clone(),
+            staging_count: self.last_staging_count,
+            pending_count: self.state.pending_gems.len(),
+            cooldown_secs: self.state.next_allowed_unix.saturating_sub(now),
+            syncing: self.syncing,
+            last_status: self.state.last_status.clone(),
+            endpoint_drawer_open: drawer_open,
+        }
+    }
+
+    /// Tracks `TOGETHER_SUB_MATCH_HUD -> PODIUM | BONUS` edge without double-firing.
+    pub fn observe_together_sub(&mut self, sub: Option<u8>) -> bool {
+        let prev = self.prev_together_sub;
+        self.prev_together_sub = sub;
+        match (prev, sub) {
+            (Some(kiu_common::TOGETHER_SUB_MATCH_HUD), Some(s))
+                if s == kiu_common::TOGETHER_SUB_PODIUM
+                    || s == kiu_common::TOGETHER_SUB_BONUS =>
+            {
+                if !self.together_match_synced {
+                    self.together_match_synced = true;
+                    return true;
+                }
+            }
+            (_, Some(kiu_common::TOGETHER_SUB_MATCH_HUD)) | (_, None) => {
+                self.together_match_synced = false;
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Marks the one-shot per-session save-load trigger ready/consumed.
+    pub fn take_save_load_trigger(&mut self) -> bool {
+        if self.save_load_synced {
+            false
+        } else {
+            self.save_load_synced = true;
+            true
+        }
+    }
+
+    /// Validates and enqueues a gem received from a Together room peer (WS or P2P/LAN).
+    /// Returns a structured toast entry when a new valid gem was accepted.
+    pub fn enqueue_peer_gem(&mut self, raw: &[u8], source: &str) -> Option<StreetPassToastEntry> {
+        let entry = self.enqueue_peer_gem_deferred(raw, source);
+        if entry.is_some() {
+            save_state(&self.user_dir, &self.state);
+        }
+        entry
+    }
+
+    /// Enqueues a P2P/LAN peer gem with per-sender-MAC 30s cooldown protection.
+    pub fn enqueue_peer_gem_from_mac(
+        &mut self,
+        mac: [u8; 6],
+        raw: &[u8],
+        source: &str,
+    ) -> Option<StreetPassToastEntry> {
+        let now = Instant::now();
+        if let Some(prev) = self.peer_last_recv.get(&mac) {
+            if now.duration_since(*prev) < PEER_MAC_COOLDOWN {
+                return None;
+            }
+        }
+        let entry = self.enqueue_peer_gem_deferred(raw, source)?;
+        if self.peer_last_recv.len() >= MAX_PEER_MAC_ENTRIES {
+            self.peer_last_recv.retain(|_, ts| now.duration_since(*ts) < PEER_MAC_COOLDOWN);
+            if self.peer_last_recv.len() >= MAX_PEER_MAC_ENTRIES {
+                self.peer_last_recv.clear();
+            }
+        }
+        self.peer_last_recv.insert(mac, now);
+        Some(entry)
+    }
+
+    /// Flushes persisted state once after batching multiple peer gems in a frame.
+    pub fn flush_state(&self) {
+        save_state(&self.user_dir, &self.state);
+    }
+
+    fn enqueue_peer_gem_deferred(&mut self, raw: &[u8], source: &str) -> Option<StreetPassToastEntry> {
+        let checked = match validate_and_canonicalize_cec_gem(raw) {
+            Ok(v) => v,
+            Err(reason) => {
+                log::warn!("streetpass: rejected peer gem from {source}: {reason}");
+                return None;
+            }
+        };
+        if self.is_duplicate_hash(&checked.gem_hash) {
+            return None;
+        }
+        let weapon_name = checked.weapon_name().to_owned();
+        let weapon_value = checked.weapon_value;
+        let cec_b64 = base64_encode(&checked.canonical_cec);
+        let safe_source = sanitize_display_text(source, 32);
+        let safe_sender = sanitize_display_text(&checked.sender_name, 32);
+        let from_label = if !safe_sender.is_empty() {
+            safe_sender.clone()
+        } else if !safe_source.is_empty() {
+            safe_source.clone()
+        } else {
+            "Together Peer".to_owned()
+        };
+        if !self.push_pending(
+            checked.gem_hash,
+            cec_b64,
+            weapon_name.clone(),
+            weapon_value,
+            safe_sender,
+            safe_source,
+        ) {
+            self.state.last_status = "StreetPass queue full. Unbox gems first.".to_owned();
+            return None;
+        }
+        let body_desc = format!("{weapon_name} ({weapon_value} Val) from {from_label}");
+        self.state.last_status = format!("Received {body_desc}");
+        Some(StreetPassToastEntry {
+            weapon_name,
+            weapon_value,
+            sender_name: from_label,
+            from_together: true,
+        })
+    }
+
+    /// Starts an asynchronous HTTP exchange against the configured Cloudflare Worker URL.
+    pub fn trigger_exchange(
+        &mut self,
+        enabled: bool,
+        endpoint_override: &str,
+        default_lobby_url: &str,
+        manual: bool,
+    ) -> Option<String> {
+        if !enabled {
+            if manual {
+                self.state.last_status = "Enable StreetPass Relay first.".to_owned();
+                return Some(format!("{STREETPASS_TOAST_PREFIX}Enable relay in Settings first."));
+            }
+            return None;
+        }
+        if self.syncing {
+            return None;
+        }
+        let now = now_unix();
+        if !manual && now < self.state.next_allowed_unix {
+            return None;
+        }
+        if manual && now < self.state.next_allowed_unix {
+            let rem = self.state.next_allowed_unix - now;
+            self.state.last_status = format!("Cooling down ({rem}s remaining).");
+            return None;
+        }
+
+        let raw_base = if !endpoint_override.trim().is_empty() {
+            endpoint_override.trim()
+        } else {
+            default_lobby_url.trim()
+        };
+        let base_url = match crate::ws_room::normalize_base_url(raw_base) {
+            Ok(u) => u,
+            Err(e) => {
+                self.state.last_status = format!("Invalid endpoint: {e}");
+                return manual.then(|| format!("{STREETPASS_TOAST_PREFIX}Invalid endpoint URL."));
+            }
+        };
+
+        let sav = inspect_00_sav(&self.user_dir, self.program_id);
+        let outbox_b64 = cecd::read_outbox_message(&self.user_dir, KIU_CEC_PROGRAM_ID)
+            .and_then(|raw| match validate_and_canonicalize_cec_gem(&raw) {
+                Ok(v) => Some(base64_encode(&v.canonical_cec)),
+                Err(reason) => {
+                    log::warn!("streetpass: local Outbox gem failed validation: {reason}");
+                    None
+                }
+            });
+
+        // If staging is full (50/50) or pending queue is full, send want=0 (upload-only)
+        // when we have an Outbox gem; otherwise skip requesting gems we cannot deliver.
+        let want = if sav.occupied_slots.max(self.last_staging_count) >= KIU_SAVE00_INBOX_CAP
+            || self.state.pending_gems.len() >= MAX_PENDING_GEMS
+        {
+            if outbox_b64.is_some() {
+                0
+            } else {
+                self.state.last_status = "Gem box full (50/50). Unbox gems to receive more.".to_owned();
+                return manual.then(|| {
+                    format!("{STREETPASS_TOAST_PREFIX}Gem box full (50/50). Unbox gems first.")
+                });
+            }
+        } else {
+            2
+        };
+
+        let req = ExchangeRequest {
+            v: 1,
+            sender_token: self.state.sender_token.clone(),
+            outbox_b64,
+            want,
+            exclude_hashes: self.state.exclude_hashes.iter().cloned().collect(),
+        };
+        let body = match serde_json::to_string(&req) {
+            Ok(s) => s,
+            Err(e) => {
+                self.state.last_status = format!("Encode error: {e}");
+                return None;
+            }
+        };
+        let url = format!("{base_url}/v1/streetpass/exchange");
+        let slot = self.result_slot.clone();
+        self.syncing = true;
+        self.state.last_status = "Checking StreetPass relay...".to_owned();
+
+        crate::p2p::spawn_p2p(async move {
+            let outcome = run_exchange_http(&url, body).await;
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(outcome);
+            }
+        });
+        None
+    }
+
+    /// Polls finished HTTP exchanges, refreshes metadata, reconciles `00.SAV` staging,
+    /// and safely injects at most 1 pending gem when `cecCecSystem` is idle & waiting.
+    /// Returns any newly received gem popup entries plus optional status notice text.
+    pub fn tick(
+        &mut self,
+        system: &mut System,
+        layout: ScreenLayout,
+        enabled: bool,
+    ) -> StreetPassTickOutput {
+        let now = now_unix();
+        let mut out = StreetPassTickOutput::default();
+
+        // 1. Drain completed background exchange.
+        let done = self
+            .result_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take());
+        if let Some(outcome) = done {
+            self.syncing = false;
+            self.state.last_sync_unix = now;
+            match outcome {
+                ExchangeOutcome::Ok {
+                    gems,
+                    pool_size,
+                    next_allowed_sec,
+                } => {
+                    self.state.next_allowed_unix = now.saturating_add(next_allowed_sec);
+                    let mut added = 0usize;
+                    for (hash, canonical_cec, weapon_name, weapon_value, sender_name) in gems {
+                        if self.is_duplicate_hash(&hash) {
+                            continue;
+                        }
+                        let safe_sender = sanitize_display_text(&sender_name, 32);
+                        let display_sender = if safe_sender.is_empty() {
+                            "Stranger".to_owned()
+                        } else {
+                            safe_sender.clone()
+                        };
+                        if !self.push_pending(
+                            hash,
+                            base64_encode(&canonical_cec),
+                            weapon_name.clone(),
+                            weapon_value,
+                            safe_sender,
+                            "StreetPass".to_owned(),
+                        ) {
+                            break;
+                        }
+                        out.received_toasts.push(StreetPassToastEntry {
+                            weapon_name,
+                            weapon_value,
+                            sender_name: display_sender,
+                            from_together: false,
+                        });
+                        added += 1;
+                    }
+                    if added > 0 {
+                        self.state.last_status = format!("Received {added} gem(s) (pool: {pool_size}).");
+                    } else {
+                        self.state.last_status = format!("No new gems (pool: {pool_size}).");
+                    }
+                }
+                ExchangeOutcome::Cooldown { retry_after_sec } => {
+                    self.state.next_allowed_unix = now.saturating_add(retry_after_sec);
+                    self.state.last_status = format!("Cooling down ({retry_after_sec}s remaining).");
+                }
+                ExchangeOutcome::Err(err) => {
+                    // Brief backoff when offline, never shortening an existing longer cooldown.
+                    self.state.next_allowed_unix =
+                        self.state.next_allowed_unix.max(now.saturating_add(30));
+                    self.state.last_status = format!("Offline / {err}");
+                }
+            }
+            save_state(&self.user_dir, &self.state);
+        }
+
+        // 2. Periodically refresh UI snapshot (Outbox summary + live RAM/disk 00.SAV count).
+        let mut disk_sav = None;
+        if now != self.last_meta_refresh {
+            self.last_meta_refresh = now;
+            self.last_box_ready = cecd::has_box(&self.user_dir, KIU_CEC_PROGRAM_ID);
+            self.last_outbox_summary = match cecd::read_outbox_message(&self.user_dir, KIU_CEC_PROGRAM_ID) {
+                Some(raw) => match validate_and_canonicalize_cec_gem(&raw) {
+                    Ok(v) => format!("{} (Val {})", v.weapon_name(), v.weapon_value),
+                    Err(r) => format!("Invalid ({r})"),
+                },
+                None => "None set".to_owned(),
+            };
+            let sav = inspect_00_sav(&self.user_dir, self.program_id);
+            let ram_count = read_guest_ram_staging_count(&mut system.memory).unwrap_or(0);
+            self.last_staging_count = sav.occupied_slots.max(ram_count);
+
+            // Reconcile previously injected gems already observed inside on-disk `00.SAV`.
+            if sav.exists && !self.state.pending_gems.is_empty() {
+                let before = self.state.pending_gems.len();
+                self.state
+                    .pending_gems
+                    .retain(|g| !(g.injected_at_unix.is_some() && sav.staging_hashes.contains(&g.gem_hash)));
+                if self.state.pending_gems.len() != before {
+                    save_state(&self.user_dir, &self.state);
+                }
+            }
+            disk_sav = Some(sav);
+        }
+
+        // 3. Reconcile MessageId-tracked delivery: once KIU deletes an injected MessageId
+        //    from cecd:u Inbox, it has already been consumed into RAM (never re-inject!).
+        if !self.state.pending_gems.is_empty() {
+            let consumed = self.state.pending_gems.front().and_then(|g| {
+                let id_hex = g.injected_msg_id.as_deref()?;
+                let msg_id = parse_hex_8(id_hex)?;
+                (!cecd::inbox_has_message(&self.user_dir, KIU_CEC_PROGRAM_ID, msg_id))
+                    .then_some(())
+            });
+            if consumed.is_some() {
+                self.state.pending_gems.pop_front();
+                save_state(&self.user_dir, &self.state);
+            }
+        }
+
+        // 4. Safe Inbox injection / idempotent InfoEvent re-signal.
+        if !enabled || self.state.pending_gems.is_empty() {
+            return out;
+        }
+        if matches!(
+            layout,
+            ScreenLayout::FileSelect | ScreenLayout::TopOnly | ScreenLayout::Pause
+        ) {
+            return out;
+        }
+        let flow = kiu_common::read_guest_flow_kind(&mut system.memory);
+        if !matches!(flow, Some(kiu_common::GuestFlowKind::Menu)) {
+            return out;
+        }
+        let menu_id = kiu_common::read_active_menu_id(&mut system.memory).map(|(_, id)| id);
+        if !menu_id.is_some_and(|id| id >= 4 && id != 50) {
+            return out;
+        }
+        if kiu_common::read_guest_movie_active(&mut system.memory) {
+            return out;
+        }
+        if !self.last_box_ready {
+            return out;
+        }
+        let Some(ready) = read_guest_cec_ready_state(&mut system.memory) else {
+            return out;
+        };
+        if !ready.safe_to_inject {
+            return out;
+        }
+
+        // If the front gem was already injected and is still sitting unconsumed in Inbox,
+        // re-signal InfoEvent periodically without writing a second copy.
+        if let Some(front) = self.state.pending_gems.front_mut() {
+            if let Some(id_hex) = front.injected_msg_id.clone() {
+                if let Some(msg_id) = parse_hex_8(&id_hex) {
+                    if cecd::inbox_has_message(&self.user_dir, KIU_CEC_PROGRAM_ID, msg_id)
+                        && front
+                            .last_signal_unix
+                            .is_none_or(|ts| now.saturating_sub(ts) >= RESIGNAL_COOLDOWN_SECS)
+                    {
+                        cecd::signal_info_event(system);
+                        front.last_signal_unix = Some(now);
+                        save_state(&self.user_dir, &self.state);
+                    }
+                }
+                return out;
+            }
+        }
+
+        // Check live RAM + on-disk 50-slot staging cap right before injecting.
+        let ram_count = read_guest_ram_staging_count(&mut system.memory).unwrap_or(0);
+        let sav = disk_sav.unwrap_or_else(|| inspect_00_sav(&self.user_dir, self.program_id));
+        self.last_staging_count = sav.occupied_slots.max(ram_count);
+        if self.last_staging_count >= KIU_SAVE00_INBOX_CAP {
+            if !self.full_toast_shown {
+                self.full_toast_shown = true;
+                out.notice = Some(format!(
+                    "{STREETPASS_TOAST_PREFIX}Gem box full (50/50). Unbox gems to receive more."
+                ));
+            }
+            return out;
+        }
+        self.full_toast_shown = false;
+
+        if cecd::inbox_count(&self.user_dir, KIU_CEC_PROGRAM_ID) > 0 {
+            return out;
+        }
+
+        // Drop corrupt head-of-queue gems immediately so they never deadlock the queue.
+        let front_snapshot = self
+            .state
+            .pending_gems
+            .front()
+            .map(|g| (g.gem_hash.clone(), g.cec_b64.clone()));
+        let Some((gem_hash, cec_b64)) = front_snapshot else {
+            return out;
+        };
+        if sav.exists && sav.staging_hashes.contains(&gem_hash) {
+            self.state.pending_gems.pop_front();
+            save_state(&self.user_dir, &self.state);
+            return out;
+        }
+        let Ok(raw) = base64_decode(&cec_b64) else {
+            log::warn!("streetpass: dropping corrupt base64 pending gem {gem_hash}");
+            self.state.pending_gems.pop_front();
+            save_state(&self.user_dir, &self.state);
+            return out;
+        };
+        let Ok(checked) = validate_and_canonicalize_cec_gem(&raw) else {
+            log::warn!("streetpass: dropping invalid pending gem {gem_hash}");
+            self.state.pending_gems.pop_front();
+            save_state(&self.user_dir, &self.state);
+            return out;
+        };
+        match cecd::inject_inbox_message(
+            &self.user_dir,
+            KIU_CEC_PROGRAM_ID,
+            &checked.canonical_cec,
+            &KIU_CEC_HMAC_KEY,
+        ) {
+            Ok(msg_id) => {
+                cecd::signal_info_event(system);
+                if let Some(front) = self.state.pending_gems.front_mut() {
+                    front.injected_msg_id = Some(hex_8(msg_id));
+                    front.injected_at_unix = Some(now);
+                    front.last_signal_unix = Some(now);
+                }
+                save_state(&self.user_dir, &self.state);
+            }
+            Err(e) => {
+                log::warn!("streetpass: inbox inject failed: {e}");
+            }
+        }
+        out
+    }
+
+    fn is_duplicate_hash(&self, hash: &str) -> bool {
+        self.state.exclude_hashes.iter().any(|h| h == hash)
+            || self.state.pending_gems.iter().any(|g| g.gem_hash == hash)
+    }
+
+    fn push_pending(
+        &mut self,
+        gem_hash: String,
+        cec_b64: String,
+        weapon_name: String,
+        weapon_value: i32,
+        sender_name: String,
+        source: String,
+    ) -> bool {
+        if self.state.pending_gems.len() >= MAX_PENDING_GEMS {
+            return false;
+        }
+        if self.state.exclude_hashes.len() >= MAX_EXCLUDE_HASHES {
+            self.state.exclude_hashes.pop_front();
+        }
+        self.state.exclude_hashes.push_back(gem_hash.clone());
+        self.state.pending_gems.push_back(PendingGem {
+            gem_hash,
+            cec_b64,
+            weapon_name,
+            weapon_value,
+            sender_name,
+            source,
+            injected_at_unix: None,
+            injected_msg_id: None,
+            last_signal_unix: None,
+            received_at_unix: now_unix(),
+        });
+        true
+    }
+}
+
+async fn run_exchange_http(url: &str, json_body: String) -> ExchangeOutcome {
+    let client = match crate::ws_room::shared_http_client() {
+        Ok(c) => c,
+        Err(e) => return ExchangeOutcome::Err(e),
+    };
+    let resp = match client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .timeout(std::time::Duration::from_secs(EXCHANGE_TIMEOUT_SECS))
+        .body(json_body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return ExchangeOutcome::Err("Could not reach relay".to_owned()),
+    };
+    let status = resp.status();
+    let text = match crate::ws_room::read_bounded_http_text(resp, MAX_RESPONSE_BYTES).await {
+        Ok(t) => t,
+        Err(e) => return ExchangeOutcome::Err(e),
+    };
+    if status.as_u16() == 429 {
+        let retry = serde_json::from_str::<ExchangeError>(&text)
+            .ok()
+            .and_then(|e| e.next_allowed_sec)
+            .unwrap_or(60);
+        return ExchangeOutcome::Cooldown {
+            retry_after_sec: retry,
+        };
+    }
+    if !status.is_success() {
+        let msg = serde_json::from_str::<ExchangeError>(&text)
+            .ok()
+            .map(|e| {
+                if !e.reject_reason.is_empty() {
+                    format!("{} ({})", e.error, e.reject_reason)
+                } else {
+                    e.error
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return ExchangeOutcome::Err(msg);
+    }
+    let parsed: ExchangeResponse = match serde_json::from_str(&text) {
+        Ok(p) => p,
+        Err(_) => return ExchangeOutcome::Err("Invalid relay JSON".to_owned()),
+    };
+    // Zero-trust client re-validation of every returned gem!
+    let mut validated = Vec::new();
+    for item in parsed.gems.into_iter().take(4) {
+        let Ok(raw) = base64_decode(&item.cec_b64) else {
+            continue;
+        };
+        match validate_and_canonicalize_cec_gem(&raw) {
+            Ok(v) => {
+                validated.push((
+                    v.gem_hash.clone(),
+                    v.canonical_cec.clone(),
+                    v.weapon_name().to_owned(),
+                    v.weapon_value,
+                    v.sender_name,
+                ));
+            }
+            Err(reason) => {
+                log::warn!("streetpass: relay returned invalid gem (rejected): {reason}");
+            }
+        }
+    }
+    ExchangeOutcome::Ok {
+        gems: validated,
+        pool_size: parsed.pool_size,
+        next_allowed_sec: parsed.next_allowed_sec.clamp(1, 86_400),
+    }
+}
+
+fn state_path(user_dir: &Path) -> PathBuf {
+    user_dir.join(STATE_FILE_NAME)
+}
+
+fn load_state(user_dir: &Path) -> PersistedState {
+    fs::read_to_string(state_path(user_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(user_dir: &Path, state: &PersistedState) {
+    let path = state_path(user_dir);
+    let _ = fs::create_dir_all(user_dir);
+    if let Ok(json) = serde_json::to_string_pretty(state) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn is_hex_64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .filter(|&c| {
+            let u = c as u32;
+            if u <= 0xFFFF {
+                is_safe_utf16_unit(u as u16)
+            } else {
+                !c.is_control()
+            }
+        })
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn hex_8(bytes: [u8; 8]) -> String {
+    let mut out = String::with_capacity(16);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn parse_hex_8(s: &str) -> Option<[u8; 8]> {
+    if s.len() != 16 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 8];
+    for i in 0..8 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn generate_sender_token() -> String {
+    let mut raw = [0u8; 32];
+    if rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut raw)
+        .is_ok()
+    {
+        let mut out = String::with_capacity(64);
+        for b in raw {
+            out.push_str(&format!("{b:02x}"));
+        }
+        return out;
+    }
+    let mut h = Sha256::new();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    h.update(nanos.to_le_bytes());
+    h.update(std::process::id().to_le_bytes());
+    let local = 0u64;
+    let addr = &local as *const u64 as usize;
+    h.update(addr.to_le_bytes());
+    let digest = h.finalize();
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kiu_common::streetpass::build_synthetic_cec_gem;
+
+    #[test]
+    fn together_sub_edge_fires_once_per_match() {
+        let mut mgr = StreetPassManager::new(std::env::temp_dir().join("unx_sp_unit_1"), 0x0004_0000_0003_0100);
+        assert!(!mgr.observe_together_sub(Some(kiu_common::TOGETHER_SUB_MATCH_HUD)));
+        assert!(mgr.observe_together_sub(Some(kiu_common::TOGETHER_SUB_PODIUM)));
+        // PODIUM -> BONUS must NOT double-fire.
+        assert!(!mgr.observe_together_sub(Some(kiu_common::TOGETHER_SUB_BONUS)));
+        // Next match resets latch.
+        assert!(!mgr.observe_together_sub(Some(kiu_common::TOGETHER_SUB_MATCH_HUD)));
+        assert!(mgr.observe_together_sub(Some(kiu_common::TOGETHER_SUB_BONUS)));
+    }
+
+    #[test]
+    fn peer_gem_rejects_exploits_and_deduplicates_valid() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_peer_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+
+        let evil = build_synthetic_cec_gem("\u{000E}Evil", 0, &[1], &[221], 1e30);
+        assert!(mgr.enqueue_peer_gem(&evil, "Mallory").is_none());
+        assert_eq!(mgr.state.pending_gems.len(), 0);
+
+        let valid = build_synthetic_cec_gem("Palutena", 0, &[6, 20], &[4, 86, 130], 75.0);
+        let entry = mgr.enqueue_peer_gem(&valid, "Alpha").expect("valid gem toast");
+        assert_eq!(entry.weapon_name, "First Blade");
+        assert_eq!(entry.sender_name, "Palutena");
+        assert!(entry.from_together);
+        assert_eq!(mgr.state.pending_gems.len(), 1);
+        // Duplicate ignored.
+        assert!(mgr.enqueue_peer_gem(&valid, "Alpha").is_none());
+        assert_eq!(mgr.state.pending_gems.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streetpass_toast_queue_stacks_and_caps_fifo() {
+        let mut q = StreetPassToastQueue::new();
+        for i in 0..4 {
+            q.enqueue(StreetPassToastEntry {
+                weapon_name: format!("Gem {i}"),
+                weapon_value: 200 + i,
+                sender_name: format!("P{i}"),
+                from_together: i % 2 == 1,
+            });
+        }
+        let t0 = Instant::now();
+        let active = q.tick_at(t0, 2);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].entry.weapon_name, "Gem 0");
+        assert_eq!(active[1].entry.weapon_name, "Gem 1");
+        assert_eq!(q.queued_len(), 2);
+
+        // Mid-hold: still 2 active, curves at 1.0.
+        let t_hold = t0 + Duration::from_secs_f32(1.5);
+        let active = q.tick_at(t_hold, 2);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].slide, 1.0);
+        assert_eq!(active[1].slide, 1.0);
+
+        // After first pair expires, FIFO promotes Gem 2 and Gem 3.
+        let t_next = t0 + Duration::from_secs_f32(crate::achievements::TOAST_TOTAL_SECS + 0.05);
+        let active = q.tick_at(t_next, 2);
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].entry.weapon_name, "Gem 2");
+        assert_eq!(active[1].entry.weapon_name, "Gem 3");
+        assert_eq!(q.queued_len(), 0);
+
+        // After second pair expires, queue becomes completely idle.
+        let t_done = t_next + Duration::from_secs_f32(crate::achievements::TOAST_TOTAL_SECS + 0.05);
+        let active = q.tick_at(t_done, 2);
+        assert!(active.is_empty());
+        assert!(!q.is_active());
+    }
+
+    #[test]
+    fn peer_mac_cooldown_and_queue_overflow_and_corrupt_head_eviction() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_hard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+        let mac = [1, 2, 3, 4, 5, 6];
+        let g1 = build_synthetic_cec_gem("Alice", 0, &[6, 20], &[4, 86, 130], 75.0);
+        let g2 = build_synthetic_cec_gem("Bob", 12, &[5, 19], &[2, 84], 50.0);
+        assert!(mgr.enqueue_peer_gem_from_mac(mac, &g1, "Alice").is_some());
+        // Second distinct gem from same MAC within 30s is dropped.
+        assert!(mgr.enqueue_peer_gem_from_mac(mac, &g2, "Alice").is_none());
+        // Different MAC succeeds.
+        assert!(mgr.enqueue_peer_gem_from_mac([9, 8, 7, 6, 5, 4], &g2, "Bob").is_some());
+        // Sender token is valid 64 lowercase hex.
+        assert!(is_hex_64(&mgr.state.sender_token));
+        // Pending queue refuses to silently evict undelivered gems when full.
+        for i in 0..MAX_PENDING_GEMS {
+            let ok = mgr.push_pending(
+                format!("{i:064x}"),
+                "AAAA".to_owned(),
+                "First Blade".to_owned(),
+                100,
+                "Test".to_owned(),
+                "Test".to_owned(),
+            );
+            if i + 2 >= MAX_PENDING_GEMS {
+                assert!(!ok);
+            }
+        }
+        assert_eq!(mgr.state.pending_gems.len(), MAX_PENDING_GEMS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

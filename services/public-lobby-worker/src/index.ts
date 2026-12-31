@@ -19,6 +19,7 @@ import type { Env, RoomInitPayload } from "./types.js";
 
 export { DirectoryDO } from "./directory.js";
 export { RoomDO } from "./room.js";
+export { StreetPassDO } from "./streetpass.js";
 
 const CORS_HEADERS: Readonly<Record<string, string>> = {
   "Access-Control-Allow-Origin": "*",
@@ -29,14 +30,44 @@ const CORS_HEADERS: Readonly<Record<string, string>> = {
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_CREATES = 10;
 const RATE_LIMIT_MAX_WS_UPGRADES = 60;
+const RATE_LIMIT_MAX_STREETPASS = 12;
 const RATE_LIMIT_SALT_ROTATION_MS = 10 * 60_000;
 const RATE_LIMIT_MAX_BUCKETS = 5_000;
+const RATE_LIMIT_MAX_STREETPASS_STATS = 30;
 const MAX_CREATE_BODY_BYTES = 8_192;
+const MAX_STREETPASS_BODY_BYTES = 12_288;
+
+function expandIpv6Hextets(ip: string): string[] | null {
+  const clean = ip.split("%")[0]!.trim();
+  if (!clean.includes(":")) return null;
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":").filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":").filter(Boolean) : [];
+  if (halves.length === 1 && left.length !== 8) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 0) return null;
+  const full = [...left, ...Array(missing).fill("0"), ...right];
+  if (full.length !== 8) return null;
+  return full.map((h) => h.padStart(4, "0").toLowerCase());
+}
+
+/** Normalizes IPv6 addresses to their `/64` prefix so rotating interface IDs share one bucket. */
+function normalizeClientIp(rawIp: string): string {
+  const trimmed = rawIp.trim();
+  if (!trimmed) return "local";
+  const hextets = expandIpv6Hextets(trimmed);
+  if (hextets) {
+    return `${hextets[0]}:${hextets[1]}:${hextets[2]}:${hextets[3]}::/64`;
+  }
+  return trimmed;
+}
 
 let rateLimitSalt = "";
 let rateLimitSaltCreatedAt = 0;
 const rateLimitBuckets = new Map<string, number[]>();
 const wsUpgradeBuckets = new Map<string, number[]>();
+const streetPassBuckets = new Map<string, number[]>();
 
 function ensureRateLimitSalt(now: number): string {
   if (
@@ -47,6 +78,7 @@ function ensureRateLimitSalt(now: number): string {
     rateLimitSaltCreatedAt = now;
     rateLimitBuckets.clear();
     wsUpgradeBuckets.clear();
+    streetPassBuckets.clear();
   }
   return rateLimitSalt;
 }
@@ -77,7 +109,7 @@ async function checkIpRateLimit(
   now: number,
 ): Promise<boolean> {
   const salt = ensureRateLimitSalt(now);
-  const rawIp = request.headers.get("CF-Connecting-IP") ?? "local";
+  const rawIp = normalizeClientIp(request.headers.get("CF-Connecting-IP") ?? "local");
   const key = await sha256Hex(`${salt}:${rawIp}`);
 
   const cutoff = now - RATE_LIMIT_WINDOW_MS;
@@ -197,6 +229,63 @@ export default {
         ok: true,
         protocol_version: PROTOCOL_VERSION,
       });
+    }
+
+    if (request.method === "GET" && pathname === "/v1/streetpass/stats") {
+      const allowed = await checkIpRateLimit(
+        request,
+        streetPassBuckets,
+        RATE_LIMIT_MAX_STREETPASS_STATS,
+        Date.now(),
+      );
+      if (!allowed) {
+        return jsonResponse(
+          { error: "Too many StreetPass requests. Please wait a moment." },
+          429,
+          { "Retry-After": "60" },
+        );
+      }
+      const spStub = env.STREETPASS.get(env.STREETPASS.idFromName("global"));
+      const res = await spStub.fetch("https://streetpass.internal/stats", {
+        method: "GET",
+      });
+      return withCors(res);
+    }
+
+    if (request.method === "POST" && pathname === "/v1/streetpass/exchange") {
+      const allowed = await checkIpRateLimit(
+        request,
+        streetPassBuckets,
+        RATE_LIMIT_MAX_STREETPASS,
+        Date.now(),
+      );
+      if (!allowed) {
+        return jsonResponse(
+          { error: "Too many StreetPass exchanges. Please wait a moment." },
+          429,
+          { "Retry-After": "60" },
+        );
+      }
+      const bodyResult = await readBoundedTextBody(
+        request,
+        MAX_STREETPASS_BODY_BYTES,
+      );
+      if (!bodyResult.ok) {
+        return jsonResponse({ error: "Request body too large." }, 413);
+      }
+      const salt = ensureRateLimitSalt(Date.now());
+      const normIp = normalizeClientIp(request.headers.get("CF-Connecting-IP") ?? "local");
+      const internalClientKey = await sha256Hex(`sp:${salt}:${normIp}`);
+      const spStub = env.STREETPASS.get(env.STREETPASS.idFromName("global"));
+      const headers = new Headers();
+      headers.set("Content-Type", "application/json");
+      headers.set("X-Internal-Client-Key", internalClientKey);
+      const res = await spStub.fetch("https://streetpass.internal/exchange", {
+        method: "POST",
+        headers,
+        body: bodyResult.text,
+      });
+      return withCors(res);
     }
 
     if (request.method === "GET" && pathname === "/v1/rooms") {

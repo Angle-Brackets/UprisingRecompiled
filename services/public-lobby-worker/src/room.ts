@@ -29,6 +29,10 @@ import {
   sanitizeColo,
   sanitizeRttMs,
 } from "./telemetry.js";
+import {
+  base64DecodeStrict,
+  validateAndCanonicalizeGem,
+} from "./streetpass_validate.js";
 import type {
   ClientAttachment,
   Env,
@@ -82,6 +86,8 @@ interface DirectoryUpsertResult {
 export class RoomDO extends DurableObject<Env> {
   private readonly handshaking = new WeakSet<WebSocket>();
   private readonly closedSockets = new WeakSet<WebSocket>();
+  private readonly gemValidating = new WeakSet<WebSocket>();
+  private readonly gemLastRelayAt = new WeakMap<WebSocket, number>();
   private readonly controlRateLimits = new WeakMap<WebSocket, number[]>();
   private readonly peerTraffic = new WeakMap<WebSocket, PeerTrafficCounter>();
   private wrongPasswordByIp = new Map<string, number[]>();
@@ -958,6 +964,75 @@ export class RoomDO extends DurableObject<Env> {
         await this.handleKick(ws, att, msg);
         break;
       }
+      case "streetpass_gem": {
+        const now = Date.now();
+        // Validate frame shape first so malformed bursts always hit recordBadFrame.
+        if (
+          msg.v !== 1 ||
+          typeof msg.gem_b64 !== "string" ||
+          msg.gem_b64.length === 0 ||
+          msg.gem_b64.length > 6_000
+        ) {
+          this.recordBadFrame(ws);
+          return;
+        }
+        const decoded = base64DecodeStrict(msg.gem_b64);
+        if (decoded === null) {
+          this.recordBadFrame(ws);
+          return;
+        }
+        if (!this.allowControlMessage(ws, now)) {
+          return;
+        }
+        const prevRelay = Math.max(
+          att.lastGemRelayAt ?? 0,
+          this.gemLastRelayAt.get(ws) ?? 0,
+        );
+        if (prevRelay > 0 && now - prevRelay < 30_000) {
+          return;
+        }
+        if (this.gemValidating.has(ws)) {
+          return;
+        }
+        this.gemValidating.add(ws);
+        let checked: Awaited<ReturnType<typeof validateAndCanonicalizeGem>>;
+        try {
+          checked = await validateAndCanonicalizeGem(decoded);
+        } finally {
+          this.gemValidating.delete(ws);
+        }
+        if (!checked.ok) {
+          this.recordBadFrame(ws);
+          return;
+        }
+        if (this.destroyed || this.closedSockets.has(ws)) {
+          return;
+        }
+        // Re-read attachment after await so concurrent kicks/disconnects/updates are not clobbered.
+        const latestAtt = this.getAttachment(ws);
+        if (!latestAtt.authenticated || latestAtt.mac === null) {
+          return;
+        }
+        const relayNow = Date.now();
+        this.gemLastRelayAt.set(ws, relayNow);
+        latestAtt.lastGemRelayAt = relayNow;
+        try {
+          ws.serializeAttachment(latestAtt);
+        } catch {
+          // Ignore if socket already closing.
+        }
+        const payload = JSON.stringify({
+          t: "streetpass_gem",
+          v: 1,
+          from_mac: latestAtt.mac,
+          from_nick: latestAtt.nick,
+          gem_b64: checked.gem.canonicalB64,
+        });
+        for (const peer of this.getAuthenticatedPeers(ws)) {
+          this.safeSend(peer.ws, payload);
+        }
+        break;
+      }
       default:
         break;
     }
@@ -1082,6 +1157,12 @@ export class RoomDO extends DurableObject<Env> {
     }
 
     for (const entry of entries) {
+      // Block WifiPacketType::StreetPass (0x81) on public WS binary batches so
+      // clients cannot bypass streetpass_gem JSON validation & cooldown.
+      if (entry.payload.length > 0 && entry.payload[0] === 0x81) {
+        this.recordBadFrame(senderWs);
+        continue;
+      }
       const encoded = encodeServerPacket(srcMac, entry.payload);
       if (isBroadcastMac(entry.destMac)) {
         for (const peer of otherPeers) {

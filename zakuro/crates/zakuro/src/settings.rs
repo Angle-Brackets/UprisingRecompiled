@@ -3679,9 +3679,19 @@ pub struct Settings {
     pub swap_eyes: bool,
     /// 0 to 1.
     pub volume: f32,
-    /// Spoken character voice lines volume multiplier (0.0 = muted, 1.0 = default, up to 2.0 = 200%).
+    /// In-game Music channel volume (0.0 to 1.0), mirrored two-way with KIU's `Options -> Volume`.
+    #[serde(default = "default_audio_channel_volume")]
+    pub music_volume: f32,
+    /// In-game SFX channel volume (0.0 to 1.0), mirrored two-way with KIU's `Options -> Volume`.
+    #[serde(default = "default_audio_channel_volume")]
+    pub sfx_volume: f32,
+    /// Spoken character voice lines volume multiplier (0.0 = muted, 1.0 = default, up to 2.0 = 200%),
+    /// mirrored two-way with KIU's `Options -> Volume` for 0..=100% while 101..=200% adds boost.
     #[serde(default = "default_voice_volume")]
     pub voice_volume: f32,
+    /// True once Music/SFX/Voice sliders have been initialized from `01.SAV` or edited in Parchment.
+    #[serde(default)]
+    pub audio_mix_migrated: bool,
     pub mute: bool,
     /// Play ROM-extracted Kid Icarus: Uprising click & scrollbar SFX in pause/settings menus.
     #[serde(default = "default_true")]
@@ -3877,6 +3887,12 @@ pub struct Settings {
     /// Online infrastructure mode for `ac:u` / `frd:u` (`Offline`, `Pretendo`, `Custom`).
     #[serde(default, deserialize_with = "or_default")]
     pub online_mode: zakuro_core::OnlineMode,
+    /// Opt-in StreetPass Weapon Gem relay (exchanges validated Outbox gems via Cloudflare Worker / rooms).
+    #[serde(default)]
+    pub streetpass_enabled: bool,
+    /// Optional custom StreetPass relay base URL (empty = use `public_room_server_url`).
+    #[serde(default)]
+    pub streetpass_endpoint_url: String,
     /// check GitHub Releases automatically on startup (KIU desktop launcher).
     pub check_updates_on_startup: bool,
     /// include pre-release / snapshot test builds in the desktop auto-updater.
@@ -3954,7 +3970,10 @@ impl Default for Settings {
             depth_3d: 50,
             swap_eyes: false,
             volume: 1.0,
+            music_volume: 0.8,
+            sfx_volume: 0.8,
             voice_volume: 1.0,
+            audio_mix_migrated: false,
             mute: false,
             menu_sfx: true,
             voice_language: VoiceLanguage::English,
@@ -4029,6 +4048,8 @@ impl Default for Settings {
             lobby_kiu_only: true,
             citra_room_address: String::new(),
             online_mode: zakuro_core::OnlineMode::Offline,
+            streetpass_enabled: false,
+            streetpass_endpoint_url: String::new(),
             check_updates_on_startup: true,
             update_prereleases: false,
             touch_overlay: TouchOverlayMode::Auto,
@@ -4089,6 +4110,10 @@ fn default_dsu_host() -> String {
 
 fn default_dsu_port() -> u16 {
     26760
+}
+
+fn default_audio_channel_volume() -> f32 {
+    0.8
 }
 
 fn default_voice_volume() -> f32 {

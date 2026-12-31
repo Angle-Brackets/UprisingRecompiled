@@ -238,6 +238,10 @@ enum ClientControl<'a> {
         mac: Mac,
         ban: bool,
     },
+    StreetPassGem {
+        v: u8,
+        gem_b64: &'a str,
+    },
 }
 
 #[derive(Deserialize)]
@@ -283,23 +287,30 @@ enum ServerControl {
     Pong {
         n: u64,
     },
+    StreetPassGem {
+        #[serde(default)]
+        v: u8,
+        #[allow(dead_code)]
+        #[serde(default)]
+        from_mac: Mac,
+        #[serde(default)]
+        from_nick: String,
+        #[serde(default)]
+        gem_b64: String,
+    },
 }
 
-fn is_loopback_http_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
+fn is_loopback_http_uri(uri: &http::Uri) -> bool {
+    if uri.scheme_str() != Some("http") {
+        return false;
+    }
+    let Some(host) = uri.host() else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = if authority.starts_with('[') {
-        authority
-            .split(']')
-            .next()
-            .map(|h| h.trim_start_matches('['))
-            .unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
 }
 
 fn sanitize_wire_text(raw: &str, max_bytes: usize) -> String {
@@ -311,7 +322,7 @@ fn sanitize_wire_text(raw: &str, max_bytes: usize) -> String {
     truncate_utf8(cleaned.trim(), max_bytes)
 }
 
-async fn read_bounded_http_text(
+pub(crate) async fn read_bounded_http_text(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> Result<String, String> {
@@ -340,7 +351,22 @@ pub fn normalize_base_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Public room server URL is empty.".to_owned());
     }
-    if !trimmed.starts_with("https://") && !is_loopback_http_url(trimmed) {
+    if trimmed.contains('#') {
+        return Err("Public room server URL must not contain a fragment.".to_owned());
+    }
+    let uri: http::Uri = trimmed
+        .parse()
+        .map_err(|_| "Public room server URL is invalid.".to_owned())?;
+    let Some(authority) = uri.authority() else {
+        return Err("Public room server URL must include a host.".to_owned());
+    };
+    if authority.as_str().contains('@') {
+        return Err("Public room server URL must not contain userinfo.".to_owned());
+    }
+    if uri.query().is_some() {
+        return Err("Public room server URL must not contain a query string.".to_owned());
+    }
+    if uri.scheme_str() != Some("https") && !is_loopback_http_uri(&uri) {
         return Err(
             "Public room server URL must use https:// (plain http:// is only allowed on localhost)."
                 .to_owned(),
@@ -426,7 +452,7 @@ fn build_tls_client_config() -> Result<Arc<rustls::ClientConfig>, String> {
     Ok(Arc::new(config))
 }
 
-fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+pub(crate) fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
@@ -498,7 +524,14 @@ enum OutMsg {
     Playing(String),
     Chat(String),
     Kick { mac: Mac, ban: bool },
+    StreetPassGem(String),
     Close,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceivedPeerGem {
+    pub from_nick: String,
+    pub gem_b64: String,
 }
 
 struct WsShared {
@@ -513,6 +546,7 @@ struct WsShared {
     members: Mutex<Option<Vec<Member>>>,
     inbox: Mutex<VecDeque<(Mac, Vec<u8>)>>,
     chat_lines: Mutex<VecDeque<String>>,
+    streetpass_inbox: Mutex<VecDeque<ReceivedPeerGem>>,
     ping_ms: AtomicU32,
     pending_ping: Mutex<Option<(u64, Instant)>>,
     disconnect_reason: Mutex<Option<String>>,
@@ -922,6 +956,7 @@ impl WsRoomConnection {
             members: Mutex::new(initial_members),
             inbox: Mutex::new(VecDeque::new()),
             chat_lines: Mutex::new(VecDeque::new()),
+            streetpass_inbox: Mutex::new(VecDeque::new()),
             ping_ms: AtomicU32::new(NO_PING),
             pending_ping: Mutex::new(None),
             disconnect_reason: Mutex::new(None),
@@ -1043,6 +1078,17 @@ impl WsRoomConnection {
                             }
                         }
                     }
+                    Some(OutMsg::StreetPassGem(gem_b64)) => {
+                        if let Ok(json) = serde_json::to_string(&ClientControl::StreetPassGem {
+                            v: 1,
+                            gem_b64: &gem_b64,
+                        }) {
+                            if ws_sink.send(Message::text(json)).await.is_err() {
+                                writer_shared.open.store(false, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
                     Some(OutMsg::Close) | None => {
                         let _ = tokio::time::timeout(Duration::from_secs(2), ws_sink.close()).await;
                         break;
@@ -1136,6 +1182,23 @@ impl WsRoomConnection {
                                 }
                                 reader_shared.push_chat(format!("* Disconnected: {clean}"));
                                 break;
+                            }
+                            Ok(ServerControl::StreetPassGem {
+                                v,
+                                from_nick,
+                                gem_b64,
+                                ..
+                            }) => {
+                                if v == 1 && !gem_b64.is_empty() && gem_b64.len() <= 6_000 {
+                                    if let Ok(mut q) = reader_shared.streetpass_inbox.lock() {
+                                        if q.len() < 16 {
+                                            q.push_back(ReceivedPeerGem {
+                                                from_nick: sanitize_wire_text(&from_nick, MAX_NICKNAME_LEN),
+                                                gem_b64,
+                                            });
+                                        }
+                                    }
+                                }
                             }
                             Ok(ServerControl::Welcome { .. }) | Err(_) => {}
                         }
@@ -1250,6 +1313,21 @@ impl WsRoomConnection {
         let _ = self.backend.outbox.try_send(OutMsg::Chat(clean));
     }
 
+    pub fn send_streetpass_gem(&self, gem_b64: String) {
+        if !gem_b64.is_empty() && gem_b64.len() <= 6_000 {
+            let _ = self.backend.outbox.try_send(OutMsg::StreetPassGem(gem_b64));
+        }
+    }
+
+    pub fn take_streetpass_gems(&self) -> Vec<ReceivedPeerGem> {
+        self.backend
+            .shared
+            .streetpass_inbox
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
     pub fn link(&self) -> Link {
         self.backend.clear_inbox();
         Link::from_backend(self.backend.clone())
@@ -1290,6 +1368,14 @@ mod tests {
             normalize_base_url("http://localhost:8787/").unwrap(),
             "http://localhost:8787"
         );
+        assert_eq!(
+            normalize_base_url("http://[::1]:8787/").unwrap(),
+            "http://[::1]:8787"
+        );
+        assert!(normalize_base_url("http://localhost:80@evil.example").is_err());
+        assert!(normalize_base_url("http://[::1]@evil.example").is_err());
+        assert!(normalize_base_url("http://127.0.0.1?@evil.example").is_err());
+        assert!(normalize_base_url("http://127.0.0.1#@evil.example").is_err());
 
         assert_eq!(
             build_ws_uri("https://uprising-lobby.soupa.workers.dev", "/v1/rooms/rm_1/ws")

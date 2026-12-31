@@ -115,6 +115,9 @@ pub enum Action {
     CleanupLeftoverStandard,
     /// check GitHub Releases for a newer desktop build.
     CheckForUpdates,
+    /// manually trigger a StreetPass Weapon Gem relay exchange.
+    #[cfg(not(target_os = "horizon"))]
+    CheckStreetPassNow,
     /// download & install the available desktop build update.
     InstallUpdate,
     /// relaunch the app to apply a freshly installed desktop update.
@@ -204,6 +207,8 @@ pub enum Action {
     TestAchievementPopup,
     /// Open KIU's Together Waiting Room `PLAYERS` roster & team screen from the Pause menu.
     TogetherPracticePlayers,
+    /// Exit KIU's Solo Practice Range / Controls `Try It!` (`TryStage`) via its bottom-screen Back arrow.
+    ExitTryPractice,
 }
 
 /// Live UI state for Settings -> Mods (managed mod library, importer worker, and GameBanana browser).
@@ -437,12 +442,20 @@ pub struct Menus {
     pub in_multiplayer: bool,
     /// true while in KIU's Together Practice Range waiting room (exposes Players & Options in Pause).
     pub in_together_practice: bool,
+    /// true while in KIU's Solo Practice Range / Controls `Try It!` (`TryStage`).
+    pub in_try_practice: bool,
     /// true while Idol Toss single-screen layout is active (moves FPS badge below the Play Coin pill).
     pub in_idol_toss: bool,
     /// the window is fullscreen (or borderless), so the pause menu's Fullscreen button offers the way back out.
     pub fullscreen: bool,
     pub room_password: String,
     pub mp_ui: crate::kiu_multiplayer::MpUiState,
+    #[cfg(not(target_os = "horizon"))]
+    pub streetpass: crate::streetpass::StreetPassUiState,
+    #[cfg(not(target_os = "horizon"))]
+    pub streetpass_toasts: crate::streetpass::StreetPassToastQueue,
+    #[cfg(not(target_os = "horizon"))]
+    pub(crate) ach_toast_display_y: Option<f32>,
     /// the icons of the games offered for Download Play.
     pub(crate) dlp_icons: HashMap<u64, egui::TextureHandle>,
     /// a report on the game, to copy from the message it goes with, and
@@ -1550,6 +1563,21 @@ impl Menus {
                                 }
                                 ui.add_space(8.0);
                             }
+                            if self.in_try_practice {
+                                if parchment_icon_button(
+                                    ui,
+                                    MenuIcon::Back,
+                                    "Exit Practice Range",
+                                    Vec2::new(content_w, 30.0),
+                                    false,
+                                )
+                                .on_hover_text("Returns to the previous menu from Practice Range.")
+                                .clicked()
+                                {
+                                    actions.push(Action::ExitTryPractice);
+                                }
+                                ui.add_space(8.0);
+                            }
 
                             let has_update = self.has_pending_update();
                             let (fullscreen_icon, fullscreen_label) = if self.fullscreen {
@@ -2301,7 +2329,14 @@ impl Menus {
         let is_prerelease_update = text.starts_with("Test build available");
         let is_beta_update = text.starts_with("Beta update available");
         let is_update = is_prerelease_update || is_beta_update || text.starts_with("Update available");
-        let total_secs = if is_update { 10.0_f32 } else { 2.5_f32 };
+        let is_streetpass = text.starts_with("StreetPass: ");
+        let total_secs = if is_update {
+            10.0_f32
+        } else if is_streetpass {
+            4.5_f32
+        } else {
+            2.5_f32
+        };
         let elapsed = since.elapsed().as_secs_f32();
         if elapsed >= total_secs {
             self.toast = None;
@@ -2325,6 +2360,8 @@ impl Menus {
                             1.5,
                             if is_update {
                                 RED.gamma_multiply(alpha)
+                            } else if is_streetpass {
+                                Color32::from_rgb(0x1E, 0x6B, 0x3A).gamma_multiply(alpha)
                             } else {
                                 INK.gamma_multiply(alpha)
                             },
@@ -2388,6 +2425,34 @@ impl Menus {
                                         RichText::new("· Settings → System")
                                             .size(12.0)
                                             .color(Color32::from_rgb(108, 94, 82).gamma_multiply(alpha)),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                            } else if is_streetpass {
+                                let sp_green = Color32::from_rgb(0x1E, 0x6B, 0x3A);
+                                egui::Frame::new()
+                                    .fill(sp_green.gamma_multiply(alpha))
+                                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(0x88, 0xD4, 0x9E).gamma_multiply(alpha)))
+                                    .corner_radius(4)
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new("STREETPASS")
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE.gamma_multiply(alpha)),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    });
+                                let body = text.trim_start_matches("StreetPass: ");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(body)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(INK.gamma_multiply(alpha)),
                                     )
                                     .wrap_mode(egui::TextWrapMode::Extend),
                                 );

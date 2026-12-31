@@ -14,9 +14,17 @@ class_name = "DirectoryDO"
 name = "ROOM"
 class_name = "RoomDO"
 
+[[durable_objects.bindings]]
+name = "STREETPASS"
+class_name = "StreetPassDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["DirectoryDO", "RoomDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["StreetPassDO"]
 
 [[analytics_engine_datasets]]
 binding = "ANALYTICS"

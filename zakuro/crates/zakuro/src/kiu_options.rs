@@ -5562,13 +5562,47 @@ fn tab_audio_window(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, act
             });
             row(
                 ui,
-                "Voice lines volume",
-                "Scales spoken character dialogue volume (0% mutes voices; up to 200% boosts them above music and SFX).",
+                "Music volume",
+                "Background music volume (mirrors KIU's in-game Options → Volume slider).",
                 |ui| {
-                    ui.add(
+                    let resp = ui.add(
+                        egui::Slider::new(&mut settings.music_volume, 0.0..=1.0)
+                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                    );
+                    if resp.changed() {
+                        settings.audio_mix_migrated = true;
+                    }
+                    resp
+                },
+            );
+            row(
+                ui,
+                "SFX volume",
+                "Sound effects volume (mirrors KIU's in-game Options → Volume slider).",
+                |ui| {
+                    let resp = ui.add(
+                        egui::Slider::new(&mut settings.sfx_volume, 0.0..=1.0)
+                            .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
+                    );
+                    if resp.changed() {
+                        settings.audio_mix_migrated = true;
+                    }
+                    resp
+                },
+            );
+            row(
+                ui,
+                "Voice lines volume",
+                "Spoken dialogue volume (0–100% mirrors KIU's in-game Options → Volume; 101–200% boosts voices above music and SFX).",
+                |ui| {
+                    let resp = ui.add(
                         egui::Slider::new(&mut settings.voice_volume, 0.0..=2.0)
                             .custom_formatter(|value, _| format!("{:.0}%", value * 100.0)),
-                    )
+                    );
+                    if resp.changed() {
+                        settings.audio_mix_migrated = true;
+                    }
+                    resp
                 },
             );
             row(ui, "Mute", "Silence all game audio.", |ui| ui.checkbox(&mut settings.mute, ""));
@@ -7724,6 +7758,101 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
             ui.label(RichText::new(msg).small().strong().color(color));
         }
 
+        #[cfg(not(target_os = "horizon"))]
+        {
+            ui.add_space(12.0);
+            plate(ui, "STREETPASS WEAPON GEMS");
+            egui::Grid::new("kiu_system_streetpass_grid")
+                .num_columns(2)
+                .min_col_width(col_w)
+                .spacing([16.0, 8.0])
+                .show(ui, |ui| {
+                    row(
+                        ui,
+                        "Enable StreetPass Relay",
+                        "Opt-in anonymous exchange of validated Weapon Gems after chapters, PvP matches, and room joins.",
+                        |ui| ui.checkbox(&mut settings.streetpass_enabled, ""),
+                    );
+                    let sp = &mut menus.streetpass;
+                    let can_check = settings.streetpass_enabled && !sp.syncing && sp.cooldown_secs == 0;
+                    row(
+                        ui,
+                        "Relay Sync",
+                        "Only legal, validated Weapon Gems are exchanged (max 50 staged in 00.SAV).",
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                                let label = if sp.syncing {
+                                    "Checking..."
+                                } else if sp.cooldown_secs > 0 {
+                                    "Cooling Down"
+                                } else {
+                                    "Check StreetPass Now"
+                                };
+                                if ui
+                                    .add_enabled_ui(can_check, |ui| {
+                                        parchment_button(ui, label, vec2(170.0, 28.0), false)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    actions.push(Action::CheckStreetPassNow);
+                                }
+                                if parchment_button(
+                                    ui,
+                                    if sp.endpoint_drawer_open {
+                                        "Hide Custom URL"
+                                    } else {
+                                        "Custom URL"
+                                    },
+                                    vec2(120.0, 28.0),
+                                    sp.endpoint_drawer_open,
+                                )
+                                .clicked()
+                                {
+                                    sp.endpoint_drawer_open = !sp.endpoint_drawer_open;
+                                }
+                            })
+                            .response
+                        },
+                    );
+                });
+            let sp = &mut menus.streetpass;
+            let box_text = if sp.box_ready { "Ready" } else { "Visit StreetPass in-game once" };
+            ui.label(
+                RichText::new(format!(
+                    "Status: {box_text} · Outbox: {} · Staged: {}/50 · Queued: {}",
+                    sp.outbox_summary, sp.staging_count, sp.pending_count
+                ))
+                .small()
+                .color(MUTED_INK),
+            );
+            ui.label(
+                RichText::new(if sp.cooldown_secs > 0 {
+                    format!("{} (next sync in {}s)", sp.last_status, sp.cooldown_secs)
+                } else {
+                    sp.last_status.clone()
+                })
+                .small()
+                .strong()
+                .color(Color32::from_rgb(0x1E, 0x6B, 0x3A)),
+            );
+            if sp.endpoint_drawer_open {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut settings.streetpass_endpoint_url)
+                            .desired_width(280.0)
+                            .hint_text(crate::ws_room::DEFAULT_PUBLIC_ROOM_URL)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    if parchment_button(ui, "Reset", vec2(62.0, 24.0), false).clicked() {
+                        settings.streetpass_endpoint_url.clear();
+                    }
+                });
+            }
+        }
+
         ui.add_space(12.0);
         plate(ui, "UPDATES");
         let cur_ver = crate::updater::current_version();
@@ -9428,20 +9557,151 @@ impl Menus {
         actions
     }
 
-    /// Renders the non-interactive top-right KIU parchment slide-out achievement toast
-    /// whenever an achievement popup is animating. Never steals mouse capture or clicks.
+    /// Renders the unified, guaranteed non-overlapping top-right KIU parchment slide-out
+    /// stack shared by Achievements and StreetPass Weapon Gems. Never steals mouse capture or clicks.
     #[cfg(not(target_os = "horizon"))]
     pub fn achievement_toast(&mut self, ctx: &egui::Context) {
-        let frame = self.achievements.toasts.tick();
-        if self.achievements.toasts.is_active() {
+        let screen = ctx.content_rect();
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        let has_center_toast = self.toast.is_some();
+        let layout = self.layout_top_right_toasts_at(
+            std::time::Instant::now(),
+            dt,
+            screen,
+            has_center_toast,
+        );
+        if layout.needs_repaint {
             ctx.request_repaint();
         }
-        if let Some(active) = frame {
+        if let Some((active, top_y)) = layout.ach {
             if active.slide > 0.001 && active.alpha > 0.005 {
-                paint_achievement_toast(ctx, active, Some(&mut self.achievements.icons));
+                paint_achievement_toast_at(
+                    ctx,
+                    active,
+                    Some(&mut self.achievements.icons),
+                    top_y,
+                );
+            }
+        }
+        let sp_items = self.streetpass_toasts.active_items();
+        for (idx, top_y) in layout.streetpass {
+            if let Some(sp) = sp_items.get(idx) {
+                if sp.slide > 0.001 && sp.alpha > 0.005 {
+                    paint_streetpass_toast_at(ctx, sp, top_y);
+                }
             }
         }
     }
+
+    /// Computes vertical slot positions for all visible top-right parchment toasts
+    /// (Achievements + StreetPass Weapon Gems), preserving age order and enforcing a
+    /// strict non-overlap invariant even while cards glide upward after a sibling exits.
+    #[cfg(not(target_os = "horizon"))]
+    pub fn layout_top_right_toasts_at(
+        &mut self,
+        now: std::time::Instant,
+        dt: f32,
+        screen: Rect,
+        has_center_toast: bool,
+    ) -> TopRightToastLayout {
+        enum SlotKind {
+            Ach,
+            Sp(usize),
+        }
+
+        let base_margin_top = if has_center_toast && screen.width() < 920.0 {
+            52.0
+        } else {
+            16.0
+        };
+        let slot_pitch = TOP_RIGHT_TOAST_H + TOP_RIGHT_TOAST_GAP;
+        let max_visible = (((screen.height() - base_margin_top - 16.0 + TOP_RIGHT_TOAST_GAP)
+            / slot_pitch)
+            .floor() as usize)
+            .clamp(1, 3);
+
+        let ach_frame = self.achievements.toasts.tick_at(now);
+        let ach_started = self.achievements.toasts.active_started();
+        if ach_frame.is_none() {
+            self.ach_toast_display_y = None;
+        }
+        let sp_budget = max_visible.saturating_sub(usize::from(ach_frame.is_some()));
+        let sp_active = self.streetpass_toasts.tick_at(now, sp_budget);
+
+        let mut items: Vec<(std::time::Instant, u8, u64, SlotKind)> =
+            Vec::with_capacity(sp_active.len() + usize::from(ach_frame.is_some()));
+        if let (Some(_), Some(started)) = (ach_frame, ach_started) {
+            items.push((started, 0, 0, SlotKind::Ach));
+        }
+        for (i, sp) in sp_active.iter().enumerate() {
+            items.push((sp.started, 1, sp.id, SlotKind::Sp(i)));
+        }
+        items.sort_by_key(|(started, kind_order, id, _)| (*started, *kind_order, *id));
+
+        let ease = (1.0 - (-14.0 * dt.max(0.0)).exp()).clamp(0.0, 1.0);
+        let mut needs_repaint = self.achievements.toasts.is_active();
+        let mut prev_y: Option<f32> = None;
+        let mut ach_out = None;
+        let mut sp_out = Vec::with_capacity(sp_active.len());
+
+        for (slot_idx, (_, _, _, kind)) in items.into_iter().enumerate() {
+            let target_y = screen.min.y + base_margin_top + (slot_idx as f32) * slot_pitch;
+            let cur_opt = match kind {
+                SlotKind::Ach => &mut self.ach_toast_display_y,
+                SlotKind::Sp(i) => &mut sp_active[i].display_y,
+            };
+            let mut y = match *cur_opt {
+                None => target_y,
+                Some(prev) => {
+                    let next = prev + (target_y - prev) * ease;
+                    if (target_y - next).abs() < 0.5 {
+                        target_y
+                    } else {
+                        needs_repaint = true;
+                        next
+                    }
+                }
+            };
+            if let Some(above_y) = prev_y {
+                y = y.max(above_y + slot_pitch);
+            }
+            *cur_opt = Some(y);
+            prev_y = Some(y);
+            match kind {
+                SlotKind::Ach => {
+                    if let Some(f) = ach_frame {
+                        ach_out = Some((f, y));
+                    }
+                }
+                SlotKind::Sp(i) => sp_out.push((i, y)),
+            }
+        }
+        if self.streetpass_toasts.is_active() {
+            needs_repaint = true;
+        }
+
+        TopRightToastLayout {
+            ach: ach_out,
+            streetpass: sp_out,
+            needs_repaint,
+        }
+    }
+}
+
+/// Height of each top-right KIU parchment slide-out toast card (Achievements & StreetPass).
+#[cfg(not(target_os = "horizon"))]
+pub const TOP_RIGHT_TOAST_H: f32 = 86.0;
+/// Vertical gap between stacked top-right parchment toast cards.
+#[cfg(not(target_os = "horizon"))]
+pub const TOP_RIGHT_TOAST_GAP: f32 = 10.0;
+
+/// Resolved vertical positions for one frame of the unified top-right toast stack.
+#[cfg(not(target_os = "horizon"))]
+#[derive(Debug, Clone)]
+pub struct TopRightToastLayout {
+    pub ach: Option<(crate::achievements::ActiveToastFrame, f32)>,
+    pub streetpass: Vec<(usize, f32)>,
+    pub needs_repaint: bool,
 }
 
 #[cfg(not(target_os = "horizon"))]
@@ -9887,29 +10147,42 @@ fn paint_achievement_icon(
 /// Paints the top-right KIU parchment slide-out toast using our exact Settings visual language
 /// (`PAPER` + `INK` border + `RED`/`ORANGE` accents + `vine()` corner flourish).
 #[cfg(not(target_os = "horizon"))]
+#[allow(dead_code)]
 pub fn paint_achievement_toast(
     ctx: &egui::Context,
     frame: crate::achievements::ActiveToastFrame,
-    mut icons: Option<&mut crate::achievements::AchievementIconCache>,
+    icons: Option<&mut crate::achievements::AchievementIconCache>,
 ) {
+    let top_y = ctx.content_rect().min.y + 16.0;
+    let _ = paint_achievement_toast_at(ctx, frame, icons, top_y);
+}
+
+/// Paints an achievement slide-out toast card at explicit vertical offset `top_y`, returning
+/// its screen-space rect if visible on screen.
+#[cfg(not(target_os = "horizon"))]
+pub fn paint_achievement_toast_at(
+    ctx: &egui::Context,
+    frame: crate::achievements::ActiveToastFrame,
+    mut icons: Option<&mut crate::achievements::AchievementIconCache>,
+    top_y: f32,
+) -> Option<Rect> {
     use ach_palette::*;
 
     let screen = ctx.content_rect();
     let a = frame.alpha.clamp(0.0, 1.0);
     let toast_w = (screen.width() - 28.0).clamp(248.0, 368.0);
-    let toast_h = 86.0_f32;
-    let margin_top = 16.0_f32;
+    let toast_h = TOP_RIGHT_TOAST_H;
     let margin_right = 16.0_f32;
     // Slide cleanly all the way past the right viewport edge (including drop shadow)
     // using a direct foreground layer painter so egui's Area clamping never pins it.
     let slide_offset = (toast_w + margin_right + 14.0) * (1.0 - frame.slide.clamp(0.0, 1.0));
     let origin = pos2(
         screen.max.x - toast_w - margin_right + slide_offset,
-        screen.min.y + margin_top,
+        top_y,
     );
     let rect = Rect::from_min_size(origin, vec2(toast_w, toast_h));
     if rect.min.x >= screen.max.x + 8.0 {
-        return;
+        return None;
     }
 
     let painter = ctx
@@ -9928,19 +10201,27 @@ pub fn paint_achievement_toast(
         Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * a) as u8),
     );
 
-    // Bright ivory PAPER body
-    painter.rect_filled(rect, round, PAPER.gamma_multiply(a));
+    // Bright ivory PAPER body tucked cleanly inside the 2px outer border
+    let inner_rect = rect.shrink(1.0);
+    let inner_round = CornerRadius::same(7);
+    painter.rect_filled(inner_rect, inner_round, PAPER.gamma_multiply(a));
 
-    // Left KIU crimson ribbon bar (muted slate for Casual)
+    // Left KIU crimson ribbon bar (muted slate for Casual), clipped to follow `inner_round`
     let accent = if ranked { RED } else { CASUAL_SLATE }.gamma_multiply(a);
-    let stripe = Rect::from_min_max(rect.min, pos2(rect.min.x + 7.0, rect.max.y));
-    painter.rect_filled(
-        stripe,
-        CornerRadius { nw: 8, ne: 0, sw: 8, se: 0 },
-        accent,
-    );
+    let ribbon_clip = Rect::from_min_max(
+        inner_rect.min,
+        pos2(rect.min.x + 7.5, inner_rect.max.y),
+    )
+    .intersect(screen);
+    if ribbon_clip.is_positive() {
+        painter.with_clip_rect(ribbon_clip).rect_filled(
+            inner_rect,
+            inner_round,
+            accent,
+        );
+    }
     painter.line_segment(
-        [pos2(rect.min.x + 7.0, rect.min.y + 1.0), pos2(rect.min.x + 7.0, rect.max.y - 1.0)],
+        [pos2(rect.min.x + 7.5, rect.min.y + 1.5), pos2(rect.min.x + 7.5, rect.max.y - 1.5)],
         Stroke::new(1.2, INK.gamma_multiply(a)),
     );
 
@@ -10046,6 +10327,250 @@ pub fn paint_achievement_toast(
             MUTED_INK.gamma_multiply(a),
         );
     }
+
+    Some(rect)
+}
+
+/// Paints a matching KIU parchment StreetPass Weapon Gem slide-out card at vertical offset `top_y`,
+/// accented in StreetPass emerald green with a faceted crystal medallion and signal arcs.
+#[cfg(not(target_os = "horizon"))]
+pub fn paint_streetpass_toast_at(
+    ctx: &egui::Context,
+    frame: &crate::streetpass::ActiveStreetPassToast,
+    top_y: f32,
+) -> Option<Rect> {
+    let screen = ctx.content_rect();
+    let a = frame.alpha.clamp(0.0, 1.0);
+    let toast_w = (screen.width() - 28.0).clamp(248.0, 368.0);
+    let toast_h = TOP_RIGHT_TOAST_H;
+    let margin_right = 16.0_f32;
+    let slide_offset = (toast_w + margin_right + 14.0) * (1.0 - frame.slide.clamp(0.0, 1.0));
+    let origin = pos2(
+        screen.max.x - toast_w - margin_right + slide_offset,
+        top_y,
+    );
+    let rect = Rect::from_min_size(origin, vec2(toast_w, toast_h));
+    if rect.min.x >= screen.max.x + 8.0 {
+        return None;
+    }
+
+    let sp_green = Color32::from_rgb(0x1E, 0x7A, 0x42).gamma_multiply(a);
+    let sp_bright = Color32::from_rgb(0x46, 0xC4, 0x70).gamma_multiply(a);
+    let sp_spec = Color32::from_rgb(0x98, 0xF0, 0xB4).gamma_multiply(a);
+    let sp_dark = Color32::from_rgb(0x12, 0x52, 0x2B).gamma_multiply(a);
+    let sp_mint_bg = Color32::from_rgb(0xEA, 0xF5, 0xEC).gamma_multiply(a);
+
+    let painter = ctx
+        .layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new(("kiu_streetpass_toast", frame.id)),
+        ))
+        .with_clip_rect(screen);
+    let round = CornerRadius::same(8);
+
+    // Offset drop shadow matching `parchment_frame`
+    painter.rect_filled(
+        rect.translate(vec2(3.0, 4.0)),
+        round,
+        Color32::from_rgba_unmultiplied(0, 0, 0, (110.0 * a) as u8),
+    );
+
+    // Bright ivory PAPER body tucked cleanly inside the 2px outer border
+    let inner_rect = rect.shrink(1.0);
+    let inner_round = CornerRadius::same(7);
+    painter.rect_filled(inner_rect, inner_round, PAPER.gamma_multiply(a));
+
+    // Left emerald ribbon bar clipped to follow `inner_round` + INK vertical divider
+    let ribbon_clip = Rect::from_min_max(
+        inner_rect.min,
+        pos2(rect.min.x + 7.5, inner_rect.max.y),
+    )
+    .intersect(screen);
+    if ribbon_clip.is_positive() {
+        painter.with_clip_rect(ribbon_clip).rect_filled(
+            inner_rect,
+            inner_round,
+            sp_green,
+        );
+    }
+    painter.line_segment(
+        [pos2(rect.min.x + 7.5, rect.min.y + 1.5), pos2(rect.min.x + 7.5, rect.max.y - 1.5)],
+        Stroke::new(1.2, INK.gamma_multiply(a)),
+    );
+
+    // Crisp 2px INK outer border + top-right KIU vine corner flourish
+    painter.rect_stroke(rect, round, Stroke::new(2.0, INK.gamma_multiply(a)), StrokeKind::Inside);
+    let vine_clip = rect.shrink(2.0).intersect(screen);
+    if vine_clip.is_positive() {
+        let vine_painter = painter.with_clip_rect(vine_clip);
+        vine(
+            &vine_painter,
+            pos2(rect.max.x - 6.0, rect.min.y + 6.0),
+            vec2(-1.0, 0.0),
+            vec2(0.0, 1.0),
+            24.0,
+        );
+    }
+
+    // Left circular medallion with faceted emerald Weapon Gem crystal + StreetPass signal arcs
+    let med_center = pos2(rect.min.x + 44.0, rect.min.y + 34.0);
+    let med_r = 22.0_f32;
+    painter.circle_filled(med_center, med_r, sp_mint_bg);
+
+    let g = pos2(med_center.x - 2.0, med_center.y + 1.5);
+    let gem_outer = vec![
+        pos2(g.x, g.y - 12.5),
+        pos2(g.x + 9.0, g.y - 4.5),
+        pos2(g.x + 9.0, g.y + 5.5),
+        pos2(g.x, g.y + 12.5),
+        pos2(g.x - 9.0, g.y + 5.5),
+        pos2(g.x - 9.0, g.y - 4.5),
+    ];
+    painter.add(Shape::convex_polygon(gem_outer.clone(), sp_green, Stroke::NONE));
+
+    // Upper bright crown facet
+    let crown = vec![
+        pos2(g.x, g.y - 12.0),
+        pos2(g.x + 8.4, g.y - 4.4),
+        pos2(g.x, g.y - 1.0),
+        pos2(g.x - 8.4, g.y - 4.4),
+    ];
+    painter.add(Shape::convex_polygon(crown, sp_bright, Stroke::NONE));
+
+    // Lower deep shadow facet
+    let base = vec![
+        pos2(g.x - 8.4, g.y + 5.2),
+        pos2(g.x, g.y + 2.0),
+        pos2(g.x + 8.4, g.y + 5.2),
+        pos2(g.x, g.y + 12.0),
+    ];
+    painter.add(Shape::convex_polygon(base, sp_dark, Stroke::NONE));
+
+    // Inner specular table diamond + crisp white glint
+    let inner = vec![
+        pos2(g.x, g.y - 6.2),
+        pos2(g.x + 4.3, g.y),
+        pos2(g.x, g.y + 5.6),
+        pos2(g.x - 4.3, g.y),
+    ];
+    painter.add(Shape::convex_polygon(inner, sp_spec, Stroke::NONE));
+    painter.line_segment(
+        [pos2(g.x - 2.2, g.y - 3.6), pos2(g.x - 0.3, g.y - 5.2)],
+        Stroke::new(1.5, Color32::WHITE.gamma_multiply(a * 0.92)),
+    );
+    painter.add(Shape::closed_line(
+        gem_outer,
+        Stroke::new(1.25, INK.gamma_multiply(a * 0.9)),
+    ));
+
+    // Two subtle StreetPass wireless signal arcs in upper-right of the medallion
+    let arc_origin = pos2(med_center.x + 3.5, med_center.y - 3.5);
+    for (arc_r, width) in [(10.5_f32, 1.5_f32), (14.2_f32, 1.35_f32)] {
+        let mut pts = Vec::with_capacity(9);
+        for step in 0..=8 {
+            let t = step as f32 / 8.0;
+            let ang = -1.25 + t * 1.15;
+            pts.push(pos2(
+                arc_origin.x + ang.cos() * arc_r,
+                arc_origin.y + ang.sin() * arc_r,
+            ));
+        }
+        painter.add(Shape::line(pts, Stroke::new(width, sp_green)));
+    }
+
+    painter.circle_stroke(
+        med_center,
+        med_r,
+        Stroke::new(1.35, Color32::from_rgba_unmultiplied(26, 20, 18, (160.0 * a) as u8)),
+    );
+
+    // Bottom-left VAL pill matching achievement `+XX PTS` pill geometry
+    let val_text = format!("VAL {}", frame.entry.weapon_value);
+    let val_galley = painter.layout_no_wrap(
+        val_text,
+        FontId::proportional(10.5),
+        Color32::WHITE.gamma_multiply(a),
+    );
+    let pill_w = (val_galley.size().x + 12.0).max(48.0);
+    let pill_h = 16.5_f32;
+    let pill_rect = Rect::from_center_size(
+        pos2(med_center.x, rect.max.y - 16.5),
+        vec2(pill_w, pill_h),
+    );
+    painter.rect_filled(pill_rect, CornerRadius::same(8), sp_green);
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(8),
+        Stroke::new(1.2, INK.gamma_multiply(a)),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        pill_rect.center() - val_galley.size() * 0.5,
+        val_galley,
+        Color32::WHITE.gamma_multiply(a),
+    );
+
+    // Right text stack
+    let text_x = rect.min.x + 80.0;
+    let text_max_w = (rect.max.x - text_x - 22.0).max(120.0);
+
+    let eyebrow = if frame.entry.from_together {
+        "STREETPASS  ·  TOGETHER"
+    } else {
+        "STREETPASS WEAPON GEM"
+    };
+    painter.text(
+        pos2(text_x, rect.min.y + 13.0),
+        Align2::LEFT_TOP,
+        eyebrow,
+        FontId::proportional(10.0),
+        sp_green,
+    );
+
+    let title_clip = Rect::from_min_max(
+        pos2(text_x, rect.min.y + 25.0),
+        pos2(rect.max.x - 14.0, rect.min.y + 49.0),
+    )
+    .intersect(screen);
+    if title_clip.is_positive() {
+        let title_galley = painter.layout(
+            frame.entry.weapon_name.clone(),
+            FontId::proportional(15.5),
+            INK.gamma_multiply(a),
+            text_max_w,
+        );
+        painter.with_clip_rect(title_clip).galley(
+            pos2(text_x, rect.min.y + 27.0),
+            title_galley,
+            INK.gamma_multiply(a),
+        );
+    }
+
+    let subtitle = if frame.entry.from_together {
+        format!("From {} · Together swap", frame.entry.sender_name)
+    } else {
+        format!("From {} · Open StreetPass → View Gems", frame.entry.sender_name)
+    };
+    let desc_clip = Rect::from_min_max(
+        pos2(text_x, rect.min.y + 47.0),
+        pos2(rect.max.x - 14.0, rect.max.y - 8.0),
+    )
+    .intersect(screen);
+    if desc_clip.is_positive() {
+        let desc_galley = painter.layout(
+            subtitle,
+            FontId::proportional(11.5),
+            MUTED_INK.gamma_multiply(a),
+            text_max_w,
+        );
+        painter.with_clip_rect(desc_clip).galley(
+            pos2(text_x, rect.min.y + 48.5),
+            desc_galley,
+            MUTED_INK.gamma_multiply(a),
+        );
+    }
+
+    Some(rect)
 }
 
 #[cfg(not(target_os = "horizon"))]
@@ -12845,5 +13370,270 @@ mod tests {
 
         render_scene(&out_dir.join("hud_editor_power_label.png"), true, 0.0, Some(EditorWidget::PowerLabel));
         render_scene(&out_dir.join("hud_tab_colors_and_presets.png"), false, -450.0, None);
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn top_right_achievement_and_streetpass_toasts_stack_without_overlap() {
+        use crate::achievements::by_event;
+        use crate::streetpass::StreetPassToastEntry;
+        use std::time::{Duration, Instant};
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let pitch = TOP_RIGHT_TOAST_H + TOP_RIGHT_TOAST_GAP;
+        let t0 = Instant::now();
+        let ch1 = by_event("ch01_clear").unwrap();
+
+        // (a) Achievement + StreetPass arriving together -> exact slots 16.0 and 112.0.
+        let mut menus = crate::menus::Menus::default();
+        menus.achievements.toasts.enqueue_preview(ch1, true);
+        menus.streetpass_toasts.enqueue(StreetPassToastEntry {
+            weapon_name: "Samurai Blade".to_owned(),
+            weapon_value: 293,
+            sender_name: "Palutena".to_owned(),
+            from_together: false,
+        });
+        let l = menus.layout_top_right_toasts_at(t0, 0.016, screen, false);
+        let ach_y = l.ach.expect("ach visible").1;
+        let sp_y = l.streetpass[0].1;
+        assert!((ach_y - 16.0).abs() < 0.01, "ach_y={ach_y}");
+        assert!((sp_y - (16.0 + pitch)).abs() < 0.01, "sp_y={sp_y}");
+        assert!(sp_y >= ach_y + TOP_RIGHT_TOAST_H + TOP_RIGHT_TOAST_GAP);
+
+        // (b) StreetPass arrives first, Achievement 1s later -> StreetPass stays slot 0, Ach slot 1.
+        let mut menus = crate::menus::Menus::default();
+        menus.streetpass_toasts.enqueue(StreetPassToastEntry {
+            weapon_name: "Viridi Palm".to_owned(),
+            weapon_value: 282,
+            sender_name: "Ankit".to_owned(),
+            from_together: false,
+        });
+        let l1 = menus.layout_top_right_toasts_at(t0, 0.016, screen, false);
+        assert!((l1.streetpass[0].1 - 16.0).abs() < 0.01);
+        let t1 = t0 + Duration::from_secs(1);
+        menus.achievements.toasts.enqueue_preview(ch1, true);
+        let l2 = menus.layout_top_right_toasts_at(t1, 0.016, screen, false);
+        assert!((l2.streetpass[0].1 - 16.0).abs() < 0.01, "older SP stays top");
+        assert!((l2.ach.unwrap().1 - (16.0 + pitch)).abs() < 0.01, "newer Ach spawns below");
+
+        // (c) 1 Achievement + 3 StreetPass gems -> 3 visible (16, 112, 208), 4th queued FIFO.
+        let mut menus = crate::menus::Menus::default();
+        menus.achievements.toasts.enqueue_preview(ch1, true);
+        for i in 0..3 {
+            menus.streetpass_toasts.enqueue(StreetPassToastEntry {
+                weapon_name: format!("Weapon {i}"),
+                weapon_value: 220 + i,
+                sender_name: format!("P{i}"),
+                from_together: i == 1,
+            });
+        }
+        let l3 = menus.layout_top_right_toasts_at(t0, 0.016, screen, false);
+        assert!(l3.ach.is_some());
+        assert_eq!(l3.streetpass.len(), 2);
+        assert_eq!(menus.streetpass_toasts.queued_len(), 1);
+        assert!((l3.ach.unwrap().1 - 16.0).abs() < 0.01);
+        assert!((l3.streetpass[0].1 - 112.0).abs() < 0.01);
+        assert!((l3.streetpass[1].1 - 208.0).abs() < 0.01);
+
+        // (d) Mid-glide upward transition after slot 0 exits -> hard non-overlap invariant holds every frame.
+        let t_exit = t0 + Duration::from_secs_f32(crate::achievements::TOAST_TOTAL_SECS + 0.05);
+        for step in 0..30 {
+            let now = t_exit + Duration::from_millis(step * 16);
+            let lg = menus.layout_top_right_toasts_at(now, 0.016, screen, false);
+            let mut ys: Vec<f32> = lg.streetpass.iter().map(|(_, y)| *y).collect();
+            if let Some((_, ay)) = lg.ach {
+                ys.push(ay);
+            }
+            ys.sort_by(|a, b| a.total_cmp(b));
+            for w in ys.windows(2) {
+                assert!(
+                    w[1] >= w[0] + TOP_RIGHT_TOAST_H + TOP_RIGHT_TOAST_GAP - 0.01,
+                    "overlap detected at step {step}: {} vs {}",
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+
+        // (e) Narrow viewport (800x600) with top-center toast active -> base margin shifts to 52.0.
+        let narrow = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let mut menus = crate::menus::Menus::default();
+        menus.streetpass_toasts.enqueue(StreetPassToastEntry {
+            weapon_name: "First Blade".to_owned(),
+            weapon_value: 200,
+            sender_name: "Pit".to_owned(),
+            from_together: true,
+        });
+        let ln = menus.layout_top_right_toasts_at(t0, 0.016, narrow, true);
+        assert!((ln.streetpass[0].1 - 52.0).abs() < 0.01, "narrow_y={}", ln.streetpass[0].1);
+    }
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    #[ignore]
+    fn qa_render_stacked_streetpass_toasts() {
+        use std::collections::HashMap;
+        use crate::achievements::{by_event, ActiveToastFrame, ToastEntry};
+        use crate::streetpass::{ActiveStreetPassToast, StreetPassToastEntry};
+
+        const W: u32 = 960;
+        const H: u32 = 400;
+        let out_path = std::path::PathBuf::from(
+            std::env::var("SP_TOAST_QA_OUT").expect("set SP_TOAST_QA_OUT"),
+        );
+
+        let ctx = egui::Context::default();
+        for candidate in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(candidate) {
+                let mut fonts = egui::FontDefinitions::default();
+                fonts.font_data.insert(
+                    "sys_fallback".to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                );
+                for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                    fonts.families.entry(family).or_default().push("sys_fallback".to_owned());
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
+
+        let ach = ActiveToastFrame {
+            entry: ToastEntry {
+                def: by_event("ch01_clear").unwrap(),
+                ranked: true,
+            },
+            slide: 1.0,
+            alpha: 1.0,
+        };
+        let sp_relay = ActiveStreetPassToast {
+            id: 1,
+            entry: StreetPassToastEntry {
+                weapon_name: "Samurai Blade".to_owned(),
+                weapon_value: 293,
+                sender_name: "Palutena".to_owned(),
+                from_together: false,
+            },
+            started: std::time::Instant::now(),
+            slide: 1.0,
+            alpha: 1.0,
+            display_y: Some(112.0),
+        };
+        let sp_together = ActiveStreetPassToast {
+            id: 2,
+            entry: StreetPassToastEntry {
+                weapon_name: "Viridi Palm".to_owned(),
+                weapon_value: 282,
+                sender_name: "DarkPit".to_owned(),
+                from_together: true,
+            },
+            started: std::time::Instant::now(),
+            slide: 1.0,
+            alpha: 1.0,
+            display_y: Some(208.0),
+        };
+
+        let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
+        let mut final_primitives = Vec::new();
+        for frame in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(W as f32, H as f32))),
+                    time: Some(frame as f64 * 0.1),
+                    ..Default::default()
+                },
+                |ui| {
+                    let c = ui.ctx();
+                    let _ = paint_achievement_toast_at(c, ach, None, 16.0);
+                    let _ = paint_streetpass_toast_at(c, &sp_relay, 112.0);
+                    let _ = paint_streetpass_toast_at(c, &sp_together, 208.0);
+                },
+            );
+            for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {
+                for delta in deltas {
+                    let egui::ImageData::Color(img) = delta.image;
+                    let (tw, th) = (img.width() as u32, img.height() as u32);
+                    if let Some([ox, oy]) = delta.pos {
+                        if let Some((ew, _eh, pix)) = textures.get_mut(&id) {
+                            for y in 0..th {
+                                for x in 0..tw {
+                                    let dst = ((oy as u32 + y) * *ew + (ox as u32 + x)) as usize;
+                                    if dst < pix.len() {
+                                        pix[dst] = img.pixels[(y * tw + x) as usize].to_array();
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        textures.insert(id, (tw, th, img.pixels.iter().map(|c| c.to_array()).collect()));
+                    }
+                }
+            }
+            let _ = std::mem::take(&mut out.textures_delta.free);
+            final_primitives = ctx.tessellate(out.shapes, out.pixels_per_point);
+        }
+
+        let mut fb = vec![[32u8, 54, 92, 255]; (W * H) as usize];
+        let sample_tex = |tid: egui::TextureId, u: f32, v: f32| -> [f32; 4] {
+            let Some((tw, th, pix)) = textures.get(&tid) else {
+                return [1.0, 1.0, 1.0, 1.0];
+            };
+            let px = (u.clamp(0.0, 1.0) * (*tw as f32 - 1.0)).round() as usize;
+            let py = (v.clamp(0.0, 1.0) * (*th as f32 - 1.0)).round() as usize;
+            let c = pix[(py * *tw as usize + px).min(pix.len() - 1)];
+            [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0, c[3] as f32 / 255.0]
+        };
+        for prim in final_primitives {
+            let egui::epaint::Primitive::Mesh(mesh) = prim.primitive else { continue };
+            let cr = prim.clip_rect;
+            let cx0 = (cr.min.x.floor() as i32).clamp(0, W as i32 - 1);
+            let cy0 = (cr.min.y.floor() as i32).clamp(0, H as i32 - 1);
+            let cx1 = (cr.max.x.ceil() as i32).clamp(0, W as i32 - 1);
+            let cy1 = (cr.max.y.ceil() as i32).clamp(0, H as i32 - 1);
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = &mesh.vertices[tri[0] as usize];
+                let v1 = &mesh.vertices[tri[1] as usize];
+                let v2 = &mesh.vertices[tri[2] as usize];
+                let area = (v1.pos.x - v0.pos.x) * (v2.pos.y - v0.pos.y)
+                    - (v2.pos.x - v0.pos.x) * (v1.pos.y - v0.pos.y);
+                if area.abs() < 1e-4 { continue; }
+                let inv_area = 1.0 / area;
+                let bx0 = (v0.pos.x.min(v1.pos.x).min(v2.pos.x).floor() as i32).max(cx0);
+                let by0 = (v0.pos.y.min(v1.pos.y).min(v2.pos.y).floor() as i32).max(cy0);
+                let bx1 = (v0.pos.x.max(v1.pos.x).max(v2.pos.x).ceil() as i32).min(cx1);
+                let by1 = (v0.pos.y.max(v1.pos.y).max(v2.pos.y).ceil() as i32).min(cy1);
+                let (c0, c1, c2) = (v0.color.to_array(), v1.color.to_array(), v2.color.to_array());
+                for py in by0..=by1 {
+                    let y = py as f32 + 0.5;
+                    for px in bx0..=bx1 {
+                        let x = px as f32 + 0.5;
+                        let w0 = ((v1.pos.x - x) * (v2.pos.y - y) - (v2.pos.x - x) * (v1.pos.y - y)) * inv_area;
+                        let w1 = ((v2.pos.x - x) * (v0.pos.y - y) - (v0.pos.x - x) * (v2.pos.y - y)) * inv_area;
+                        let w2 = 1.0 - w0 - w1;
+                        if w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4 { continue; }
+                        let tex = sample_tex(mesh.texture_id, w0 * v0.uv.x + w1 * v1.uv.x + w2 * v2.uv.x, w0 * v0.uv.y + w1 * v1.uv.y + w2 * v2.uv.y);
+                        let mut sr = [0.0f32; 4];
+                        for i in 0..4 {
+                            sr[i] = ((w0 * c0[i] as f32 + w1 * c1[i] as f32 + w2 * c2[i] as f32) / 255.0) * tex[i];
+                        }
+                        let dst = &mut fb[(py as u32 * W + px as u32) as usize];
+                        let inv_a = (1.0 - sr[3]).clamp(0.0, 1.0);
+                        dst[0] = ((sr[0] + (dst[0] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[1] = ((sr[1] + (dst[1] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[2] = ((sr[2] + (dst[2] as f32 / 255.0) * inv_a) * 255.0).round().clamp(0.0, 255.0) as u8;
+                        dst[3] = 255;
+                    }
+                }
+            }
+        }
+        let raw: Vec<u8> = fb.into_iter().flat_map(|p| p).collect();
+        image::RgbaImage::from_raw(W, H, raw)
+            .expect("valid buffer")
+            .save(&out_path)
+            .expect("saved stacked toast QA PNG");
     }
 }
