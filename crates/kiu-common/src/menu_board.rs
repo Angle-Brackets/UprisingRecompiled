@@ -478,13 +478,14 @@ mod tests {
         let reg = MenuBoardRegistry::parse_toml(EMBEDDED_MENU_BOARDS_TOML)
             .expect("embedded menu_boards.toml must parse");
         let purchase = reg.get(212).expect("MenuID 212 Buy Weapons (Purchase)");
-        assert_eq!(purchase.bot_rect, [258.0, 58.0, 166.0, 124.5]);
-        // Center of bot_rect [258, 58, 166, 124.5] -> wx=341, wy=120.25 -> (1023, 360.75) in 1280x720.
+        assert_eq!(purchase.bot_rect, [0.0, 0.0, 426.66666, 240.0]);
+        assert_eq!(purchase.modal_dim, 0.0);
+        // Center of transformed `*` panel (`scale_x=0.405, scale_y=0.54, offset_x=95.0`) -> (1020, 360) in 1280x720.
         assert_eq!(
-            touch_on_menu_board(1280, 720, 426.66666, false, &purchase, false, false, 1023.0, 360.75),
+            touch_on_menu_board(1280, 720, 426.66666, false, &purchase, false, false, 1020.0, 360.0),
             Some((160, 120))
         );
-        // Outside bot_rect (Pit / spotlight left side) must return None.
+        // Left spotlight / weapon showcase area must return None.
         assert_eq!(
             touch_on_menu_board(1280, 720, 426.66666, false, &purchase, false, false, 400.0, 360.0),
             None
@@ -492,9 +493,21 @@ mod tests {
 
         let idols = lookup_board(46).expect("Idols board");
         assert!(idols.list_tab);
+        assert!(idols.default_collapsed);
         // List pill sits directly beneath collapse_tab [220.5, 88, 12.2, 30] + 6 -> y=124..154 -> px 372..462.
         assert!(hit_list_tab(1280, 720, 426.66666, false, &idols, 0.0, false, 680.0, 417.0));
         assert!(!hit_list_tab(1280, 720, 426.66666, false, &idols, 1.0, false, 680.0, 417.0));
         assert!(!hit_list_tab(1280, 720, 426.66666, false, &idols, 0.0, true, 680.0, 417.0));
+
+        let offering = reg.get(48).expect("MenuID 48 Offering");
+        let heart_rule = offering
+            .rules
+            .iter()
+            .find(|r| r.screen == BoardScreen::Bottom && r.model == "MenColGifBt0003")
+            .expect("MenColGifBt0003 rule");
+        assert!(matches!(
+            heart_rule.action,
+            NodeAction::Transform { flight_lift: Some([12.0, 7.5]), .. }
+        ));
     }
 }

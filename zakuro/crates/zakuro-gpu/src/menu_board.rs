@@ -329,6 +329,13 @@ pub enum NodeAction {
         /// this transform's inverse for automatic touch/mouse inversion (e.g. pinned Back).
         #[serde(default)]
         touch_box: Option<[f32; 4]>,
+        /// Optional upward-flight lift `[threshold_y, extra_gain]` in native screen coords:
+        /// when a draw's native Y center rises above `threshold_y` (`cy < threshold_y`),
+        /// adds `(cy - threshold_y) * extra_gain` to `offset_y` without vertically stretching
+        /// the sprite (used by Offering's `MenColGifBt0003` hearts so they rest above the
+        /// bottom dock and fly completely off the top of the 16:9 canvas when offered).
+        #[serde(default)]
+        flight_lift: Option<[f32; 2]>,
     },
     /// Rejects off-screen parked modals; otherwise latches `modal_seen`, disables depth
     /// testing for subsequent modal draws, and dims the top backdrop.
@@ -480,6 +487,10 @@ pub struct MenuBoardSpec {
     /// Allows the shared HUD collapse/dismiss hotkey (`H` / `Start (+)`) to toggle `collapsed_action`.
     #[serde(default)]
     pub collapsible: bool,
+    /// Starts collapsed (`collapse_t = 1.0`) when entering this board so pull-tabs
+    /// dock cleanly at the screen edge instead of floating over the 3D showcase.
+    #[serde(default)]
+    pub default_collapsed: bool,
     /// Optional slide-out pull-tab `[expanded_x, collapsed_x, y, w, h]` in logical
     /// `426.66666 x 240.0` canvas coordinates (drawn by `present_board.frag`).
     #[serde(default)]

@@ -2735,8 +2735,11 @@ impl KiuUiState {
                 aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
             }
             if board_id_now != self.menu_board_last_id {
-                self.menu_board_collapsed = false;
-                self.menu_board_collapse_t = 0.0;
+                let init_collapsed = menu_board_spec
+                    .as_ref()
+                    .is_some_and(|s| s.collapsible && s.default_collapsed);
+                self.menu_board_collapsed = init_collapsed;
+                self.menu_board_collapse_t = if init_collapsed { 1.0 } else { 0.0 };
             }
             self.menu_board_last_id = board_id_now;
             self.menu_board_gen = board_gen_now;
@@ -3292,6 +3295,7 @@ impl KiuUiState {
             None
         };
 
+        let has_menu_board_post = menu_board_post.is_some();
         let menu_board_present = if let Some(spec) =
             menu_board_post.filter(|_| desired_layout == ScreenLayout::MenuBoard)
         {
@@ -3329,8 +3333,10 @@ impl KiuUiState {
         } else {
             self.menu_board = None;
             self.menu_board_modal = false;
-            self.menu_board_collapsed = false;
-            self.menu_board_collapse_t = 0.0;
+            if !has_menu_board_post {
+                self.menu_board_collapsed = false;
+                self.menu_board_collapse_t = 0.0;
+            }
             self.idol_viewer_mode = None;
             self.idol_list_pulse_frames = 0;
             self.idol_list_pulse_a_frames = 0;
@@ -5340,21 +5346,29 @@ mod tests {
         assert_eq!(post_v.layout, ScreenLayout::MenuBoard);
         assert!(!ui.toggle_menu_board_collapse());
 
-        // Transitioning Vault (16) -> Idols (46, merged `MenuBoard`) holds `TopOnly` (no LargeTop flash!).
+        // Transitioning Vault (16) -> Idols (46, merged `MenuBoard`) holds `TopOnly` (no LargeTop flash!)
+        // and preserves `default_collapsed = true` across the Frame-0 GPU handshake.
         mem.write_bytes(0x0821_0000 + 0x72C, &46u32.to_le_bytes());
         flags.on_menu_board_gpu_id.store(0, Ordering::Release);
         let pre_i = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert!(ui.menu_board_collapsed);
+        assert_eq!(ui.menu_board_collapse_t, 1.0);
+        assert_eq!(pre_i.menu_board_collapse_t, 1.0);
         let post_i = ui.post_frame(&flags, &mut mem, pre_i, false, true);
         assert_eq!(post_i.layout, ScreenLayout::TopOnly);
+        assert!(ui.menu_board_collapsed);
+        assert_eq!(ui.menu_board_collapse_t, 1.0);
 
-        // Once GPU latches Idols (46), toggle collapses & resets cleanly when leaving to MenuID 11.
+        // Once GPU latches Idols (46), toggle expands from collapsed state & resets cleanly when leaving.
         flags.on_menu_board_gpu_id.store(46, Ordering::Release);
         let pre_i2 = ui.pre_frame(&flags, &mut mem, 0, false);
         let post_i2 = ui.post_frame(&flags, &mut mem, pre_i2, false, true);
         assert_eq!(post_i2.layout, ScreenLayout::MenuBoard);
+        assert!(ui.menu_board_collapsed);
         assert!(ui.toggle_menu_board_collapse());
+        assert!(!ui.menu_board_collapsed);
         let pre_i3 = ui.pre_frame(&flags, &mut mem, 0, false);
-        assert!(pre_i3.menu_board_collapse_t > 0.0);
+        assert!(pre_i3.menu_board_collapse_t < 1.0);
 
         // Transitioning Idols (46) -> unmerged dual menu (39) switches straight to `LargeTop`
         // and resets `menu_board_collapsed` / `menu_board_collapse_t`.

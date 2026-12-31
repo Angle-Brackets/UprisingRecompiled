@@ -6157,21 +6157,47 @@ impl CommandTagStaging {
     fn record_span(&mut self, span: zakuro_gpu::CommandTagSpan) {
         self.bucket_seq = self.bucket_seq.wrapping_add(1);
         let seq = self.bucket_seq;
-        // Match only at or above `b.base_paddr` so lower-address setup lists never
-        // trigger a spurious rewind wipe on the active main buffer.
-        if let Some(b_idx) = self.buckets.iter().position(|b| {
-            span.start_paddr >= b.base_paddr
-                && span.start_paddr <= b.max_paddr.saturating_add(0x8000)
-        }) {
+        // Pass 1: prefer appending forward to the most-recently-used active bucket so a
+        // fresh shifted frame never jumps back onto a stale overlapping previous-frame bucket.
+        let forward_idx = self
+            .buckets
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                span.start_paddr >= b.last_end
+                    && span.start_paddr <= b.max_paddr.saturating_add(0x8000)
+            })
+            .max_by_key(|(_, b)| b.last_used_seq)
+            .map(|(i, _)| i);
+        // Pass 2: fallback to the most-recently-used bucket overlapped by `span` or within
+        // `[b.base_paddr, b.max_paddr + 0x8000]`.
+        let target_idx = forward_idx.or_else(|| {
+            self.buckets
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| {
+                    (span.start_paddr < b.max_paddr && span.end_paddr > b.base_paddr)
+                        || (span.start_paddr >= b.base_paddr
+                            && span.start_paddr <= b.max_paddr.saturating_add(0x8000))
+                })
+                .max_by_key(|(_, b)| b.last_used_seq)
+                .map(|(i, _)| i)
+        });
+        if let Some(b_idx) = target_idx {
+            let prev_seq = self.buckets[b_idx].last_used_seq;
+            let old_base = self.buckets[b_idx].base_paddr;
             let rewound = span.start_paddr < self.buckets[b_idx].last_end;
             let mut evict_range: Option<(u32, u32)> = None;
             {
                 let b = &mut self.buckets[b_idx];
                 if rewound {
                     // Command buffer rewound to start a new frame: replace this buffer's spans
-                    // and evict any split tail buckets overlapping its previous extent so stale
-                    // spans never shadow fresh draws.
-                    evict_range = Some((b.base_paddr, b.max_paddr.saturating_add(0x20000)));
+                    // and evict stale overlapping/orphan-tail buckets without killing newer
+                    // lower-address buckets created during the current frame.
+                    evict_range = Some((
+                        old_base.min(span.start_paddr),
+                        b.max_paddr.saturating_add(0x20000),
+                    ));
                     b.spans.clear();
                     b.base_paddr = span.start_paddr;
                     b.max_paddr = span.end_paddr;
@@ -6181,22 +6207,29 @@ impl CommandTagStaging {
                 b.max_paddr = b.max_paddr.max(span.end_paddr);
                 b.last_used_seq = seq;
             }
-            if let Some((old_lo, old_hi)) = evict_range {
-                let mut i = 0;
-                let mut kept_idx = b_idx;
-                while i < self.buckets.len() {
-                    if i != kept_idx {
-                        let ob = &self.buckets[i];
-                        if ob.base_paddr < old_hi && ob.max_paddr > old_lo {
-                            self.buckets.remove(i);
-                            if i < kept_idx {
-                                kept_idx -= 1;
-                            }
-                            continue;
+            let mut i = 0;
+            let mut kept_idx = b_idx;
+            while i < self.buckets.len() {
+                if i != kept_idx {
+                    let ob = &self.buckets[i];
+                    let should_evict = if let Some((old_lo, old_hi)) = evict_range {
+                        ob.base_paddr < old_hi
+                            && ob.max_paddr > old_lo
+                            && (ob.base_paddr >= old_base || ob.last_used_seq <= prev_seq)
+                    } else {
+                        ob.last_used_seq < prev_seq
+                            && ob.base_paddr < span.end_paddr
+                            && ob.max_paddr > span.start_paddr
+                    };
+                    if should_evict {
+                        self.buckets.remove(i);
+                        if i < kept_idx {
+                            kept_idx -= 1;
                         }
+                        continue;
                     }
-                    i += 1;
                 }
+                i += 1;
             }
         } else {
             if self.buckets.len() >= 8 {
@@ -8330,6 +8363,81 @@ mod tests {
         );
         assert_eq!(
             after_rewind.lookup_with_hint(0x2100_9100, &mut hint),
+            zakuro_gpu::TagLookup::OutsideArena
+        );
+    }
+
+    #[test]
+    fn command_tag_staging_preserves_shifted_earlier_frame_spans() {
+        let mk_tag = |h: u64| zakuro_gpu::DrawTag {
+            model_hash: h,
+            node_hash: 0,
+            mat_hash: 0,
+            is_text: false,
+            target_id: 1,
+        };
+        let mut st = CommandTagStaging::new();
+        let h_bg = st.record_name("MenColViewerBt0000_bg");
+        let h_bar = st.record_name("MenColViewerBt0000_bar");
+        let h_other = st.record_name("MenColViewerBt0002");
+        let mut hint = 0usize;
+
+        // Frame 1: `bg` + `bar` in old bucket [0x20FF_D890, 0x20FF_F520).
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x20FF_D890,
+            end_paddr: 0x20FF_E428,
+            tag: mk_tag(h_bg),
+        });
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x20FF_E428,
+            end_paddr: 0x20FF_F520,
+            tag: mk_tag(h_bar),
+        });
+
+        // Case 1: Frame 2 shifts slightly earlier overlapping old_base.
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x20FF_D400,
+            end_paddr: 0x20FF_DF98,
+            tag: mk_tag(h_bg),
+        });
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x20FF_DF98,
+            end_paddr: 0x20FF_F000,
+            tag: mk_tag(h_bar),
+        });
+        let snap1 = st.snapshot_scoped(0x20FF_D000, 0x3000).expect("snap1");
+        assert_eq!(
+            snap1.lookup_with_hint(0x20FF_D500, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_bg)))
+        );
+        assert_eq!(
+            snap1.lookup_with_hint(0x20FF_E200, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_bar)))
+        );
+
+        // Case 2: Frame 3 starts far below old_base (new bucket) then crosses into old_base.
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x20FE_C000,
+            end_paddr: 0x20FE_CBF8,
+            tag: mk_tag(h_bg),
+        });
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x20FF_D500,
+            end_paddr: 0x20FF_E100,
+            tag: mk_tag(h_other),
+        });
+        let snap2 = st.snapshot_scoped(0x20FE_B000, 0x20000).expect("snap2");
+        assert_eq!(
+            snap2.lookup_with_hint(0x20FE_C100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_bg)))
+        );
+        assert_eq!(
+            snap2.lookup_with_hint(0x20FF_D600, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_other)))
+        );
+        // Stale Frame 2 `bar` at 0x20FF_E500 must be evicted by rewind onto Frame 2's bucket.
+        assert_eq!(
+            snap2.lookup_with_hint(0x20FF_E500, &mut hint),
             zakuro_gpu::TagLookup::OutsideArena
         );
     }

@@ -5782,6 +5782,77 @@ fn apply_clip_transform_to_verts(
     }
 }
 
+#[inline]
+fn menu_board_flight_offset_y(
+    offset_y: f32,
+    flight_lift: Option<[f32; 2]>,
+    any_in_front: bool,
+    upper: f32,
+    lower: f32,
+) -> f32 {
+    if let Some([threshold_y, extra_gain]) = flight_lift {
+        if any_in_front {
+            let cy = (upper + lower) * 0.5;
+            if cy < threshold_y {
+                return offset_y + (cy - threshold_y) * extra_gain;
+            }
+        }
+    }
+    offset_y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn partition_menu_board_text_triangles(
+    spec: &crate::MenuBoardSpec,
+    screen: crate::BoardScreen,
+    tag: Option<crate::DrawTag>,
+    modal_seen: bool,
+    tag_table: Option<&crate::CommandTagTable>,
+    shaded: &[Vertex],
+    topology: u32,
+    scr_w: f32,
+    scr_h: f32,
+) -> Vec<(Option<usize>, Vec<Vertex>)> {
+    let to_xy = |v: &Vertex| -> [f32; 2] {
+        let w = v.clip[3];
+        let bx = (v.clip[0] / w * 0.5 + 0.5) * scr_h;
+        let by = (v.clip[1] / w * 0.5 + 0.5) * scr_w;
+        [scr_w - by, scr_h - bx]
+    };
+    let mut buckets: Vec<(Option<usize>, Vec<Vertex>)> = Vec::new();
+    for (a, b, c) in assemble(topology, shaded.len()) {
+        let (mut l, mut u, mut r, mut lo) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let mut tri_in_front = false;
+        for idx in [a, b, c] {
+            let v = &shaded[idx];
+            if v.clip[3] <= 1e-4 {
+                continue;
+            }
+            tri_in_front = true;
+            let [sx, sy] = to_xy(v);
+            l = l.min(sx);
+            u = u.min(sy);
+            r = r.max(sx);
+            lo = lo.max(sy);
+        }
+        let tri_bbox = if tri_in_front {
+            [l, u, r, lo]
+        } else {
+            [0.0, 0.0, scr_w, scr_h]
+        };
+        let rule_idx = spec
+            .rules
+            .iter()
+            .position(|rule| rule.matches_tag(screen, tag, modal_seen, tag_table) && rule.bbox_overlaps(tri_bbox));
+        if let Some((_, verts)) = buckets.iter_mut().find(|(k, _)| *k == rule_idx) {
+            verts.extend([shaded[a], shaded[b], shaded[c]]);
+        } else {
+            buckets.push((rule_idx, vec![shaded[a], shaded[b], shaded[c]]));
+        }
+    }
+    buckets
+}
+
 fn apply_menu_board_draw<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
@@ -5831,6 +5902,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     pivot,
                     clip_rect: c0,
                     touch_box: tb0,
+                    flight_lift: fl0,
                 },
                 NodeAction::Transform {
                     scale_x: sx1,
@@ -5839,6 +5911,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     offset_y: oy1,
                     clip_rect: c1,
                     touch_box: tb1,
+                    flight_lift: fl1,
                     ..
                 },
             ) => NodeAction::Transform {
@@ -5849,6 +5922,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                 pivot: *pivot,
                 clip_rect: if smooth_t >= 0.5 { *c1 } else { *c0 },
                 touch_box: if smooth_t >= 0.5 { *tb1 } else { *tb0 },
+                flight_lift: if smooth_t >= 0.5 { *fl1 } else { *fl0 },
             },
             (
                 NodeAction::PaintChroma {
@@ -5881,6 +5955,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     pivot,
                     clip_rect,
                     touch_box,
+                    flight_lift,
                 },
                 NodeAction::Keep,
             ) => NodeAction::Transform {
@@ -5891,6 +5966,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                 pivot: *pivot,
                 clip_rect: if smooth_t >= 0.999 { None } else { *clip_rect },
                 touch_box: *touch_box,
+                flight_lift: *flight_lift,
             },
             (
                 NodeAction::Keep,
@@ -5902,6 +5978,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     pivot,
                     clip_rect,
                     touch_box,
+                    flight_lift,
                 },
             ) => NodeAction::Transform {
                 scale_x: lerp(1.0, *sx1),
@@ -5911,6 +5988,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                 pivot: *pivot,
                 clip_rect: if smooth_t >= 0.5 { *clip_rect } else { None },
                 touch_box: *touch_box,
+                flight_lift: *flight_lift,
             },
             (_, NodeAction::Hide) => {
                 if smooth_t >= 0.5 {
@@ -6039,6 +6117,118 @@ fn apply_menu_board_draw<M: GpuMemory>(
         [0.0, 0.0, scr_w, scr_h]
     };
 
+    let remap_modal = |regs: &mut [u32], verts: &mut [Vertex]| {
+        regs[REG_DEPTH_COLOR_MASK] &= !1;
+        let [bx, by, bw, bh] = spec.bot_rect;
+        let [mx, my, mw, mh] = spec.modal_rect;
+        let bw = bw.max(1.0);
+        let bh = bh.max(1.0);
+        let dst_x0 = (mx - bx) / bw * 320.0;
+        let dst_y0 = (my - by) / bh * 240.0;
+        let dst_w = mw / bw * 320.0;
+        let dst_h = mh / bh * 240.0;
+        let sx = dst_w / 320.0;
+        let sy = dst_h / 240.0;
+        apply_clip_transform(verts, sx, sy, dst_x0, dst_y0, 0.0, 0.0);
+    };
+
+    if has_bbox_rule && tag.is_some_and(|t| t.is_text) {
+        let matching_count = spec
+            .rules
+            .iter()
+            .filter(|r| r.matches_tag(screen, tag, modal_seen, tag_table) && r.bbox_overlaps(draw_bbox))
+            .count();
+        if matching_count >= 2 {
+            let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+            let buckets = partition_menu_board_text_triangles(
+                &spec,
+                screen,
+                tag,
+                modal_seen,
+                tag_table,
+                &shaded,
+                topology,
+                scr_w,
+                scr_h,
+            );
+            let mut base_regs = copy_regs(registers);
+            base_regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+            let mut total_pixels = 0u32;
+            for (rule_idx, mut verts) in buckets {
+                if verts.is_empty() {
+                    continue;
+                }
+                let action = rule_idx.map(|i| resolve_action(&spec.rules[i]));
+                match action {
+                    Some(NodeAction::Hide) => continue,
+                    Some(NodeAction::Transform {
+                        scale_x,
+                        scale_y,
+                        offset_x,
+                        offset_y,
+                        pivot,
+                        clip_rect,
+                        ..
+                    }) => {
+                        let (px, py) = match pivot {
+                            PivotKind::Center => (scr_w * 0.5, scr_h * 0.5),
+                            PivotKind::Origin => (0.0, 0.0),
+                            PivotKind::Custom { x, y } => (x, y),
+                        };
+                        apply_clip_transform(&mut verts, scale_x, scale_y, offset_x, offset_y, px, py);
+                        if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
+                            let sl = (scr_h - cy1).floor().max(0.0) as i32;
+                            let sr = (scr_h - cy0).ceil().min(scr_h) as i32;
+                            let sb = (scr_w - cx1).floor().max(0.0) as i32;
+                            let st = (scr_w - cx0).ceil().min(scr_w) as i32;
+                            if sl >= sr || sb >= st {
+                                continue;
+                            }
+                            let prev_scissor = resources.portraits.menu_board_scissor.replace([sl, sb, sr, st]);
+                            resources.portraits.adding = true;
+                            let res = rasterize(&base_regs[..registers.len()], memory, resources, Vertices::Shaded(&verts));
+                            resources.portraits.adding = false;
+                            resources.portraits.menu_board_scissor = prev_scissor;
+                            total_pixels += res.unwrap_or(0);
+                        } else {
+                            resources.portraits.adding = true;
+                            let res = rasterize(&base_regs[..registers.len()], memory, resources, Vertices::Shaded(&verts));
+                            resources.portraits.adding = false;
+                            total_pixels += res.unwrap_or(0);
+                        }
+                    }
+                    Some(NodeAction::ModalLatch) if screen == BoardScreen::Bottom => {
+                        resources.portraits.menu_board_modal_seen = true;
+                        let mut regs_buf = copy_regs(&base_regs[..registers.len()]);
+                        let regs = &mut regs_buf[..registers.len()];
+                        remap_modal(regs, &mut verts);
+                        resources.portraits.adding = true;
+                        let res = rasterize(regs, memory, resources, Vertices::Shaded(&verts));
+                        resources.portraits.adding = false;
+                        total_pixels += res.unwrap_or(0);
+                    }
+                    Some(NodeAction::Keep) | None | Some(_) => {
+                        if screen == BoardScreen::Bottom && modal_seen {
+                            let mut regs_buf = copy_regs(&base_regs[..registers.len()]);
+                            let regs = &mut regs_buf[..registers.len()];
+                            remap_modal(regs, &mut verts);
+                            resources.portraits.adding = true;
+                            let res = rasterize(regs, memory, resources, Vertices::Shaded(&verts));
+                            resources.portraits.adding = false;
+                            total_pixels += res.unwrap_or(0);
+                        } else {
+                            resources.portraits.adding = true;
+                            let res = rasterize(&base_regs[..registers.len()], memory, resources, Vertices::Shaded(&verts));
+                            resources.portraits.adding = false;
+                            total_pixels += res.unwrap_or(0);
+                        }
+                    }
+                }
+            }
+            return Some(Some(total_pixels));
+        }
+    }
+
     let rule_action = spec
         .rules
         .iter()
@@ -6055,21 +6245,6 @@ fn apply_menu_board_draw<M: GpuMemory>(
     {
         return None;
     }
-
-    let remap_modal = |regs: &mut [u32], verts: &mut [Vertex]| {
-        regs[REG_DEPTH_COLOR_MASK] &= !1;
-        let [bx, by, bw, bh] = spec.bot_rect;
-        let [mx, my, mw, mh] = spec.modal_rect;
-        let bw = bw.max(1.0);
-        let bh = bh.max(1.0);
-        let dst_x0 = (mx - bx) / bw * 320.0;
-        let dst_y0 = (my - by) / bh * 240.0;
-        let dst_w = mw / bw * 320.0;
-        let dst_h = mh / bh * 240.0;
-        let sx = dst_w / 320.0;
-        let sy = dst_h / 240.0;
-        apply_clip_transform(verts, sx, sy, dst_x0, dst_y0, 0.0, 0.0);
-    };
 
     if let Some(action) = rule_action {
         match action {
@@ -6142,6 +6317,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                 offset_y,
                 pivot,
                 clip_rect,
+                flight_lift,
                 ..
             } => {
                 let (px, py) = match pivot {
@@ -6149,7 +6325,14 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     PivotKind::Origin => (0.0, 0.0),
                     PivotKind::Custom { x, y } => (x, y),
                 };
-                apply_clip_transform(&mut shaded, scale_x, scale_y, offset_x, offset_y, px, py);
+                let effective_oy = menu_board_flight_offset_y(
+                    offset_y,
+                    flight_lift,
+                    any_in_front,
+                    upper,
+                    lower,
+                );
+                apply_clip_transform(&mut shaded, scale_x, scale_y, offset_x, effective_oy, px, py);
                 if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
                     // Pixel-exact rotated PICA200 framebuffer scissor intersecting ColorTarget
                     // so curved/angled quads and spinning 3D drums clip crisply on Vulkan & software.
@@ -23892,5 +24075,86 @@ pub(crate) mod tests {
         assert!(verts[2].clip[0].is_finite() && verts[2].clip[1].is_finite());
         assert_eq!(verts[2].clip[2], orig_neg_w[2]);
         assert_eq!(verts[2].clip[3], orig_neg_w[3]);
+    }
+
+    #[test]
+    fn menu_board_text_partition_and_flight_lift() {
+        use crate::{BoardScreen, DrawTag, MenuBoardSpec, fnv1a64};
+        let json_src = r#"{
+  "menu_id": 13,
+  "name": "Test TH",
+  "rules": [
+    {
+      "screen": "top",
+      "model": "UpWin1",
+      "is_text": true,
+      "native_bbox": [0.0, 0.0, 400.0, 60.0],
+      "action": { "type": "keep" }
+    },
+    {
+      "screen": "top",
+      "model": "UpWin1",
+      "is_text": true,
+      "native_bbox": [0.0, 170.0, 400.0, 240.0],
+      "action": {
+        "type": "transform",
+        "scale_x": 0.62,
+        "scale_y": 0.62,
+        "offset_x": 18.0,
+        "offset_y": 4.0,
+        "pivot": { "kind": "custom", "x": 200.0, "y": 236.0 }
+      }
+    }
+  ]
+}"#;
+        let mut spec: MenuBoardSpec = serde_json::from_str(json_src).unwrap();
+        spec.compile();
+        let (scr_w, scr_h) = (400.0_f32, 240.0_f32);
+        let mk_v = |sx: f32, sy: f32| Vertex {
+            clip: [
+                ((scr_h - sy) / scr_h) * 2.0 - 1.0,
+                ((scr_w - sx) / scr_w) * 2.0 - 1.0,
+                0.0,
+                1.0,
+            ],
+            ..Vertex::default()
+        };
+        let tag = Some(DrawTag {
+            model_hash: fnv1a64("UpWin1"),
+            node_hash: 0,
+            mat_hash: 0,
+            is_text: true,
+            target_id: 0,
+        });
+
+        // Triangle list (topology = 0): top-header tri + bottom-pill tri.
+        let list_verts = [
+            mk_v(120.0, 10.0), mk_v(200.0, 10.0), mk_v(160.0, 30.0),
+            mk_v(120.0, 195.0), mk_v(200.0, 195.0), mk_v(160.0, 220.0),
+        ];
+        let list_buckets = partition_menu_board_text_triangles(
+            &spec, BoardScreen::Top, tag, false, None, &list_verts, 0, scr_w, scr_h,
+        );
+        assert_eq!(list_buckets.len(), 2);
+        assert_eq!(list_buckets[0].0, Some(0));
+        assert_eq!(list_buckets[0].1.len(), 3);
+        assert_eq!(list_buckets[1].0, Some(1));
+        assert_eq!(list_buckets[1].1.len(), 3);
+
+        // Triangle strip (topology = 1): top tri (0,1,2) matches rule 0; bottom tri (4,3,5) matches rule 1.
+        let strip_verts = [
+            mk_v(120.0, 10.0), mk_v(200.0, 10.0), mk_v(160.0, 30.0),
+            mk_v(120.0, 195.0), mk_v(200.0, 195.0), mk_v(160.0, 220.0),
+        ];
+        let strip_buckets = partition_menu_board_text_triangles(
+            &spec, BoardScreen::Top, tag, false, None, &strip_verts, 1, scr_w, scr_h,
+        );
+        assert_eq!(strip_buckets[0].0, Some(0));
+        assert!(strip_buckets.iter().any(|(k, v)| *k == Some(1) && v.len() == 3));
+
+        // flight_lift keeps resting hearts untouched and accelerates upward flight above threshold_y.
+        assert_eq!(menu_board_flight_offset_y(66.0, Some([12.0, 7.5]), true, 20.0, 30.0), 66.0);
+        assert_eq!(menu_board_flight_offset_y(66.0, Some([12.0, 7.5]), true, -10.0, 6.0), 66.0 + (-2.0 - 12.0) * 7.5);
+        assert_eq!(menu_board_flight_offset_y(66.0, Some([12.0, 7.5]), false, -10.0, 6.0), 66.0);
     }
 }
