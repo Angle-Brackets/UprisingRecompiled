@@ -5706,10 +5706,19 @@ impl App {
         let eff_w = self.effective_top_width();
         let integer = self.settings.integer_scale;
         let hit = if let Some(game) = &mut self.game {
-            game.is_kiu
-                && self.layout == Screens::Auto
-                && game.kiu.hit_menu_board_collapse_tab(win_w, win_h, eff_w, integer, cursor_x, cursor_y)
-                && game.kiu.toggle_menu_board_collapse()
+            if game.is_kiu && self.layout == Screens::Auto {
+                if game.kiu.hit_menu_board_collapse_tab(win_w, win_h, eff_w, integer, cursor_x, cursor_y) {
+                    game.kiu.toggle_menu_board_collapse()
+                } else if game.kiu.hit_menu_board_list_tab(win_w, win_h, eff_w, integer, cursor_x, cursor_y) {
+                    game.kiu.request_idol_viewer_list_toggle()
+                } else if game.kiu.hit_idol_viewer_detail_back(win_w, win_h, eff_w, integer, cursor_x, cursor_y) {
+                    game.kiu.request_idol_viewer_back()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -9911,6 +9920,12 @@ impl App {
             if game.is_kiu && !menu_blocks_pad && game.kiu.can_toggle_menu_board_collapse() {
                 // Consume controller Start (+) while on collapsible MenuBoards so it never leaks to the guest.
                 input.buttons.remove(PadState::START);
+            }
+            if game.is_kiu && !menu_blocks_pad && game.kiu.poll_idol_viewer_list_pulse_b() {
+                input.buttons.insert(PadState::B);
+            }
+            if game.is_kiu && !menu_blocks_pad && game.kiu.poll_idol_viewer_list_pulse_a() {
+                input.buttons.insert(PadState::A);
             }
             if game.is_kiu && !menu_blocks_pad && game.kiu.how_to_play.is_some() {
                 if input.buttons.intersects(PadState::START | PadState::B) {

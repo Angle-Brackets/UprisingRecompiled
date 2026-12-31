@@ -1377,7 +1377,15 @@ impl System {
         if interrupt == Some(services::gsp::InterruptId::P3d) {
             self.p3d_submits.push_back((self.cpu.cycles, self.frames));
         }
-        let tags = self.menu_board_tag_snapshot.and_then(|f| f(paddr, size));
+        let held_tags = self
+            .services
+            .gsp
+            .held_tag_snapshots
+            .iter()
+            .position(|(hp, hs, _)| *hp == paddr && *hs == size)
+            .and_then(|idx| self.services.gsp.held_tag_snapshots.remove(idx))
+            .map(|(_, _, tbl)| tbl);
+        let tags = held_tags.or_else(|| self.menu_board_tag_snapshot.and_then(|f| f(paddr, size)));
         self.queue_gx(Gx::List { paddr, size, tags }, interrupt);
     }
 
@@ -1586,6 +1594,7 @@ impl System {
         let mut changed = false;
         if self.active_prompts != prompts {
             self.active_prompts = prompts;
+            Self::sync_builtin_prompt_badges(&self.active_prompts);
             if self.apply_active_prompts_to_shared_font() {
                 changed = true;
             }
@@ -1597,6 +1606,46 @@ impl System {
             }
         }
         changed
+    }
+
+    #[cfg(target_os = "horizon")]
+    fn sync_builtin_prompt_badges(_prompts: &services::shared_font::PromptGlyphSet) {}
+
+    #[cfg(not(target_os = "horizon"))]
+    fn sync_builtin_prompt_badges(prompts: &services::shared_font::PromptGlyphSet) {
+        use services::prompt_glyphs::{render_prompt_glyph_hd, PromptDevice};
+        use zakuro_gpu::pack::{set_builtin_prompt_badges, BuiltinPromptBadge};
+        if prompts.device == PromptDevice::Original3ds {
+            set_builtin_prompt_badges(None);
+            return;
+        }
+        const SZ: usize = 96;
+        let render = |glyph| -> BuiltinPromptBadge {
+            let mut rgba = vec![0u8; SZ * SZ * 4];
+            render_prompt_glyph_hd(glyph, &mut rgba, SZ, 0, 0, SZ, SZ);
+            let alpha = rgba.chunks_exact(4).map(|px| px[3]).collect();
+            BuiltinPromptBadge {
+                width: SZ as u32,
+                height: SZ as u32,
+                alpha,
+            }
+        };
+        let mut map = std::collections::HashMap::with_capacity(14);
+        map.insert("A".to_owned(), render(prompts.a));
+        map.insert("B".to_owned(), render(prompts.b));
+        map.insert("X".to_owned(), render(prompts.x));
+        map.insert("Y".to_owned(), render(prompts.y));
+        map.insert("L".to_owned(), render(prompts.l));
+        map.insert("R".to_owned(), render(prompts.r));
+        map.insert("ZL".to_owned(), render(prompts.zl));
+        map.insert("ZR".to_owned(), render(prompts.zr));
+        map.insert("CirclePad".to_owned(), render(prompts.circle_pad));
+        map.insert("DPad".to_owned(), render(prompts.dpad));
+        map.insert("DPadUp".to_owned(), render(prompts.dpad_up));
+        map.insert("DPadDown".to_owned(), render(prompts.dpad_down));
+        map.insert("DPadLeft".to_owned(), render(prompts.dpad_left));
+        map.insert("DPadRight".to_owned(), render(prompts.dpad_right));
+        set_builtin_prompt_badges(Some(map));
     }
 
     /// Patches the currently mapped `SharedFont` physical memory block (if any)

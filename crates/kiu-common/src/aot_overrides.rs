@@ -462,6 +462,9 @@ struct KiuAddresses {
     fn_menu_font_draw_slot_actor: u32,
     fn_menu_font_draw_block: u32,
     fn_disp_string_draw: u32,
+    // Idol Viewer 1-press Back & dedicated List/Detail pill tab hooks
+    fn_idol_viewer_back: u32,
+    fn_idol_viewer_pad_b: u32,
     // Non-overridden guest helpers & return-address / data constants
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
@@ -610,6 +613,8 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_menu_font_draw_slot_actor: 0x00A3_5C38,
     fn_menu_font_draw_block: 0x00A3_6AF8,
     fn_disp_string_draw: 0x0090_9ACC,
+    fn_idol_viewer_back: 0x0029_97BC,
+    fn_idol_viewer_pad_b: 0x0024_E040,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
     fn_item_get_state: 0x0054_A3A0,
@@ -689,6 +694,8 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_menu_font_draw_slot_actor: 0x00A3_5EBC,
     fn_menu_font_draw_block: 0x00A3_6D7C,
     fn_disp_string_draw: 0x0090_9C64,
+    fn_idol_viewer_back: 0x0029_983C,
+    fn_idol_viewer_pad_b: 0x0024_E044,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
     fn_item_get_state: 0x0054_A470,
@@ -768,6 +775,8 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_menu_font_draw_slot_actor: 0x00A3_5D24,
     fn_menu_font_draw_block: 0x00A3_6BE4,
     fn_disp_string_draw: 0x0090_9944,
+    fn_idol_viewer_back: 0, // JPN ROM unavailable to verify exact offset
+    fn_idol_viewer_pad_b: 0,
     fn_menu_raycast: 0x00A3_8410,
     fn_menu_dispatch_down: 0x00A3_8814,
     fn_item_get_state: 0x0054_A298,
@@ -889,8 +898,21 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 54] {
     ]
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 54] = overrides_for_region::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 54] = overrides_for_region::<Eur>();
+const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 56] {
+    let base = overrides_for_region::<R>();
+    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 56];
+    let mut i = 0;
+    while i < 54 {
+        out[i] = base[i];
+        i += 1;
+    }
+    out[54] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
+    out[55] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
+    out
+}
+
+const USA_OVERRIDES: [(u32, OverrideFn); 56] = overrides_with_extra::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 56] = overrides_with_extra::<Eur>();
 const JPN_OVERRIDES: [(u32, OverrideFn); 54] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
@@ -5909,8 +5931,19 @@ def_override!(fn override_00337fd0<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
 // Region-Independent MenuBoard `(model, node, material)` Command-Buffer Tagging
 // ---------------------------------------------------------------------------
 
+static IDOL_VIEWER_WANT_TOGGLE_LIST: AtomicBool = AtomicBool::new(false);
+
+pub fn request_idol_viewer_toggle_list() {
+    IDOL_VIEWER_WANT_TOGGLE_LIST.store(true, Ordering::Relaxed);
+}
+
+pub fn clear_idol_viewer_toggle_list() {
+    IDOL_VIEWER_WANT_TOGGLE_LIST.store(false, Ordering::Relaxed);
+}
+
 static MENU_BOARD_TAGGING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MENU_BOARD_HOVER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MENU_BOARD_SNAPSHOT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MENU_BOARD_DUMP_ARMED: AtomicBool = AtomicBool::new(false);
 static MENU_BOARD_DUMP_READY: AtomicBool = AtomicBool::new(false);
 static MENU_BOARD_BLOCKED_HOVER: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
@@ -5993,9 +6026,9 @@ struct CommandTagStaging {
     buckets: Vec<BufferBucket>,
     bucket_seq: u64,
     names: std::collections::HashMap<u64, String>,
-    cached: Option<std::sync::Arc<zakuro_gpu::CommandTagTable>>,
+    cached: Option<(u32, u32, std::sync::Arc<zakuro_gpu::CommandTagTable>)>,
     dirty: bool,
-    pending_open_span: Option<PendingOpenSpan>,
+    pending_open_spans: Vec<PendingOpenSpan>,
     text_layer: i32,
     last_text_target: u8,
     pending_body: String,
@@ -6007,6 +6040,8 @@ struct CommandTagStaging {
 }
 
 impl CommandTagStaging {
+    const MAX_OPEN_SPANS: usize = 8;
+
     fn new() -> Self {
         Self {
             buckets: Vec::new(),
@@ -6014,7 +6049,7 @@ impl CommandTagStaging {
             names: std::collections::HashMap::new(),
             cached: None,
             dirty: false,
-            pending_open_span: None,
+            pending_open_spans: Vec::new(),
             text_layer: -1,
             last_text_target: 0xFF,
             pending_body: String::new(),
@@ -6038,7 +6073,7 @@ impl CommandTagStaging {
         self.names.clear();
         self.cached = None;
         self.dirty = false;
-        self.pending_open_span = None;
+        self.pending_open_spans.clear();
         self.text_layer = -1;
         self.clear_pending_text();
     }
@@ -6066,12 +6101,35 @@ impl CommandTagStaging {
         }
     }
 
+    fn push_open_span(&mut self, open: PendingOpenSpan) {
+        self.close_open_span_at(open.start_paddr);
+        if self.pending_open_spans.len() >= Self::MAX_OPEN_SPANS {
+            self.pending_open_spans.remove(0);
+        }
+        self.pending_open_spans.push(open);
+    }
+
     fn close_open_span_at(&mut self, cur_paddr: u32) {
-        let Some(open) = self.pending_open_span.take() else {
+        let Some(pos) = self.pending_open_spans.iter().rposition(|open| {
+            cur_paddr > open.start_paddr && cur_paddr.saturating_sub(open.start_paddr) <= 0x20000
+        }) else {
             return;
         };
-        if cur_paddr > open.start_paddr && cur_paddr.saturating_sub(open.start_paddr) <= 0x20000 {
-            self.record_span_with_dump(open.start_paddr, cur_paddr, open.tag, open.dump_parts);
+        let open = self.pending_open_spans.remove(pos);
+        self.record_span_with_dump(open.start_paddr, cur_paddr, open.tag, open.dump_parts);
+    }
+
+    fn close_open_span_matching(&mut self, start_paddr: u32, end_paddr: u32) {
+        let Some(pos) = self
+            .pending_open_spans
+            .iter()
+            .rposition(|open| open.start_paddr == start_paddr)
+        else {
+            return;
+        };
+        let open = self.pending_open_spans.remove(pos);
+        if end_paddr > open.start_paddr {
+            self.record_span_with_dump(open.start_paddr, end_paddr, open.tag, open.dump_parts);
         }
     }
 
@@ -6081,37 +6139,65 @@ impl CommandTagStaging {
         list_size: u32,
     ) -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
         let list_end = list_paddr.saturating_add(list_size);
-        if list_size > 0
-            && self
-                .pending_open_span
-                .as_ref()
-                .is_some_and(|o| o.start_paddr >= list_paddr && o.start_paddr < list_end)
-        {
-            if let Some(open) = self.pending_open_span.take() {
-                self.record_span_with_dump(open.start_paddr, list_end, open.tag, open.dump_parts);
+        if list_size > 0 {
+            let mut idx = 0;
+            while idx < self.pending_open_spans.len() {
+                let s = self.pending_open_spans[idx].start_paddr;
+                if s >= list_paddr && s < list_end {
+                    let open = self.pending_open_spans.remove(idx);
+                    self.record_span_with_dump(open.start_paddr, list_end, open.tag, open.dump_parts);
+                } else {
+                    idx += 1;
+                }
             }
         }
-        self.snapshot()
+        self.snapshot_scoped(list_paddr, list_size)
     }
 
     fn record_span(&mut self, span: zakuro_gpu::CommandTagSpan) {
         self.bucket_seq = self.bucket_seq.wrapping_add(1);
         let seq = self.bucket_seq;
-        if let Some(b) = self.buckets.iter_mut().find(|b| {
-            span.start_paddr >= b.base_paddr.saturating_sub(0x4000)
+        // Match only at or above `b.base_paddr` so lower-address setup lists never
+        // trigger a spurious rewind wipe on the active main buffer.
+        if let Some(b_idx) = self.buckets.iter().position(|b| {
+            span.start_paddr >= b.base_paddr
                 && span.start_paddr <= b.max_paddr.saturating_add(0x8000)
         }) {
-            let rewound = span.start_paddr < b.last_end;
-            if rewound {
-                // Command buffer rewound to start a new frame: replace only this buffer's spans.
-                b.spans.clear();
-                b.base_paddr = span.start_paddr;
-                b.max_paddr = span.end_paddr;
+            let rewound = span.start_paddr < self.buckets[b_idx].last_end;
+            let mut evict_range: Option<(u32, u32)> = None;
+            {
+                let b = &mut self.buckets[b_idx];
+                if rewound {
+                    // Command buffer rewound to start a new frame: replace this buffer's spans
+                    // and evict any split tail buckets overlapping its previous extent so stale
+                    // spans never shadow fresh draws.
+                    evict_range = Some((b.base_paddr, b.max_paddr.saturating_add(0x20000)));
+                    b.spans.clear();
+                    b.base_paddr = span.start_paddr;
+                    b.max_paddr = span.end_paddr;
+                }
+                b.spans.push(span);
+                b.last_end = span.end_paddr;
+                b.max_paddr = b.max_paddr.max(span.end_paddr);
+                b.last_used_seq = seq;
             }
-            b.spans.push(span);
-            b.last_end = span.end_paddr;
-            b.max_paddr = b.max_paddr.max(span.end_paddr);
-            b.last_used_seq = seq;
+            if let Some((old_lo, old_hi)) = evict_range {
+                let mut i = 0;
+                let mut kept_idx = b_idx;
+                while i < self.buckets.len() {
+                    if i != kept_idx {
+                        let ob = &self.buckets[i];
+                        if ob.base_paddr < old_hi && ob.max_paddr > old_lo {
+                            self.buckets.remove(i);
+                            if i < kept_idx {
+                                kept_idx -= 1;
+                            }
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+            }
         } else {
             if self.buckets.len() >= 8 {
                 if let Some((evict_idx, _)) = self
@@ -6142,27 +6228,47 @@ impl CommandTagStaging {
         h
     }
 
-    fn snapshot(&mut self) -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
+    fn snapshot_scoped(
+        &mut self,
+        list_paddr: u32,
+        list_size: u32,
+    ) -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
         if self.buckets.is_empty() {
             return None;
         }
-        if self.dirty || self.cached.is_none() {
+        if !self.dirty {
+            if let Some((cp, cs, tbl)) = &self.cached {
+                if *cp == list_paddr && *cs == list_size {
+                    return Some(tbl.clone());
+                }
+            }
+        }
+        let list_end = list_paddr.saturating_add(list_size);
+        let mut all_spans = Vec::new();
+        if list_size > 0 {
+            for b in &self.buckets {
+                if b.base_paddr < list_end && b.max_paddr > list_paddr {
+                    all_spans.extend_from_slice(&b.spans);
+                }
+            }
+        }
+        if all_spans.is_empty() {
             let total: usize = self.buckets.iter().map(|b| b.spans.len()).sum();
-            let mut all_spans = Vec::with_capacity(total);
+            all_spans.reserve(total);
             for b in &self.buckets {
                 all_spans.extend_from_slice(&b.spans);
             }
-            if all_spans.is_empty() {
-                return None;
-            }
-            let tbl = std::sync::Arc::new(zakuro_gpu::CommandTagTable::from_spans(
-                all_spans,
-                self.names.clone(),
-            ));
-            self.cached = Some(tbl);
-            self.dirty = false;
         }
-        self.cached.clone()
+        if all_spans.is_empty() {
+            return None;
+        }
+        let tbl = std::sync::Arc::new(zakuro_gpu::CommandTagTable::from_spans(
+            all_spans,
+            self.names.clone(),
+        ));
+        self.cached = Some((list_paddr, list_size, tbl.clone()));
+        self.dirty = false;
+        Some(tbl)
     }
 }
 
@@ -6173,15 +6279,20 @@ fn tag_staging() -> &'static std::sync::Mutex<CommandTagStaging> {
     COMMAND_TAG_STAGING.get_or_init(|| std::sync::Mutex::new(CommandTagStaging::new()))
 }
 
-pub fn set_menu_board_tagging_active(active: bool) {
-    MENU_BOARD_HOVER_ACTIVE.store(active, Ordering::Relaxed);
-    let want = active || MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed);
+pub fn set_menu_board_tagging_state(tagging: bool, hover_active: bool, snapshot_active: bool) {
+    MENU_BOARD_HOVER_ACTIVE.store(hover_active, Ordering::Relaxed);
+    MENU_BOARD_SNAPSHOT_ACTIVE.store(snapshot_active, Ordering::Relaxed);
+    let want = tagging || hover_active || snapshot_active || MENU_BOARD_DUMP_ARMED.load(Ordering::Relaxed);
     let prev = MENU_BOARD_TAGGING_ACTIVE.swap(want, Ordering::Relaxed);
     if prev && !want {
         if let Ok(mut st) = tag_staging().lock() {
             st.clear_all();
         }
     }
+}
+
+pub fn set_menu_board_tagging_active(active: bool) {
+    set_menu_board_tagging_state(active, active, active);
 }
 
 pub fn arm_menu_board_tag_dump() {
@@ -6243,7 +6354,7 @@ pub fn snapshot_frame_command_tags(
     list_paddr: u32,
     list_size: u32,
 ) -> Option<std::sync::Arc<zakuro_gpu::CommandTagTable>> {
-    if !MENU_BOARD_HOVER_ACTIVE.load(Ordering::Relaxed) {
+    if !MENU_BOARD_SNAPSHOT_ACTIVE.load(Ordering::Relaxed) {
         return None;
     }
     let mut st = tag_staging().lock().ok()?;
@@ -6323,6 +6434,59 @@ unsafe fn read_cgfx_dict_entry_name(ctx: &mut Context, dict_addr: u32, idx: u32)
     read_guest_ascii_string(ctx, ent.wrapping_add(0x08).wrapping_add_signed(rel), 64)
 }
 
+// `MenuCollectionViewer::OnBack(r0=self)`:
+// - When the user clicked the dedicated List/Detail pill tab (`IDOL_VIEWER_WANT_TOGGLE_LIST`),
+//   let native `OnBack` run its mode toggle cleanly (switching Detail <-> List).
+// - When the user pressed Back normally (click Return or press B), exit straight back to Vault
+//   on 1 press instead of forcing a 2-step Detail -> List -> Vault exit!
+def_override!(fn override_idol_viewer_back<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let comp = (*aot_ctx).ctx.r[0];
+        let want_toggle = IDOL_VIEWER_WANT_TOGGLE_LIST.swap(false, Ordering::Relaxed);
+        if valid_kiu_ptr(comp) {
+            let mode_addr = comp.wrapping_add(0x16C);
+            let mode = mem_read8(&mut (*aot_ctx).ctx, mode_addr) as i8;
+            if !want_toggle && mode == 1 {
+                // Force exit branch (mode == 2 exits cleanly to Vault in OnBack).
+                mem_write8(&mut (*aot_ctx).ctx, mode_addr, 2);
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_idol_viewer_back);
+    }
+});
+
+// `MenuCollectionViewer::OnPadB(r0=self, r1=event)`:
+// Matches `0x0024E040..0x0024E098`: when B is pressed (`ev & 1 != 0`, `comp+0x156 == 0`)
+// while in Detail (`mode == 1`), redirect directly to `OnBack` exit (`mode = 2`,
+// `comp+0x15E = 2`) unless the user clicked the dedicated List pill tab.
+def_override!(fn override_idol_viewer_pad_b<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let comp = ctx.r[0];
+        let ev = ctx.r[1];
+        if valid_kiu_ptr(comp) && valid_kiu_ptr(ev) {
+            let pressed = (mem_read32(ctx, ev) & 1) != 0;
+            let blocked = mem_read8(ctx, comp.wrapping_add(0x156)) != 0;
+            if pressed && !blocked {
+                let mode_addr = comp.wrapping_add(0x16C);
+                let mode = mem_read8(ctx, mode_addr) as i8;
+                if mode == 1 {
+                    let want_toggle = IDOL_VIEWER_WANT_TOGGLE_LIST.swap(false, Ordering::Relaxed);
+                    if !want_toggle {
+                        mem_write8(ctx, mode_addr, 2);
+                        let st_word_addr = comp.wrapping_add(0x15C);
+                        let st_word = mem_read32(ctx, st_word_addr);
+                        if (st_word >> 16) != 2 {
+                            mem_write32(ctx, st_word_addr, (st_word & 0xFFFF) | (2 << 16));
+                        }
+                    }
+                }
+            }
+        }
+        let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_idol_viewer_pad_b);
+    }
+});
+
 // `nw::gfx::MeshRenderer::Render(r0=renderer, r1=ResMeshData*, r2=Model*)`
 def_override!(fn override_mesh_render<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
@@ -6381,7 +6545,7 @@ def_override!(fn override_mesh_render<R: KiuRegion>(aot_ctx: *mut AotExecContext
                             format!("model={model_name} node={node_name} mat={mat_name}"),
                         )
                     });
-                    st.pending_open_span = Some(PendingOpenSpan {
+                    st.push_open_span(PendingOpenSpan {
                         start_paddr: start,
                         tag: zakuro_gpu::DrawTag {
                             model_hash: mh,
@@ -6399,12 +6563,9 @@ def_override!(fn override_mesh_render<R: KiuRegion>(aot_ctx: *mut AotExecContext
         let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_mesh_render);
         if completed {
             let paddr_end = read_cmd_cursor_paddr::<R>(&mut (*aot_ctx).ctx);
-            if let Ok(mut st) = tag_staging().lock() {
-                let open = st.pending_open_span.take();
-                if let (Some(open), Some(end)) = (open, paddr_end) {
-                    if end > open.start_paddr {
-                        st.record_span_with_dump(open.start_paddr, end, open.tag, open.dump_parts);
-                    }
+            if let (Some(start), Some(end)) = (paddr_start, paddr_end) {
+                if let Ok(mut st) = tag_staging().lock() {
+                    st.close_open_span_matching(start, end);
                 }
             }
         }
@@ -6421,17 +6582,13 @@ def_override!(fn override_menu_font_render_layer<R: KiuRegion>(aot_ctx: *mut Aot
         let layer_id = (*aot_ctx).ctx.r[1] as i32;
         if let Ok(mut st) = tag_staging().lock() {
             st.text_layer = layer_id;
-            st.pending_body.clear();
-            st.pending_anchor.clear();
-            st.pending_msg.clear();
+            st.clear_pending_text();
         }
         let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_font_render_layer);
         if completed {
             if let Ok(mut st) = tag_staging().lock() {
                 st.text_layer = -1;
-                st.pending_body.clear();
-                st.pending_anchor.clear();
-                st.pending_msg.clear();
+                st.clear_pending_text();
             }
         }
     }
@@ -6466,16 +6623,26 @@ def_override!(fn override_menu_font_draw_slot_actor<R: KiuRegion>(aot_ctx: *mut 
     }
 });
 
-// `KIU::MenuFont::DrawBlock(r0=mgr, r1=screen_id, r2=MenuNode*, [sp+4]=msg_key)`
+// `KIU::MenuFont::DrawBlock(r0=mgr, r1=screen_id, r2=MenuNode*, [sp+4]=msg_key, [sp+12]=style_flags)`
 def_override!(fn override_menu_font_draw_block<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
+        // Unconditionally strip KIU's faux-bold bit (0x4) before DrawBlock prints strings twice
+        // shifted by +1 px (which renders as 4 HD texels of double-layered ghosted text on Zakuro).
+        // Preserves shadow (0x1) and outline (0x2).
+        let sp = (*aot_ctx).ctx.r[13];
+        if valid_kiu_ptr(sp) {
+            let flags_addr = sp.wrapping_add(12);
+            let flags = mem_read32(&mut (*aot_ctx).ctx, flags_addr);
+            if (flags & 0x4) != 0 {
+                mem_write32(&mut (*aot_ctx).ctx, flags_addr, flags & !0x4);
+            }
+        }
         if !MENU_BOARD_TAGGING_ACTIVE.load(Ordering::Relaxed) {
             let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_menu_font_draw_block);
             return;
         }
         let ctx = &mut (*aot_ctx).ctx;
         let node = ctx.r[2];
-        let sp = ctx.r[13];
         let anchor_name = if valid_kiu_ptr(node) {
             let sptr = mem_read32(ctx, node);
             read_guest_ascii_string(ctx, sptr, 32)
@@ -6526,7 +6693,7 @@ def_override!(fn override_disp_string_draw<R: KiuRegion>(aot_ctx: *mut AotExecCo
                         format!("body={body} anchor={anchor} msg={msg}"),
                     )
                 });
-                st.pending_open_span = Some(PendingOpenSpan {
+                st.push_open_span(PendingOpenSpan {
                     start_paddr: start,
                     tag: zakuro_gpu::DrawTag {
                         model_hash: mh,
@@ -6548,12 +6715,9 @@ def_override!(fn override_disp_string_draw<R: KiuRegion>(aot_ctx: *mut AotExecCo
         let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_disp_string_draw);
         if completed {
             let paddr_end = read_cmd_cursor_paddr::<R>(&mut (*aot_ctx).ctx);
-            if let Ok(mut st) = tag_staging().lock() {
-                let open = st.pending_open_span.take();
-                if let (Some(open), Some(end)) = (open, paddr_end) {
-                    if end > open.start_paddr {
-                        st.record_span_with_dump(open.start_paddr, end, open.tag, open.dump_parts);
-                    }
+            if let (Some(start), Some(end)) = (paddr_start, paddr_end) {
+                if let Ok(mut st) = tag_staging().lock() {
+                    st.close_open_span_matching(start, end);
                 }
             }
         }
@@ -6773,29 +6937,48 @@ mod tests {
     #[test]
     fn override_tables_stay_in_sync_and_within_aot_slot_limit() {
         let usa = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
-        assert_eq!(usa.len(), KIU_USA_OVERRIDE_ADDRS.len());
+        assert_eq!(usa.len(), 56);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 54);
         assert!(
             usa.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
             zakuro_aot::runtime::MAX_OVERRIDES
         );
+        for (i, &addr) in KIU_USA_OVERRIDE_ADDRS.iter().enumerate() {
+            assert_eq!(usa[i].0, addr);
+        }
+        assert_eq!(usa[54].0, 0x0029_97BC);
+        assert_eq!(usa[55].0, 0x0024_E040);
+        let usa_set: std::collections::BTreeSet<u32> = usa.iter().map(|&(a, _)| a).collect();
+        assert_eq!(usa_set.len(), usa.len(), "duplicate USA override addr");
         for (i, &(addr, _)) in usa.iter().enumerate() {
-            assert_eq!(addr, KIU_USA_OVERRIDE_ADDRS[i]);
+            assert_eq!(addr & 3, 0, "USA override addr {i} not 4-byte aligned");
         }
 
         let eur = overrides_for(KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH);
-        assert_eq!(eur.len(), KIU_EUR_OVERRIDE_ADDRS.len());
+        assert_eq!(eur.len(), 56);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 54);
         assert!(
             eur.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
             zakuro_aot::runtime::MAX_OVERRIDES
         );
+        for (i, &addr) in KIU_EUR_OVERRIDE_ADDRS.iter().enumerate() {
+            assert_eq!(eur[i].0, addr);
+            assert_ne!(eur[i].0, usa[i].0);
+        }
+        assert_eq!(eur[54].0, 0x0029_983C);
+        assert_eq!(eur[55].0, 0x0024_E044);
+        assert_ne!(eur[54].0, usa[54].0);
+        assert_ne!(eur[55].0, usa[55].0);
+        let eur_set: std::collections::BTreeSet<u32> = eur.iter().map(|&(a, _)| a).collect();
+        assert_eq!(eur_set.len(), eur.len(), "duplicate EUR override addr");
         for (i, &(addr, _)) in eur.iter().enumerate() {
-            assert_eq!(addr, KIU_EUR_OVERRIDE_ADDRS[i]);
-            assert_ne!(addr, KIU_USA_OVERRIDE_ADDRS[i]);
+            assert_eq!(addr & 3, 0, "EUR override addr {i} not 4-byte aligned");
         }
 
         let jpn = overrides_for(KIU_JPN_PROGRAM_ID, 0xDEAD_BEEF);
+        assert_eq!(jpn.len(), 54);
         assert_eq!(jpn.len(), KIU_JPN_OVERRIDE_ADDRS.len());
         assert!(
             jpn.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
@@ -7946,7 +8129,7 @@ mod tests {
         let b2 = mk("BufB_Bot", 0x20FF_C000, 0x20FF_C800, &mut st);
         st.record_span(b2);
 
-        let snap = st.snapshot().expect("snapshot has both double buffers");
+        let snap = st.snapshot_scoped(0, 0).expect("snapshot has both double buffers");
         let mut hint = 0;
         assert_eq!(
             snap.lookup_with_hint(0x20F4_7100, &mut hint),
@@ -7968,7 +8151,7 @@ mod tests {
         // Rewind ONLY Buffer A back to 0x20F4_7000: Buffer B and Buffer A_Top must survive!
         let a1_new = mk("BufA_New", 0x20F4_7000, 0x20F4_7200, &mut st);
         st.record_span(a1_new);
-        let snap2 = st.snapshot().expect("snapshot after rewind");
+        let snap2 = st.snapshot_scoped(0, 0).expect("snapshot after rewind");
         assert_eq!(
             snap2.lookup_with_hint(0x20F4_7100, &mut hint),
             zakuro_gpu::TagLookup::InArena(Some(a1_new.tag))
@@ -8006,14 +8189,14 @@ mod tests {
         };
 
         // 1. Open span preempted mid-list -> closed at exact `next_start` by `close_open_span_at`.
-        st.pending_open_span = Some(PendingOpenSpan {
+        st.push_open_span(PendingOpenSpan {
             start_paddr: 0x20FB_2150,
             tag: mk_tag(h_bg),
             dump_parts: None,
         });
         st.close_open_span_at(0x20FB_2C70);
-        assert!(st.pending_open_span.is_none());
-        let snap1 = st.snapshot().expect("mid-list recovered span");
+        assert!(st.pending_open_spans.is_empty());
+        let snap1 = st.snapshot_scoped(0, 0).expect("mid-list recovered span");
         let mut hint = 0;
         assert_eq!(
             snap1.lookup_with_hint(0x20FB_2500, &mut hint),
@@ -8021,14 +8204,14 @@ mod tests {
         );
 
         // 2. Culled 0-byte preempted span is discarded without corrupting adjacent spans.
-        st.pending_open_span = Some(PendingOpenSpan {
+        st.push_open_span(PendingOpenSpan {
             start_paddr: 0x20FB_2C70,
             tag: mk_tag(h_tile),
             dump_parts: None,
         });
-        st.close_open_span_at(0x20FB_2C70);
-        assert!(st.pending_open_span.is_none());
-        let snap2 = st.snapshot().expect("still valid after 0-byte close");
+        st.close_open_span_matching(0x20FB_2C70, 0x20FB_2C70);
+        assert!(st.pending_open_spans.is_empty());
+        let snap2 = st.snapshot_scoped(0, 0).expect("still valid after 0-byte close");
         assert_eq!(
             snap2.lookup_with_hint(0x20FB_2C70, &mut hint),
             zakuro_gpu::TagLookup::OutsideArena
@@ -8036,17 +8219,17 @@ mod tests {
 
         // 3. Open span preempted on last draw of a list is NOT closed by an unrelated small setup list,
         //    and IS closed at `list_paddr + list_size` by its owning list submit.
-        st.pending_open_span = Some(PendingOpenSpan {
+        st.push_open_span(PendingOpenSpan {
             start_paddr: 0x20FB_5000,
             tag: mk_tag(h_last),
             dump_parts: None,
         });
         let _ = st.snapshot_for_list(0x20FA_EE50, 0x230);
-        assert!(st.pending_open_span.is_some());
+        assert!(!st.pending_open_spans.is_empty());
         let snap3 = st
             .snapshot_for_list(0x20FB_2000, 0x4000)
             .expect("list-end recovered span");
-        assert!(st.pending_open_span.is_none());
+        assert!(st.pending_open_spans.is_empty());
         assert_eq!(
             snap3.lookup_with_hint(0x20FB_5800, &mut hint),
             zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_last)))
@@ -8066,13 +8249,87 @@ mod tests {
             end_paddr: 0x20FA_0200,
             tag: mk_tag(h_s2),
         });
-        let snap4 = small.snapshot().expect("small rewind");
+        let snap4 = small.snapshot_scoped(0, 0).expect("small rewind");
         assert_eq!(
             snap4.lookup_with_hint(0x20FA_0100, &mut hint),
             zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_s2)))
         );
         assert_eq!(
             snap4.lookup_with_hint(0x20FA_0300, &mut hint),
+            zakuro_gpu::TagLookup::OutsideArena
+        );
+    }
+
+    #[test]
+    fn command_tag_staging_preemption_setup_buffer_orphan_eviction_and_scoping() {
+        let mk_tag = |h: u64| zakuro_gpu::DrawTag {
+            model_hash: h,
+            node_hash: 0,
+            mat_hash: 0,
+            is_text: false,
+            target_id: 0,
+        };
+        let mut st = CommandTagStaging::new();
+        let h_outer = st.record_name("OuterMesh");
+        let h_inner = st.record_name("InnerMesh");
+        let h_setup = st.record_name("LowerSetup");
+        let h_fresh = st.record_name("FreshMain");
+        let h_tail = st.record_name("OrphanTail");
+        let mut hint = 0usize;
+
+        // 1. Multi-buffer preemption: outer pending open span survives inner open/close.
+        st.push_open_span(PendingOpenSpan {
+            start_paddr: 0x2100_0000,
+            tag: mk_tag(h_outer),
+            dump_parts: None,
+        });
+        st.push_open_span(PendingOpenSpan {
+            start_paddr: 0x2200_0000,
+            tag: mk_tag(h_inner),
+            dump_parts: None,
+        });
+        st.close_open_span_at(0x2200_0400);
+        st.close_open_span_at(0x2100_0800);
+
+        // 2. Lower-address setup buffer must NOT trigger a rewind wipe on the higher main arena.
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x2000_1000,
+            end_paddr: 0x2000_1200,
+            tag: mk_tag(h_setup),
+        });
+        let scoped_main = st.snapshot_scoped(0x2100_0000, 0x1000).expect("main scoped");
+        assert_eq!(
+            scoped_main.lookup_with_hint(0x2100_0200, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_outer)))
+        );
+        // Setup buffer (0x2000_1100) and inner buffer (0x2200_0100) excluded from main snapshot.
+        assert_eq!(
+            scoped_main.lookup_with_hint(0x2000_1100, &mut hint),
+            zakuro_gpu::TagLookup::OutsideArena
+        );
+        assert_eq!(
+            scoped_main.lookup_with_hint(0x2200_0100, &mut hint),
+            zakuro_gpu::TagLookup::OutsideArena
+        );
+
+        // 3. Rewind inside main buffer evicts overlapping orphan tail bucket.
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x2100_9000,
+            end_paddr: 0x2100_9400,
+            tag: mk_tag(h_tail),
+        });
+        st.record_span(zakuro_gpu::CommandTagSpan {
+            start_paddr: 0x2100_0000,
+            end_paddr: 0x2100_0300,
+            tag: mk_tag(h_fresh),
+        });
+        let after_rewind = st.snapshot_scoped(0x2100_0000, 0x10000).expect("after rewind");
+        assert_eq!(
+            after_rewind.lookup_with_hint(0x2100_0100, &mut hint),
+            zakuro_gpu::TagLookup::InArena(Some(mk_tag(h_fresh)))
+        );
+        assert_eq!(
+            after_rewind.lookup_with_hint(0x2100_9100, &mut hint),
             zakuro_gpu::TagLookup::OutsideArena
         );
     }

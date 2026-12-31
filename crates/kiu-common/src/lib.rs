@@ -892,6 +892,100 @@ const KIU_MENU_ACTOR_LIST_PTR: u32 = 0x00D6_3734;
 const KIU_MENU_ACTOR_LIST_GUARD: u32 = 0x00D6_3738;
 const KIU_MENU_ACTOR_LIST_FALLBACK_HEAD: u32 = 0x00F2_5AC8;
 const KIU_MENU_COLLECTION_VISION_KEY: u32 = 0x00D7_5238;
+const KIU_MENU_COLLECTION_VIEWER_KEY: u32 = 0x00D7_44C8;
+const KIU_MENU_ALTER_BUY01_KEY: u32 = 0x00D7_5188;
+/// Synthetic MenuBoard ID for Buy Weapons purchase/equip ceremony (`MenuAlterBuy01` states `6..=8`).
+pub const MENU_BOARD_BUY_WEAPONS_PURCHASE_ID: u8 = 212;
+const MENU_BOARD_GPU_HYSTERESIS_FRAMES: u8 = 4;
+
+/// Maps variant board IDs (e.g. Buy Weapons browse `12` and purchase `212`) to one
+/// screen family so swapping between them never resets ready state or flashes `TopOnly`.
+#[inline]
+pub const fn menu_board_family(menu_id: u8) -> u8 {
+    if menu_id == MENU_BOARD_BUY_WEAPONS_PURCHASE_ID {
+        12
+    } else {
+        menu_id
+    }
+}
+
+fn find_menu_component_by_key(memory: &mut Memory, expected_menu_id: u8, usa_type_key: u32) -> Option<u32> {
+    if read_active_menu_id(memory).is_none_or(|(_, id)| id != expected_menu_id) {
+        return None;
+    }
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let valid_heap = |p: u32| (0x0800_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let scene_mgr = memory.peek32(kiu_bss(KIU_SCENE_MGR_GLOBAL));
+    let flow_ptr = if valid_ptr(scene_mgr) {
+        memory.peek32(scene_mgr + KIU_SCENE_MGR_FLOW_OFFSET)
+    } else {
+        memory.peek32(0x00E6_F98C)
+    };
+    let menu_mgr = if valid_heap(flow_ptr) {
+        memory.peek32(flow_ptr + 0x0C)
+    } else {
+        0
+    };
+    if !valid_heap(menu_mgr) {
+        return None;
+    }
+    if (memory.peek32(kiu_bss(KIU_MENU_ACTOR_LIST_GUARD)) & 1) == 0 {
+        return None;
+    }
+    let cached_head = memory.peek32(kiu_bss(KIU_MENU_ACTOR_LIST_PTR));
+    let head = if valid_ptr(cached_head) {
+        cached_head
+    } else {
+        KIU_MENU_ACTOR_LIST_FALLBACK_HEAD
+    };
+    let comp_key = kiu_bss(usa_type_key);
+    let work_key = kiu_bss(KIU_MENU_WORK_KEY);
+
+    let mut node = memory.peek32(head + 0x04);
+    for _ in 0..64 {
+        if !valid_ptr(node) || node == head {
+            break;
+        }
+        let actor = memory.peek32(node);
+        if valid_heap(actor) {
+            if let Some(comp) = find_actor_component(memory, actor, comp_key) {
+                let owner_ok = memory.peek32(comp + 0x30) == actor;
+                let work_ok = find_actor_component(memory, actor, work_key)
+                    .is_some_and(|w| memory.peek32(w + 0x20) == menu_mgr);
+                if owner_ok && work_ok {
+                    return Some(comp);
+                }
+            }
+        }
+        node = memory.peek32(node + 0x04);
+    }
+    None
+}
+
+/// Reads `MenuCollectionViewer`'s view mode (`[comp + 0x16C]`): `1` = Detail, `2` = List,
+/// `-1` = Exiting to Vault. Returns `None` if MenuID 46 or component is not active.
+pub fn read_guest_idol_viewer_mode(memory: &mut Memory) -> Option<i8> {
+    let comp = find_menu_component_by_key(memory, 46, KIU_MENU_COLLECTION_VIEWER_KEY)?;
+    Some((memory.peek32(comp + 0x16C) & 0xFF) as i8)
+}
+
+/// Reads `MenuAlterBuy01`'s state (`[comp + 0x5A8]`): `3` = Browse, `4` = Sold out,
+/// `5` = `Y` Equipped compare, `6` = Purchase confirm, `7` = Heart deduction + `"Equip?"`,
+/// `8` = Post-purchase cooldown.
+pub fn read_guest_buy_weapons_state(memory: &mut Memory) -> Option<u32> {
+    let comp = find_menu_component_by_key(memory, 12, KIU_MENU_ALTER_BUY01_KEY)?;
+    Some(memory.peek32(comp + 0x5A8))
+}
+
+fn lookup_menu_board_for_memory(memory: &mut Memory) -> Option<Arc<MenuBoardSpec>> {
+    let (_, id) = read_active_menu_id(memory)?;
+    if id == 12 && matches!(read_guest_buy_weapons_state(memory), Some(6..=8)) {
+        if let Some(purchase) = menu_board::lookup_board(MENU_BOARD_BUY_WEAPONS_PURCHASE_ID) {
+            return Some(purchase);
+        }
+    }
+    menu_board::lookup_board(id)
+}
 const KIU_MENU_WORK_KEY: u32 = 0x00D7_681C;
 
 /// Looks up a component pointer by `TypeInfo*` key in a KIU menu actor's RB-tree (`actor + 0x1A4`).
@@ -1955,8 +2049,16 @@ pub struct KiuUiState {
     pub menu_board_collapsed: bool,
     /// Smooth `0.0..=1.0` animation lerp matching `menu_board_collapsed`.
     pub menu_board_collapse_t: f32,
+    /// Last sampled `MenuCollectionViewer` view mode (`1` or `2` — verified live).
+    pub idol_viewer_mode: Option<i8>,
+    /// Remaining frames to pulse virtual `PadState::B` / `PadState::A` for Idol Viewer List/Detail toggle.
+    pub idol_list_pulse_frames: u8,
+    pub idol_list_pulse_a_frames: u8,
+    pub idol_back_pulse_frames: u8,
     menu_board_gen: u64,
     menu_board_last_id: Option<u8>,
+    menu_board_ready_id: Option<u8>,
+    menu_board_gpu_miss_frames: u8,
     /// Snapshot of the save file's UTF-16LE profile name loaded into `OnlineManager+0xCC`
     /// when Together Mode initialized, so clearing the Multiplayer nickname restores it
     /// without touching `00.SAV` on disk.
@@ -1969,8 +2071,151 @@ impl Default for KiuUiState {
     }
 }
 
+/// Registers built-in dynamic CGFX texture patches once per process (live keyboard/gamepad
+/// prompt overlays on baked `L`/`R`/`CirclePad`/`DPad`/`X`/`Y` sprites in Idols & Treasure Hunt,
+/// plus sleek rounded alpha masking on How to Play's square Back button).
+pub fn register_kiu_builtin_texture_patches() {
+    use std::sync::Once;
+    use zakuro_gpu::pack::{
+        register_builtin_texture_patch, BuiltinPromptSlot, BuiltinTexturePatch,
+    };
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        // Idols (460.zrc) `MenColBt_Lang0003` (256x32 Etc1A4) — controls legend icons.
+        register_builtin_texture_patch(
+            0xA83C_AA93_7EC4_29AC,
+            256,
+            32,
+            BuiltinTexturePatch::PromptOverlay {
+                scale: 4,
+                slots: vec![
+                    BuiltinPromptSlot {
+                        rect: [1, 1, 19, 17],
+                        control: "CirclePad",
+                        clear_rgba: [0, 0, 0, 0],
+                        fg_rgba: [228, 234, 224, 255],
+                        outline_rgba: Some([36, 48, 40, 255]),
+                        pad_px: 0,
+                    },
+                    BuiltinPromptSlot {
+                        rect: [81, 0, 99, 17],
+                        control: "DPad",
+                        clear_rgba: [0, 0, 0, 0],
+                        fg_rgba: [228, 234, 224, 255],
+                        outline_rgba: Some([36, 48, 40, 255]),
+                        pad_px: 0,
+                    },
+                    BuiltinPromptSlot {
+                        rect: [146, 0, 162, 15],
+                        control: "X",
+                        clear_rgba: [0, 0, 0, 0],
+                        fg_rgba: [228, 234, 224, 255],
+                        outline_rgba: Some([36, 48, 40, 255]),
+                        pad_px: 0,
+                    },
+                    BuiltinPromptSlot {
+                        rect: [198, 0, 214, 15],
+                        control: "Y",
+                        clear_rgba: [0, 0, 0, 0],
+                        fg_rgba: [228, 234, 224, 255],
+                        outline_rgba: Some([36, 48, 40, 255]),
+                        pad_px: 0,
+                    },
+                ],
+            },
+        );
+        // Idols (460.zrc) `MenColViewerBt0008` (128x128 Etc1A4) — header L/R buttons.
+        register_builtin_texture_patch(
+            0x5FA7_2D68_C937_6912,
+            128,
+            128,
+            BuiltinTexturePatch::PromptOverlay {
+                scale: 4,
+                slots: vec![
+                    BuiltinPromptSlot {
+                        rect: [30, 47, 41, 60],
+                        control: "L",
+                        clear_rgba: [0, 0, 0, 0],
+                        fg_rgba: [240, 244, 238, 255],
+                        outline_rgba: Some([22, 34, 30, 255]),
+                        pad_px: 0,
+                    },
+                    BuiltinPromptSlot {
+                        rect: [42, 47, 53, 60],
+                        control: "R",
+                        clear_rgba: [0, 0, 0, 0],
+                        fg_rgba: [240, 244, 238, 255],
+                        outline_rgba: Some([22, 34, 30, 255]),
+                        pad_px: 0,
+                    },
+                ],
+            },
+        );
+        // Treasure Hunt (130.zrc) board-switcher L/R badges (64x32 La4).
+        register_builtin_texture_patch(
+            0x984F_CF31_CA4F_0CBD,
+            64,
+            32,
+            BuiltinTexturePatch::PromptOverlay {
+                scale: 4,
+                slots: vec![
+                    BuiltinPromptSlot {
+                        rect: [1, 0, 13, 11],
+                        control: "L",
+                        clear_rgba: [0, 0, 0, 0],
+                        fg_rgba: [255, 255, 255, 255],
+                        outline_rgba: Some([0, 0, 0, 255]),
+                        pad_px: 0,
+                    },
+                    BuiltinPromptSlot {
+                        rect: [14, 0, 26, 11],
+                        control: "R",
+                        clear_rgba: [0, 0, 0, 0],
+                        fg_rgba: [255, 255, 255, 255],
+                        outline_rgba: Some([0, 0, 0, 255]),
+                        pad_px: 0,
+                    },
+                ],
+            },
+        );
+        // Buy Weapons (120.zrc Palutena / 121.zrc Viridi) `MenAlterbuyBt0100` (256x64 Rgba4) —
+        // `Y Equipped` tab button badge (1px crimson margin clears bilinear halo; `pad_px: 1`
+        // keeps the live badge at the exact 15x15 native icon footprint).
+        register_builtin_texture_patch(
+            0xB953_B311_1F29_601C,
+            256,
+            64,
+            BuiltinTexturePatch::PromptOverlay {
+                scale: 4,
+                slots: vec![BuiltinPromptSlot {
+                    rect: [2, 15, 19, 32],
+                    control: "Y",
+                    clear_rgba: [187, 68, 51, 255],
+                    fg_rgba: [255, 255, 255, 255],
+                    outline_rgba: Some([18, 10, 8, 255]),
+                    pad_px: 1,
+                }],
+            },
+        );
+        // How to Play (080.zrc) `lm053` atlas (64x128 La4) — round only the solid black Back button
+        // square `[0..38, 59..96]` so the scrollbar thumb & other atlas icons stay untouched.
+        register_builtin_texture_patch(
+            0x3C92_80AD_9A38_BEE4,
+            64,
+            128,
+            BuiltinTexturePatch::RoundedAlphaRectMask {
+                scale: 4,
+                rect: [0, 59, 38, 96],
+                corner_radius_px: 7.5,
+                inset_px: 0.5,
+            },
+        );
+    });
+}
+
 impl KiuUiState {
     pub fn new() -> Self {
+        register_kiu_builtin_texture_patches();
         Self {
             bottom: BottomToggle::new(),
             layout: ScreenLayout::LargeTop,
@@ -2004,8 +2249,14 @@ impl KiuUiState {
             menu_board_modal: false,
             menu_board_collapsed: false,
             menu_board_collapse_t: 0.0,
+            idol_viewer_mode: None,
+            idol_list_pulse_frames: 0,
+            idol_list_pulse_a_frames: 0,
+            idol_back_pulse_frames: 0,
             menu_board_gen: 0,
             menu_board_last_id: None,
+            menu_board_ready_id: None,
+            menu_board_gpu_miss_frames: 0,
             mp_orig_save_name: None,
         }
     }
@@ -2038,6 +2289,147 @@ impl KiuUiState {
         // Hold START for 6 VBlanks out of every 12 (~200ms cadence) to guarantee clean
         // rising-edge detection across KIU's 30 Hz input poll even if pressed during fade-in.
         (rem % 12) >= 6
+    }
+
+    /// Returns `true` when window position `(x, y)` hits the active `MenuBoard`'s
+    /// secondary List/Detail toggle pill (e.g. Idols).
+    pub fn hit_menu_board_list_tab(
+        &self,
+        win_w: u32,
+        win_h: u32,
+        top_width: f32,
+        integer: bool,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if self.layout != ScreenLayout::MenuBoard {
+            return false;
+        }
+        let Some(spec) = self.menu_board.as_deref() else {
+            return false;
+        };
+        menu_board::hit_list_tab(
+            win_w,
+            win_h,
+            top_width,
+            integer,
+            spec,
+            self.menu_board_collapse_t,
+            self.menu_board_modal,
+            x,
+            y,
+        )
+    }
+
+    /// Requests toggling between Detail (`mode == 1`) and List (`mode == 2`) views
+    /// on the Idol Viewer (`MenuID 46`).
+    pub fn request_idol_viewer_list_toggle(&mut self) -> bool {
+        if self.layout != ScreenLayout::MenuBoard
+            || self.menu_board.as_deref().is_none_or(|s| !s.list_tab)
+        {
+            return false;
+        }
+        if self.idol_viewer_mode == Some(2) {
+            self.idol_list_pulse_a_frames = 8;
+            self.idol_list_pulse_frames = 0;
+        } else {
+            aot_overrides::request_idol_viewer_toggle_list();
+            self.idol_list_pulse_frames = 8;
+            self.idol_list_pulse_a_frames = 0;
+        }
+        true
+    }
+
+    /// Returns `true` when window position `(x, y)` hits the Idol Viewer (`MenuID 46`)
+    /// Return button while in Detail view (`mode == 1`).
+    pub fn hit_idol_viewer_detail_back(
+        &self,
+        win_w: u32,
+        win_h: u32,
+        top_width: f32,
+        integer: bool,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        if self.layout != ScreenLayout::MenuBoard
+            || self.menu_board_modal
+            || self.idol_viewer_mode != Some(1)
+        {
+            return false;
+        }
+        let Some(spec) = self.menu_board.as_deref() else {
+            return false;
+        };
+        if spec.menu_id != 46 {
+            return false;
+        }
+        matches!(
+            menu_board::touch_on_menu_board(
+                win_w,
+                win_h,
+                top_width,
+                integer,
+                spec,
+                false,
+                self.menu_board_collapsed,
+                x,
+                y,
+            ),
+            Some((tx, ty)) if tx <= 56 && ty >= 194
+        )
+    }
+
+    /// Requests exiting straight to Vault from Idol Viewer Detail view (`mode == 1`)
+    /// on a single Back click by routing through `OnPadB` instead of native touch's
+    /// direct `ToggleMode` call.
+    pub fn request_idol_viewer_back(&mut self) -> bool {
+        if self.layout != ScreenLayout::MenuBoard
+            || self.menu_board_modal
+            || self.idol_viewer_mode != Some(1)
+            || self.menu_board.as_deref().is_none_or(|s| s.menu_id != 46)
+        {
+            return false;
+        }
+        aot_overrides::clear_idol_viewer_toggle_list();
+        self.idol_list_pulse_frames = 0;
+        self.idol_list_pulse_a_frames = 0;
+        self.idol_back_pulse_frames = 8;
+        true
+    }
+
+    /// Advances the Idol Viewer Detail -> List (`PadState::B`) pulse generator by one frame.
+    pub fn poll_idol_viewer_list_pulse_b(&mut self) -> bool {
+        if self.menu_board.as_deref().is_none_or(|s| !s.list_tab) {
+            self.idol_list_pulse_frames = 0;
+            self.idol_back_pulse_frames = 0;
+            return false;
+        }
+        if self.idol_back_pulse_frames > 0 {
+            if self.idol_viewer_mode != Some(1) {
+                self.idol_back_pulse_frames = 0;
+            } else {
+                self.idol_back_pulse_frames -= 1;
+                return self.idol_back_pulse_frames >= 2;
+            }
+        }
+        if self.idol_list_pulse_frames == 0 {
+            return false;
+        }
+        self.idol_list_pulse_frames -= 1;
+        self.idol_list_pulse_frames >= 2
+    }
+
+    /// Advances the Idol Viewer List -> Detail (`PadState::A`) pulse generator by one frame.
+    pub fn poll_idol_viewer_list_pulse_a(&mut self) -> bool {
+        if self.menu_board.as_deref().is_none_or(|s| !s.list_tab) {
+            self.idol_list_pulse_a_frames = 0;
+            return false;
+        }
+        if self.idol_list_pulse_a_frames == 0 {
+            return false;
+        }
+        self.idol_list_pulse_a_frames -= 1;
+        self.idol_list_pulse_a_frames >= 2
     }
 
     /// Toggles visibility of the composited pause bottom screen while paused,
@@ -2155,6 +2547,10 @@ impl KiuUiState {
         self.menu_board_collapsed = false;
         self.menu_board_collapse_t = 0.0;
         self.menu_board_last_id = None;
+        self.idol_viewer_mode = None;
+        self.idol_list_pulse_frames = 0;
+        self.idol_list_pulse_a_frames = 0;
+        self.idol_back_pulse_frames = 0;
         aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
         aot_overrides::set_menu_board_tagging_active(false);
         self.mp_orig_save_name = None;
@@ -2316,12 +2712,20 @@ impl KiuUiState {
             && how_to_play.is_none()
             && !self.bottom.menu_override
         {
-            read_active_menu_id(memory).and_then(|(_, id)| menu_board::lookup_board(id))
+            lookup_menu_board_for_memory(memory)
         } else {
             None
         };
         let on_menu_board_pre = menu_board_spec.is_some();
-        aot_overrides::set_menu_board_tagging_active(on_menu_board_pre);
+        let guest_flow_pre = read_guest_flow_kind(memory);
+        let keep_tagging = !in_battle && !on_pause && !on_title_pre && how_to_play.is_none();
+        let snapshot_active = on_menu_board_pre
+            || (keep_tagging && matches!(guest_flow_pre, Some(GuestFlowKind::Transition)));
+        aot_overrides::set_menu_board_tagging_state(
+            keep_tagging,
+            on_menu_board_pre,
+            snapshot_active,
+        );
         let board_id_now = menu_board_spec.as_ref().map(|b| b.menu_id);
         let board_gen_now = menu_board::registry_generation();
         if board_id_now != self.menu_board_last_id || board_gen_now != self.menu_board_gen {
@@ -2568,14 +2972,33 @@ impl KiuUiState {
             && !on_auth_bespoke_post
             && how_to_play_post.is_none()
         {
-            read_active_menu_id(memory).and_then(|(_, id)| menu_board::lookup_board(id))
+            lookup_menu_board_for_memory(memory)
         } else {
             None
         };
         let gpu_mb_id = gpu_flags.on_menu_board_gpu_id.load(Ordering::Acquire);
-        let menu_board_ready = menu_board_post
-            .as_ref()
-            .is_some_and(|s| gpu_mb_id == s.menu_id);
+        let menu_board_ready = if let Some(s) = &menu_board_post {
+            let fam = menu_board_family(s.menu_id);
+            if gpu_mb_id != 0 && menu_board_family(gpu_mb_id) == fam {
+                self.menu_board_ready_id = Some(fam);
+                self.menu_board_gpu_miss_frames = 0;
+                true
+            } else if gpu_mb_id == 0
+                && self.menu_board_ready_id == Some(fam)
+                && self.menu_board_gpu_miss_frames < MENU_BOARD_GPU_HYSTERESIS_FRAMES
+            {
+                self.menu_board_gpu_miss_frames += 1;
+                true
+            } else {
+                self.menu_board_ready_id = None;
+                self.menu_board_gpu_miss_frames = 0;
+                false
+            }
+        } else {
+            self.menu_board_ready_id = None;
+            self.menu_board_gpu_miss_frames = 0;
+            false
+        };
         let bottom_blank = gpu_flags.bottom_blank.load(Ordering::Relaxed);
 
         let gpu_rendered_valid = gpu_flags.together_rendered_valid.load(Ordering::Acquire);
@@ -2874,6 +3297,20 @@ impl KiuUiState {
         {
             let modal = gpu_flags.on_menu_board_modal_gpu.load(Ordering::Relaxed);
             self.menu_board_modal = modal;
+            self.idol_viewer_mode = if spec.menu_id == 46 {
+                read_guest_idol_viewer_mode(memory)
+            } else {
+                None
+            };
+            let list_tab_mode = if spec.list_tab && !modal && self.menu_board_collapse_t < 0.05 {
+                if self.idol_viewer_mode == Some(2) {
+                    -1.0
+                } else {
+                    1.0
+                }
+            } else {
+                0.0
+            };
             let params = MenuBoardPresentParams {
                 bot_rect: spec.bot_rect,
                 chroma_mode: spec.chroma_key.shader_code(),
@@ -2885,6 +3322,7 @@ impl KiuUiState {
                 },
                 tab_dir: if self.menu_board_collapse_t >= 0.5 { -1.0 } else { 1.0 },
                 ar_text_lift: spec.ar_text_lift,
+                list_tab_mode,
             };
             self.menu_board = Some(spec);
             Some(params)
@@ -2893,6 +3331,10 @@ impl KiuUiState {
             self.menu_board_modal = false;
             self.menu_board_collapsed = false;
             self.menu_board_collapse_t = 0.0;
+            self.idol_viewer_mode = None;
+            self.idol_list_pulse_frames = 0;
+            self.idol_list_pulse_a_frames = 0;
+            self.idol_back_pulse_frames = 0;
             None
         };
 
@@ -4981,6 +5423,135 @@ mod tests {
         assert!(pre_movie.menu_board_spec.is_none());
         let post_movie = ui.post_frame(&flags, &mut mem, pre_movie, false, true);
         assert_eq!(post_movie.layout, ScreenLayout::TopOnly);
+
+        aot_overrides::set_menu_board_tagging_active(false);
+        aot_overrides::set_menu_board_blocked_hover_bodies(&[]);
+    }
+
+    #[test]
+    fn idol_viewer_mode_buy_state_hysteresis_family_and_one_click_back() {
+        use zakuro_core::memory::{MemoryRegion, MemoryState, Permission};
+
+        let mut mem = Memory::new(false, 64 * 1024 * 1024);
+        let map_rw = |m: &mut Memory, vaddr: u32, size: u32| {
+            let p = m.phys.allocate(MemoryRegion::Base, size).unwrap();
+            m.map(vaddr, p.addr, size, Permission::READ | Permission::WRITE, MemoryState::Private);
+        };
+        map_rw(&mut mem, 0x00D6_3000, 0x1000);
+        map_rw(&mut mem, 0x0820_0000, 0x1000); // flow
+        map_rw(&mut mem, 0x0821_0000, 0x1000); // menu_mgr
+        map_rw(&mut mem, 0x0822_0000, 0x1000); // scene_obj
+        map_rw(&mut mem, 0x0823_0000, 0x1000); // list_node
+        map_rw(&mut mem, 0x0824_0000, 0x1000); // actor
+        map_rw(&mut mem, 0x0825_0000, 0x1000); // rb_comp
+        map_rw(&mut mem, 0x0826_0000, 0x1000); // rb_work
+        map_rw(&mut mem, 0x0827_0000, 0x1000); // comp
+        map_rw(&mut mem, 0x0828_0000, 0x1000); // work
+        map_rw(&mut mem, 0x0829_0000, 0x1000); // list_head
+
+        let scene_obj = 0x0822_0000u32;
+        let flow = 0x0820_0000u32;
+        let menu_mgr = 0x0821_0000u32;
+        let list_head = 0x0829_0000u32;
+        let list_node = 0x0823_0000u32;
+        let actor = 0x0824_0000u32;
+        let rb_comp = 0x0825_0000u32;
+        let rb_work = 0x0826_0000u32;
+        let comp = 0x0827_0000u32;
+        let work = 0x0828_0000u32;
+
+        mem.write_bytes(kiu_bss(KIU_SCENE_MGR_GLOBAL), &scene_obj.to_le_bytes());
+        mem.write_bytes(scene_obj + KIU_SCENE_MGR_FLOW_OFFSET, &flow.to_le_bytes());
+        mem.write_bytes(flow + 0x0C, &menu_mgr.to_le_bytes());
+        mem.write_bytes(kiu_bss(KIU_MENU_ACTOR_LIST_GUARD), &1u32.to_le_bytes());
+        mem.write_bytes(kiu_bss(KIU_MENU_ACTOR_LIST_PTR), &list_head.to_le_bytes());
+        mem.write_bytes(list_head + 0x04, &list_node.to_le_bytes());
+        mem.write_bytes(list_node + 0x00, &actor.to_le_bytes());
+        mem.write_bytes(list_node + 0x04, &list_head.to_le_bytes());
+        // Two-node RB-tree rooted at rb_comp (comp_key < work_key).
+        mem.write_bytes(actor + 0x1AC, &rb_comp.to_le_bytes());
+        mem.write_bytes(rb_comp + 0x00, &comp.to_le_bytes());
+        mem.write_bytes(rb_comp + 0x0C, &rb_work.to_le_bytes());
+        mem.write_bytes(rb_comp + 0x10, &1u32.to_le_bytes());
+        mem.write_bytes(rb_work + 0x00, &work.to_le_bytes());
+        mem.write_bytes(rb_work + 0x10, &1u32.to_le_bytes());
+        mem.write_bytes(rb_work + 0x14, &KIU_MENU_WORK_KEY.to_le_bytes());
+        mem.write_bytes(comp + 0x30, &actor.to_le_bytes());
+        mem.write_bytes(work + 0x20, &menu_mgr.to_le_bytes());
+
+        // Inactive initially.
+        assert_eq!(read_guest_idol_viewer_mode(&mut mem), None);
+        assert_eq!(read_guest_buy_weapons_state(&mut mem), None);
+
+        // MenuID 46 -> read_guest_idol_viewer_mode returns 1 (Detail), 2 (List), -1 (Exiting).
+        mem.write_bytes(menu_mgr + 0x72C, &46u32.to_le_bytes());
+        mem.write_bytes(rb_comp + 0x14, &KIU_MENU_COLLECTION_VIEWER_KEY.to_le_bytes());
+        mem.write_bytes(comp + 0x16C, &[1u8, 0, 0, 0]);
+        assert_eq!(read_guest_idol_viewer_mode(&mut mem), Some(1));
+        mem.write_bytes(comp + 0x16C, &[2u8, 0, 0, 0]);
+        assert_eq!(read_guest_idol_viewer_mode(&mut mem), Some(2));
+        mem.write_bytes(comp + 0x16C, &[0xFFu8, 0, 0, 0]);
+        assert_eq!(read_guest_idol_viewer_mode(&mut mem), Some(-1));
+
+        // Hysteresis + 1-click Back pulse on MenuID 46.
+        let flags = Flags::default();
+        flags.on_menu_board_gpu_id.store(46, Ordering::Release);
+        let mut ui = KiuUiState::new();
+        mem.write_bytes(comp + 0x16C, &[1u8, 0, 0, 0]);
+        let pre = ui.pre_frame(&flags, &mut mem, 0, false);
+        let post = ui.post_frame(&flags, &mut mem, pre, false, true);
+        assert_eq!(post.layout, ScreenLayout::MenuBoard);
+        assert_eq!(ui.idol_viewer_mode, Some(1));
+
+        // Transient GPU miss (<= MENU_BOARD_GPU_HYSTERESIS_FRAMES) keeps MenuBoard without flashing,
+        // then drops to TopOnly once the miss counter exceeds hysteresis.
+        flags.on_menu_board_gpu_id.store(0, Ordering::Release);
+        for _ in 0..MENU_BOARD_GPU_HYSTERESIS_FRAMES {
+            let p = ui.pre_frame(&flags, &mut mem, 0, false);
+            let q = ui.post_frame(&flags, &mut mem, p, false, true);
+            assert_eq!(q.layout, ScreenLayout::MenuBoard);
+        }
+        let p_drop = ui.pre_frame(&flags, &mut mem, 0, false);
+        let q_drop = ui.post_frame(&flags, &mut mem, p_drop, false, true);
+        assert_eq!(q_drop.layout, ScreenLayout::TopOnly);
+
+        // Re-settle on Idols Detail (mode == 1) and verify hit_idol_viewer_detail_back + pulse.
+        flags.on_menu_board_gpu_id.store(46, Ordering::Release);
+        let pre_ok = ui.pre_frame(&flags, &mut mem, 0, false);
+        let _ = ui.post_frame(&flags, &mut mem, pre_ok, false, true);
+        assert!(ui.hit_idol_viewer_detail_back(1280, 720, FUSE_DECK_WIDTH, false, 84.0, 663.0));
+        assert!(!ui.hit_idol_viewer_detail_back(1280, 720, FUSE_DECK_WIDTH, false, 960.0, 340.0));
+        assert!(ui.request_idol_viewer_back());
+        assert!(ui.poll_idol_viewer_list_pulse_b());
+        // As soon as mode leaves Detail (1 -> 2), the back pulse clears immediately.
+        ui.idol_viewer_mode = Some(2);
+        assert!(!ui.poll_idol_viewer_list_pulse_b());
+        assert_eq!(ui.idol_back_pulse_frames, 0);
+        assert!(!ui.hit_idol_viewer_detail_back(1280, 720, FUSE_DECK_WIDTH, false, 84.0, 663.0));
+        assert!(!ui.request_idol_viewer_back());
+
+        // MenuID 12 <-> 212 seamless family transition (no TopOnly flash!).
+        assert_eq!(menu_board_family(12), menu_board_family(MENU_BOARD_BUY_WEAPONS_PURCHASE_ID));
+        mem.write_bytes(menu_mgr + 0x72C, &12u32.to_le_bytes());
+        mem.write_bytes(rb_comp + 0x14, &KIU_MENU_ALTER_BUY01_KEY.to_le_bytes());
+        mem.write_bytes(comp + 0x5A8, &3u32.to_le_bytes());
+        assert_eq!(read_guest_buy_weapons_state(&mut mem), Some(3));
+        flags.on_menu_board_gpu_id.store(12, Ordering::Release);
+        let pre12 = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert_eq!(pre12.menu_board_spec.as_ref().map(|s| s.menu_id), Some(12));
+        let post12 = ui.post_frame(&flags, &mut mem, pre12, false, true);
+        assert_eq!(post12.layout, ScreenLayout::MenuBoard);
+
+        mem.write_bytes(comp + 0x5A8, &6u32.to_le_bytes());
+        assert_eq!(read_guest_buy_weapons_state(&mut mem), Some(6));
+        flags.on_menu_board_gpu_id.store(12, Ordering::Release);
+        let pre212 = ui.pre_frame(&flags, &mut mem, 0, false);
+        assert_eq!(
+            pre212.menu_board_spec.as_ref().map(|s| s.menu_id),
+            Some(MENU_BOARD_BUY_WEAPONS_PURCHASE_ID)
+        );
+        let post212 = ui.post_frame(&flags, &mut mem, pre212, false, true);
+        assert_eq!(post212.layout, ScreenLayout::MenuBoard);
 
         aot_overrides::set_menu_board_tagging_active(false);
         aot_overrides::set_menu_board_blocked_hover_bodies(&[]);

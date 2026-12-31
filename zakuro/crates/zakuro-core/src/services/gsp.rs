@@ -67,6 +67,10 @@ pub struct GspState {
     pub waiting: [Option<(u32, u32)>; 2],
     /// the ring waits for the next refresh, see outdrawn.
     pub held: bool,
+    /// Snapshots of `CommandTagTable` taken eagerly when `outdrawn` holds the
+    /// command ring so guest buffer rewinds before `release_held` cannot overwrite tags.
+    #[serde(skip)]
+    pub held_tag_snapshots: std::collections::VecDeque<(u32, u32, std::sync::Arc<zakuro_gpu::CommandTagTable>)>,
 }
 
 /// command ids, straight from 3dbrew's GSP::GPU table.
@@ -208,6 +212,8 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
         TRIGGER_CMD_REQ_QUEUE => {
             if !outdrawn(system) {
                 process_command_queue(system);
+            } else {
+                snapshot_held_ring_tags(system);
             }
             buffer.reply(&mut system.memory, id, &[]);
             true
@@ -405,6 +411,40 @@ pub fn refresh_framebuffers(system: &mut System) {
 pub fn release_held(system: &mut System) {
     if std::mem::take(&mut system.services.gsp.held) {
         process_command_queue(system);
+    }
+}
+
+/// Eagerly snapshots `CommandTagTable`s for any unconsumed `ProcessCommandList`
+/// entries waiting in the guest GX ring when `outdrawn` defers execution.
+fn snapshot_held_ring_tags(system: &mut System) {
+    let Some(snapshot_fn) = system.menu_board_tag_snapshot else {
+        return;
+    };
+    let base = system.services.gsp.shared_memory_address;
+    if base == 0 {
+        return;
+    }
+    let ring = base + COMMAND_BUFFER_BASE
+        + system.services.gsp.thread_index * COMMAND_BUFFER_STRIDE;
+    let control = system.memory.read32(ring);
+    let start_index = control & 0xFF;
+    let count = ((control >> 8) & 0xFF).min(15);
+    for i in 0..count {
+        let entry = ring + 0x20 + ((start_index + i) % 15) * 0x20;
+        let header = system.memory.read32(entry);
+        if (header & 0xFF) != 0x01 {
+            continue;
+        }
+        let raw_addr = system.memory.read32(entry + 4) & !7;
+        let address = virtual_to_physical(system, raw_addr);
+        let size = system.memory.read32(entry + 8) & !3;
+        if let Some(tbl) = snapshot_fn(address, size) {
+            let held = &mut system.services.gsp.held_tag_snapshots;
+            if held.len() >= 16 {
+                held.pop_front();
+            }
+            held.push_back((address, size, tbl));
+        }
     }
 }
 

@@ -733,19 +733,24 @@ impl Gpu {
             self.resources.portraits.idol_toss_curtain_seen = false;
             self.resources.portraits.idol_toss_new_bar_glyphs.clear();
             let prev_mb_id = self.flags.on_menu_board_gpu_id.load(Relaxed);
-            let mb_rendered_id = self
-                .resources
-                .portraits
-                .menu_board
-                .as_ref()
-                .filter(|s| {
-                    self.resources.portraits.menu_board_bot_painted
-                        && (self.resources.portraits.menu_board_bot_tagged_seen || prev_mb_id == s.menu_id)
-                })
-                .map_or(0, |s| s.menu_id);
-            self.flags.on_menu_board_gpu_id.store(mb_rendered_id, Release);
-            let mb_modal_now = mb_rendered_id != 0 && self.resources.portraits.menu_board_modal_seen;
-            self.flags.on_menu_board_modal_gpu.store(mb_modal_now, Relaxed);
+            if !self.skip_frame
+                && [self.framebuffers[1].address_a_left, self.framebuffers[1].address_b_left]
+                    .contains(&output_paddr)
+            {
+                let mb_rendered_id = self
+                    .resources
+                    .portraits
+                    .menu_board
+                    .as_ref()
+                    .filter(|s| {
+                        self.resources.portraits.menu_board_bot_painted
+                            && (self.resources.portraits.menu_board_bot_tagged_seen || prev_mb_id == s.menu_id)
+                    })
+                    .map_or(0, |s| s.menu_id);
+                self.flags.on_menu_board_gpu_id.store(mb_rendered_id, Release);
+                let mb_modal_now = mb_rendered_id != 0 && self.resources.portraits.menu_board_modal_seen;
+                self.flags.on_menu_board_modal_gpu.store(mb_modal_now, Relaxed);
+            }
             self.resources.portraits.menu_board_bot_painted = false;
             self.resources.portraits.menu_board_bot_tagged_seen = false;
             self.resources.portraits.menu_board_modal_seen = false;
@@ -1658,7 +1663,9 @@ impl Gpu {
 
             if let Some(tbl) = tags {
                 let cmd_paddr = cur_buf_paddr.wrapping_add((cmd_word_idx * 4) as u32);
-                if let TagLookup::InArena(tag) = tbl.lookup_with_hint(cmd_paddr, &mut tag_hint) {
+                if let TagLookup::InArena(tag) =
+                    tbl.lookup_in_list(cmd_paddr, paddr, paddr.saturating_add(size), &mut tag_hint)
+                {
                     self.resources.portraits.active_draw_tag = tag;
                 }
             }
@@ -1688,11 +1695,12 @@ impl Gpu {
                 index = 0;
             }
         }
+        // Flush any deferred immediate draw before tearing down the command list's tag state
+        // so the last draw in the list keeps its exact DrawTag.
+        self.flush_immediate(memory);
         self.resources.portraits.active_draw_tag = None;
         self.resources.portraits.active_tag_table = prev_tag_table;
         self.resources.words = words;
-
-        self.flush_immediate(memory);
         // what reads the draws (transfers, fills, syncs, the frame's end)
         // finishes them itself; ZAKURO_LIST_FLUSH=1 does at each list's end too
         static LIST_FLUSH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

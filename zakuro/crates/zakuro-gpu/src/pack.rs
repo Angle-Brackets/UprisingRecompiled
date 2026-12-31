@@ -932,8 +932,112 @@ fn build_picture(width: u32, height: u32, mut texels: Vec<u8>, kept: u32) -> Pic
     Picture { width: top.width, height: top.height, texels, levels }
 }
 
+/// Pre-rendered alpha-only HD badge bitmap supplied by the frontend (`zakuro-core`
+/// via `prompt_glyphs::render_prompt_glyph_hd`) for built-in dynamic UI textures.
+#[derive(Debug, Clone)]
+pub struct BuiltinPromptBadge {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+/// One rectangular prompt-icon replacement slot inside a built-in CGFX UI texture.
+#[derive(Debug, Clone)]
+pub struct BuiltinPromptSlot {
+    /// Native texture pixel rectangle `[x0, y0, x1, y1]` (matching decoded `texels` row order).
+    pub rect: [u32; 4],
+    /// Canonical control name (`"A"`, `"B"`, `"X"`, `"Y"`, `"L"`, `"R"`, `"ZL"`, `"ZR"`,
+    /// `"CirclePad"`, `"DPad"`, `"DPadUp"`, `"DPadDown"`, `"DPadLeft"`, `"DPadRight"`).
+    pub control: &'static str,
+    /// RGBA fill written into `rect` before compositing the badge (`[0,0,0,0]` clears to transparent).
+    pub clear_rgba: [u8; 4],
+    /// Foreground RGBA tint of the SDF prompt badge.
+    pub fg_rgba: [u8; 4],
+    /// Optional 1-pixel dilated outline/shadow RGBA behind the badge for crisp contrast.
+    pub outline_rgba: Option<[u8; 4]>,
+    /// Extra inset padding in native texels.
+    pub pad_px: u32,
+}
+
+/// Declarative in-memory patch applied to a built-in game texture matched by `Hashing::Bytes`.
+#[derive(Debug, Clone)]
+pub enum BuiltinTexturePatch {
+    /// Replaces baked 3DS button icons inside `slots` with live host prompt SDF badges.
+    /// Inactive (`None` -> original texture kept verbatim) when `Original3ds` prompts are active.
+    PromptOverlay {
+        scale: u32,
+        slots: Vec<BuiltinPromptSlot>,
+    },
+    /// Upscales the texture and multiplies alpha by a smooth anti-aliased rounded-rectangle mask
+    /// (used to strip opaque sharp black square borders like standalone Back icons).
+    RoundedAlphaMask {
+        scale: u32,
+        corner_radius_px: f32,
+        inset_px: f32,
+    },
+    /// Like [`RoundedAlphaMask`], but scoped strictly to native sub-rectangle `rect = [x0, y0, x1, y1]`
+    /// inside a shared sprite atlas so neighboring UI elements (e.g. scrollbars) remain untouched.
+    RoundedAlphaRectMask {
+        scale: u32,
+        rect: [u32; 4],
+        corner_radius_px: f32,
+        inset_px: f32,
+    },
+}
+
+struct BuiltinPatchRegistry {
+    by_hash: HashMap<u64, BuiltinTexturePatch>,
+    dims: HashSet<(u32, u32)>,
+}
+
 static BUILTIN_REPLACEMENTS: OnceLock<Mutex<HashMap<u64, Arc<Material>>>> = OnceLock::new();
 static DYNAMIC_BUILTIN_SLOTS: OnceLock<Mutex<HashMap<u32, u64>>> = OnceLock::new();
+static BUILTIN_PATCHES: OnceLock<Mutex<BuiltinPatchRegistry>> = OnceLock::new();
+static BUILTIN_PROMPT_BADGES: OnceLock<RwLock<Option<HashMap<String, Arc<BuiltinPromptBadge>>>>> =
+    OnceLock::new();
+static BUILTIN_DYNAMIC_GEN: AtomicU64 = AtomicU64::new(1);
+static BUILTIN_PATCH_CACHE: OnceLock<Mutex<HashMap<(u64, u64), Arc<Material>>>> = OnceLock::new();
+
+/// Registers a built-in in-memory patch for the texture identified by its `(width, height)`
+/// and `Hashing::Bytes` hash. Keeping `dims` lets `find_builtin_patched` skip `CityHash64`
+/// for every unrelated texture size.
+pub fn register_builtin_texture_patch(hash: u64, width: u32, height: u32, patch: BuiltinTexturePatch) {
+    let reg = BUILTIN_PATCHES.get_or_init(|| {
+        Mutex::new(BuiltinPatchRegistry {
+            by_hash: HashMap::new(),
+            dims: HashSet::new(),
+        })
+    });
+    {
+        let mut guard = reg.lock().unwrap_or_else(|p| p.into_inner());
+        guard.by_hash.insert(hash, patch);
+        guard.dims.insert((width, height));
+    }
+    if let Some(cache) = BUILTIN_PATCH_CACHE.get() {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+    BUILTIN_DYNAMIC_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Updates the active pre-rendered HD SDF prompt badges (`None` restores `Original3ds` icons).
+pub fn set_builtin_prompt_badges(badges: Option<HashMap<String, BuiltinPromptBadge>>) {
+    let lock = BUILTIN_PROMPT_BADGES.get_or_init(|| RwLock::new(None));
+    let next = badges.map(|m| m.into_iter().map(|(k, v)| (k, Arc::new(v))).collect());
+    {
+        let mut guard = lock.write().unwrap_or_else(|p| p.into_inner());
+        *guard = next;
+    }
+    if let Some(cache) = BUILTIN_PATCH_CACHE.get() {
+        cache.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+    BUILTIN_DYNAMIC_GEN.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Monotonic generation counter bumped whenever built-in texture patches or prompt badges change.
+#[inline]
+pub fn builtin_dynamic_generation() -> u64 {
+    BUILTIN_DYNAMIC_GEN.load(Ordering::Acquire)
+}
 
 /// Registers a lazy in-memory HD replacement texture keyed by its `Hashing::Bytes` hash
 /// (used for 4× native-vector shared-font sheets). User texture packs still take priority.
@@ -1373,6 +1477,297 @@ pub(crate) fn find_builtin(
     let map = BUILTIN_REPLACEMENTS.get()?;
     let h = hash(Hashing::Bytes, data, format, width, height, rows)?;
     map.lock().unwrap_or_else(|p| p.into_inner()).get(&h).cloned()
+}
+
+fn upscale_bilinear_rgba(texels: &[[u8; 4]], width: u32, height: u32, scale: u32) -> Vec<u8> {
+    let s = scale.max(1);
+    let out_w = width * s;
+    let out_h = height * s;
+    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+    let wm1 = width.saturating_sub(1) as f32;
+    let hm1 = height.saturating_sub(1) as f32;
+    for oy in 0..out_h {
+        let sy = ((oy as f32 + 0.5) / s as f32 - 0.5).clamp(0.0, hm1);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(height.saturating_sub(1));
+        let fy = sy - y0 as f32;
+        for ox in 0..out_w {
+            let sx = ((ox as f32 + 0.5) / s as f32 - 0.5).clamp(0.0, wm1);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(width.saturating_sub(1));
+            let fx = sx - x0 as f32;
+            let p00 = texels[(y0 * width + x0) as usize];
+            let p10 = texels[(y0 * width + x1) as usize];
+            let p01 = texels[(y1 * width + x0) as usize];
+            let p11 = texels[(y1 * width + x1) as usize];
+            let a00 = p00[3] as f32;
+            let a10 = p10[3] as f32;
+            let a01 = p01[3] as f32;
+            let a11 = p11[3] as f32;
+            let w00 = (1.0 - fx) * (1.0 - fy);
+            let w10 = fx * (1.0 - fy);
+            let w01 = (1.0 - fx) * fy;
+            let w11 = fx * fy;
+            let out_a = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+            let idx = ((oy * out_w + ox) * 4) as usize;
+            if out_a > 0.5 {
+                for c in 0..3 {
+                    let premul = p00[c] as f32 * a00 * w00
+                        + p10[c] as f32 * a10 * w10
+                        + p01[c] as f32 * a01 * w01
+                        + p11[c] as f32 * a11 * w11;
+                    out[idx + c] = (premul / out_a).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            out[idx + 3] = out_a.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    out
+}
+
+fn sample_badge_alpha(badge: &BuiltinPromptBadge, u: f32, v: f32) -> f32 {
+    if badge.width == 0 || badge.height == 0 || u < 0.0 || u > 1.0 || v < 0.0 || v > 1.0 {
+        return 0.0;
+    }
+    let sx = (u * badge.width as f32 - 0.5).clamp(0.0, (badge.width - 1) as f32);
+    let sy = (v * badge.height as f32 - 0.5).clamp(0.0, (badge.height - 1) as f32);
+    let x0 = sx.floor() as u32;
+    let y0 = sy.floor() as u32;
+    let x1 = (x0 + 1).min(badge.width - 1);
+    let y1 = (y0 + 1).min(badge.height - 1);
+    let fx = sx - x0 as f32;
+    let fy = sy - y0 as f32;
+    let a = |x: u32, y: u32| badge.alpha[(y * badge.width + x) as usize] as f32 / 255.0;
+    let top = a(x0, y0) * (1.0 - fx) + a(x1, y0) * fx;
+    let bot = a(x0, y1) * (1.0 - fx) + a(x1, y1) * fx;
+    top * (1.0 - fy) + bot * fy
+}
+
+fn blend_rgba_over(dst: &mut [u8], idx: usize, src: [u8; 4], coverage: f32) {
+    let sa = (src[3] as f32 / 255.0) * coverage.clamp(0.0, 1.0);
+    if sa <= 0.001 {
+        return;
+    }
+    let da = dst[idx + 3] as f32 / 255.0;
+    let oa = sa + da * (1.0 - sa);
+    if oa > 0.001 {
+        for c in 0..3 {
+            let num = src[c] as f32 * sa + dst[idx + c] as f32 * da * (1.0 - sa);
+            dst[idx + c] = (num / oa).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    dst[idx + 3] = (oa * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn apply_builtin_patch(
+    texels: &[[u8; 4]],
+    width: u32,
+    height: u32,
+    patch: &BuiltinTexturePatch,
+    badges: Option<&HashMap<String, Arc<BuiltinPromptBadge>>>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    match patch {
+        BuiltinTexturePatch::PromptOverlay { scale, slots } => {
+            let badges = badges?;
+            let s = (*scale).clamp(1, 4);
+            let out_w = width * s;
+            let out_h = height * s;
+            let mut out = upscale_bilinear_rgba(texels, width, height, s);
+            for slot in slots {
+                let Some(badge) = badges.get(slot.control) else {
+                    continue;
+                };
+                let x0 = (slot.rect[0] * s).min(out_w);
+                let y0 = (slot.rect[1] * s).min(out_h);
+                let x1 = (slot.rect[2] * s).min(out_w);
+                let y1 = (slot.rect[3] * s).min(out_h);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let idx = ((y * out_w + x) * 4) as usize;
+                        out[idx..idx + 4].copy_from_slice(&slot.clear_rgba);
+                    }
+                }
+                let pad = (slot.pad_px * s) as f32;
+                let rw = (x1 - x0) as f32 - 2.0 * pad;
+                let rh = (y1 - y0) as f32 - 2.0 * pad;
+                if rw < 2.0 || rh < 2.0 {
+                    continue;
+                }
+                let b_aspect = badge.width.max(1) as f32 / badge.height.max(1) as f32;
+                let (dw, dh) = if rw / rh > b_aspect {
+                    (rh * b_aspect, rh)
+                } else {
+                    (rw, rw / b_aspect)
+                };
+                let dx0 = x0 as f32 + pad + (rw - dw) * 0.5;
+                let dy0 = y0 as f32 + pad + (rh - dh) * 0.5;
+                let outline_off = (s as f32 * 0.75).max(1.0);
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let cx = x as f32 + 0.5;
+                        let cy = y as f32 + 0.5;
+                        let u = (cx - dx0) / dw;
+                        let v = (cy - dy0) / dh;
+                        let idx = ((y * out_w + x) * 4) as usize;
+                        if let Some(outline_rgba) = slot.outline_rgba {
+                            let mut oa = 0.0f32;
+                            for (ox, oy) in [
+                                (-outline_off, 0.0),
+                                (outline_off, 0.0),
+                                (0.0, -outline_off),
+                                (0.0, outline_off),
+                            ] {
+                                oa = oa.max(sample_badge_alpha(
+                                    badge,
+                                    (cx + ox - dx0) / dw,
+                                    (cy + oy - dy0) / dh,
+                                ));
+                            }
+                            if oa > 0.01 {
+                                blend_rgba_over(&mut out, idx, outline_rgba, oa);
+                            }
+                        }
+                        let fa = sample_badge_alpha(badge, u, v);
+                        if fa > 0.01 {
+                            blend_rgba_over(&mut out, idx, slot.fg_rgba, fa);
+                        }
+                    }
+                }
+            }
+            Some((out_w, out_h, out))
+        }
+        BuiltinTexturePatch::RoundedAlphaMask {
+            scale,
+            corner_radius_px,
+            inset_px,
+        } => {
+            let s = (*scale).clamp(1, 8);
+            let out_w = width * s;
+            let out_h = height * s;
+            let mut out = upscale_bilinear_rgba(texels, width, height, s);
+            let half_w = out_w as f32 * 0.5 - inset_px * s as f32;
+            let half_h = out_h as f32 * 0.5 - inset_px * s as f32;
+            let rad = (corner_radius_px * s as f32).min(half_w.min(half_h)).max(0.0);
+            let cx = out_w as f32 * 0.5;
+            let cy = out_h as f32 * 0.5;
+            for y in 0..out_h {
+                for x in 0..out_w {
+                    let px = (x as f32 + 0.5 - cx).abs() - (half_w - rad);
+                    let py = (y as f32 + 0.5 - cy).abs() - (half_h - rad);
+                    let ox = px.max(0.0);
+                    let oy = py.max(0.0);
+                    let d = (ox * ox + oy * oy).sqrt() + px.max(py).min(0.0) - rad;
+                    let mask = (0.5 - d).clamp(0.0, 1.0);
+                    let idx = ((y * out_w + x) * 4) as usize;
+                    out[idx + 3] = (out[idx + 3] as f32 * mask).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            Some((out_w, out_h, out))
+        }
+        BuiltinTexturePatch::RoundedAlphaRectMask {
+            scale,
+            rect,
+            corner_radius_px,
+            inset_px,
+        } => {
+            let s = (*scale).clamp(1, 8);
+            let out_w = width * s;
+            let out_h = height * s;
+            let mut out = upscale_bilinear_rgba(texels, width, height, s);
+            let x0 = (rect[0] * s).min(out_w);
+            let y0 = (rect[1] * s).min(out_h);
+            let x1 = (rect[2] * s).min(out_w);
+            let y1 = (rect[3] * s).min(out_h);
+            if x1 > x0 && y1 > y0 {
+                let rw = (x1 - x0) as f32;
+                let rh = (y1 - y0) as f32;
+                let half_w = rw * 0.5 - inset_px * s as f32;
+                let half_h = rh * 0.5 - inset_px * s as f32;
+                let rad = (corner_radius_px * s as f32).min(half_w.min(half_h)).max(0.0);
+                let cx = x0 as f32 + rw * 0.5;
+                let cy = y0 as f32 + rh * 0.5;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let px = (x as f32 + 0.5 - cx).abs() - (half_w - rad);
+                        let py = (y as f32 + 0.5 - cy).abs() - (half_h - rad);
+                        let ox = px.max(0.0);
+                        let oy = py.max(0.0);
+                        let d = (ox * ox + oy * oy).sqrt() + px.max(py).min(0.0) - rad;
+                        let mask = (0.5 - d).clamp(0.0, 1.0);
+                        let idx = ((y * out_w + x) * 4) as usize;
+                        out[idx + 3] = (out[idx + 3] as f32 * mask).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+            Some((out_w, out_h, out))
+        }
+    }
+}
+
+/// Looks up a built-in dynamic texture patch (live prompt overlays or rounded alpha masks).
+pub(crate) fn find_builtin_patched(
+    data: &[u8],
+    texels: &[[u8; 4]],
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    rows: &mut Vec<u8>,
+) -> Option<Arc<Material>> {
+    let patches = BUILTIN_PATCHES.get()?;
+    let (h, patch) = {
+        let guard = patches.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.by_hash.is_empty() || !guard.dims.contains(&(width, height)) {
+            return None;
+        }
+        let h = hash(Hashing::Bytes, data, format, width, height, rows)?;
+        let patch = guard.by_hash.get(&h)?.clone();
+        (h, patch)
+    };
+    let gen = builtin_dynamic_generation();
+    if let BuiltinTexturePatch::PromptOverlay { .. } = &patch {
+        let badges_ready = BUILTIN_PROMPT_BADGES
+            .get()
+            .and_then(|l| l.read().ok())
+            .is_some_and(|g| g.is_some());
+        if !badges_ready {
+            return None;
+        }
+    }
+    let cache = BUILTIN_PATCH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(mat) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&(h, gen)).cloned() {
+        return Some(mat);
+    }
+    let badges_snapshot = match &patch {
+        BuiltinTexturePatch::PromptOverlay { .. } => BUILTIN_PROMPT_BADGES
+            .get()
+            .and_then(|l| l.read().ok())
+            .and_then(|g| g.clone()),
+        BuiltinTexturePatch::RoundedAlphaMask { .. }
+        | BuiltinTexturePatch::RoundedAlphaRectMask { .. } => None,
+    };
+    let (out_w, out_h, rgba) =
+        apply_builtin_patch(texels, width, height, &patch, badges_snapshot.as_ref())?;
+    let pic = Arc::new(build_picture(out_w, out_h, rgba, 4096));
+    let mixed_hash = h ^ gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let base_texels = texels.to_vec();
+    let patch_regen = patch.clone();
+    let badges_regen = badges_snapshot.clone();
+    let mat = Arc::new(Material {
+        hash: mixed_hash,
+        source: MaterialSource::Generated(Arc::new(move || {
+            apply_builtin_patch(&base_texels, width, height, &patch_regen, badges_regen.as_ref())
+                .ok_or_else(|| "prompt badges unavailable".to_owned())
+        })),
+        state: Mutex::new(State::Read(pic)),
+    });
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert((h, gen), Arc::clone(&mat));
+    Some(mat)
 }
 
 /// Public lookup helper for cross-crate unit tests verifying built-in HD replacements.
@@ -2216,5 +2611,85 @@ mod tests {
         assert_eq!(pack.materials.len(), 4);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn builtin_texture_patches_prompt_overlay_and_rounded_rect_mask() {
+        let mut rows = Vec::new();
+
+        // 1. PromptOverlay: None (Original3ds) passes through; active badges patch & bump generation.
+        let (pw, ph) = (32u32, 16u32);
+        let p_data = vec![0x33u8; (pw * ph * 4) as usize];
+        let p_texels = vec![[40u8, 40, 40, 255]; (pw * ph) as usize];
+        let p_hash = hash(Hashing::Bytes, &p_data, TextureFormat::Rgba8, pw, ph, &mut rows).unwrap();
+        register_builtin_texture_patch(
+            p_hash,
+            pw,
+            ph,
+            BuiltinTexturePatch::PromptOverlay {
+                scale: 2,
+                slots: vec![BuiltinPromptSlot {
+                    rect: [4, 2, 16, 14],
+                    control: "L",
+                    clear_rgba: [0, 0, 0, 0],
+                    fg_rgba: [255, 255, 255, 255],
+                    outline_rgba: Some([0, 0, 0, 255]),
+                    pad_px: 0,
+                }],
+            },
+        );
+        set_builtin_prompt_badges(None);
+        let gen_off = builtin_dynamic_generation();
+        assert!(
+            find_builtin_patched(&p_data, &p_texels, TextureFormat::Rgba8, pw, ph, &mut rows).is_none(),
+            "Original3ds (None badges) must pass PromptOverlay through untouched"
+        );
+
+        let mut badges = HashMap::new();
+        badges.insert(
+            "L".to_owned(),
+            BuiltinPromptBadge {
+                width: 8,
+                height: 8,
+                alpha: vec![255u8; 64],
+            },
+        );
+        set_builtin_prompt_badges(Some(badges));
+        assert!(builtin_dynamic_generation() > gen_off);
+        let mat = find_builtin_patched(&p_data, &p_texels, TextureFormat::Rgba8, pw, ph, &mut rows)
+            .expect("active badges must patch PromptOverlay");
+        let pic = wait_picture(&mat);
+        assert_eq!((pic.width, pic.height), (pw * 2, ph * 2));
+        set_builtin_prompt_badges(None);
+
+        // 2. RoundedAlphaRectMask: corners inside rect become transparent; center stays opaque;
+        //    pixels outside rect remain untouched.
+        let (mw, mh) = (32u32, 32u32);
+        let m_data = vec![0x55u8; (mw * mh * 4) as usize];
+        let m_texels = vec![[20u8, 30, 40, 255]; (mw * mh) as usize];
+        let m_hash = hash(Hashing::Bytes, &m_data, TextureFormat::Rgba8, mw, mh, &mut rows).unwrap();
+        register_builtin_texture_patch(
+            m_hash,
+            mw,
+            mh,
+            BuiltinTexturePatch::RoundedAlphaRectMask {
+                scale: 2,
+                rect: [4, 4, 24, 24],
+                corner_radius_px: 6.0,
+                inset_px: 0.0,
+            },
+        );
+        let m_mat = find_builtin_patched(&m_data, &m_texels, TextureFormat::Rgba8, mw, mh, &mut rows)
+            .expect("RoundedAlphaRectMask must produce patched texture");
+        let m_pic = wait_picture(&m_mat);
+        let rw = m_pic.width as usize;
+        let alpha_at = |x: usize, y: usize| m_pic.texels[(y * rw + x) * 4 + 3];
+        // Corner inside rect (4*2, 4*2) is clipped transparent.
+        assert_eq!(alpha_at(8, 8), 0);
+        // Center of rect (14*2, 14*2) remains fully opaque.
+        assert_eq!(alpha_at(28, 28), 255);
+        // Outside rect (0, 0) and (60, 60) remains untouched opaque.
+        assert_eq!(alpha_at(0, 0), 255);
+        assert_eq!(alpha_at(60, 60), 255);
     }
 }

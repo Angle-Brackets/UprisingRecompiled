@@ -27,7 +27,7 @@ layout(push_constant) uniform BoardCrop {
     int mode;
     vec4 bot_rect;
     vec4 tab_rect;
-    vec4 extra; // x = tab_dir (+1 right chevron, -1 left chevron), y = ar_text_lift (0..1)
+    vec4 extra; // x = tab_dir (+1 right chevron, -1 left chevron), y = ar_text_lift (0..1), z = list_tab_mode (0 hidden, +1 list, -1 card)
 } crop;
 
 float sd_segment(vec2 p, vec2 a, vec2 b) {
@@ -232,7 +232,7 @@ void main() {
         }
     }
 
-    // Optional sleek teal SDF pull-tab for collapsible boards (e.g. Idols lore card).
+    // Optional sleek teal SDF pull-tab(s) for collapsible boards (e.g. Idols lore card).
     if (crop.tab_rect.z > 0.5 && crop.tab_rect.w > 0.5) {
         vec2 t_min = crop.tab_rect.xy;
         vec2 t_size = crop.tab_rect.zw;
@@ -248,23 +248,53 @@ void main() {
             float on_right = smoothstep(t_half.x - 1.2, t_half.x - 0.15, lp.x);
             float border = (1.0 - smoothstep(0.0, 0.65 + aa, abs(sd))) * (1.0 - on_right);
             tab_col = mix(tab_col, vec3(0.659, 0.808, 0.784), clamp(border, 0.0, 1.0));
-            // Anti-aliased chevron (> when crop.extra.x >= 0, < when negative).
+            // Centered anti-aliased chevron (> when crop.extra.x >= 0, < when negative).
             float dir = (crop.extra.x >= 0.0) ? 1.0 : -1.0;
-            vec2 chev_c = vec2(0.0, -2.0);
             float cw = 2.0 * dir;
             float ch = 3.7;
-            float d1 = sd_segment(lp, chev_c + vec2(-cw, -ch), chev_c + vec2(cw, 0.0));
-            float d2 = sd_segment(lp, chev_c + vec2(cw, 0.0), chev_c + vec2(-cw, ch));
+            float d1 = sd_segment(lp, vec2(-cw, -ch), vec2(cw, 0.0));
+            float d2 = sd_segment(lp, vec2(cw, 0.0), vec2(-cw, ch));
             float chev = 1.0 - smoothstep(0.45 - aa * 0.5, 0.75 + aa * 0.5, min(d1, d2));
             tab_col = mix(tab_col, vec3(0.957, 0.980, 0.973), chev);
-            // Three tiny grip dots below the chevron.
-            float ddot = min(
-                length(lp - vec2(0.0, 6.2)),
-                min(length(lp - vec2(0.0, 8.8)), length(lp - vec2(0.0, 11.4)))
-            );
-            float dots = (1.0 - smoothstep(0.48 - aa * 0.5, 0.70 + aa * 0.5, ddot)) * 0.78;
-            tab_col = mix(tab_col, vec3(0.725, 0.855, 0.831), dots);
             col = mix(col, tab_col, fill_a);
+        }
+        // Dedicated Idol List / Detail toggle pill directly below the collapse tab.
+        if (abs(crop.extra.z) > 0.5) {
+            vec2 l_min = vec2(t_min.x, t_min.y + t_size.y + 6.0);
+            vec2 l_center = l_min + t_half;
+            vec2 llp = p - l_center;
+            float lsd = sd_rounded_left_box(llp, t_half, min(4.0, t_half.y * 0.5));
+            float lfill_a = (1.0 - smoothstep(-aa, aa, lsd)) * 0.94;
+            if (lfill_a > 0.001) {
+                vec3 lcol = vec3(0.114, 0.349, 0.349);
+                float lon_right = smoothstep(t_half.x - 1.2, t_half.x - 0.15, llp.x);
+                float lborder = (1.0 - smoothstep(0.0, 0.65 + aa, abs(lsd))) * (1.0 - lon_right);
+                lcol = mix(lcol, vec3(0.659, 0.808, 0.784), clamp(lborder, 0.0, 1.0));
+                float icon = 0.0;
+                if (crop.extra.z > 0.0) {
+                    // Unmistakable 3-row list icon (bullet + bar) when viewing Detail -> opens List.
+                    float b0 = length(llp - vec2(-2.6, -3.4));
+                    float b1 = length(llp - vec2(-2.6, 0.0));
+                    float b2 = length(llp - vec2(-2.6, 3.4));
+                    float bullets = 1.0 - smoothstep(0.55 - aa * 0.5, 0.85 + aa * 0.5, min(b0, min(b1, b2)));
+                    float r0 = sd_segment(llp, vec2(-0.8, -3.4), vec2(2.8, -3.4));
+                    float r1 = sd_segment(llp, vec2(-0.8, 0.0), vec2(2.8, 0.0));
+                    float r2 = sd_segment(llp, vec2(-0.8, 3.4), vec2(2.8, 3.4));
+                    float bars = 1.0 - smoothstep(0.42 - aa * 0.5, 0.72 + aa * 0.5, min(r0, min(r1, r2)));
+                    icon = max(bullets, bars);
+                } else {
+                    // Crisp small card icon when viewing List -> returns to Lore Detail.
+                    vec2 box_d = abs(llp) - vec2(2.8, 3.8);
+                    float outline_d = abs(min(max(box_d.x, box_d.y), 0.0) + length(max(box_d, vec2(0.0))));
+                    float frame = 1.0 - smoothstep(0.35 - aa * 0.5, 0.65 + aa * 0.5, outline_d);
+                    float t0 = sd_segment(llp, vec2(-1.4, -1.3), vec2(1.4, -1.3));
+                    float t1 = sd_segment(llp, vec2(-1.4, 1.3), vec2(1.4, 1.3));
+                    float lines = 1.0 - smoothstep(0.35 - aa * 0.5, 0.62 + aa * 0.5, min(t0, t1));
+                    icon = max(frame, lines);
+                }
+                lcol = mix(lcol, vec3(0.957, 0.980, 0.973), clamp(icon, 0.0, 1.0));
+                col = mix(col, lcol, lfill_a);
+            }
         }
     }
     colour = vec4(clamp(col, 0.0, 1.0), 1.0);

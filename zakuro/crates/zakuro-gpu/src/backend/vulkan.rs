@@ -1661,7 +1661,7 @@ impl VulkanPresenter {
                             let extra = [
                                 self.menu_board_params.tab_dir,
                                 self.menu_board_params.ar_text_lift,
-                                0.0_f32,
+                                self.menu_board_params.list_tab_mode,
                                 0.0_f32,
                             ];
                             for (i, &c) in extra.iter().enumerate() {

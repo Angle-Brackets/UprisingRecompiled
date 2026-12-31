@@ -245,6 +245,43 @@ pub fn hit_collapse_tab(
     wx >= tx - pad && wx <= tx + tw + pad && wy >= ty - pad && wy <= ty + th + pad
 }
 
+/// Returns `true` when host window coordinate `(x, y)` hits the active `MenuBoard`
+/// secondary List/Detail toggle pill directly beneath the collapse tab.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_list_tab(
+    win_w: u32,
+    win_h: u32,
+    top_width: f32,
+    integer: bool,
+    spec: &MenuBoardSpec,
+    collapse_t: f32,
+    modal_open: bool,
+    x: f32,
+    y: f32,
+) -> bool {
+    if !spec.list_tab || modal_open {
+        return false;
+    }
+    let (_, bottom_vp) =
+        zakuro_gpu::layout(win_w, win_h, ScreenLayout::MenuBoard, top_width, integer);
+    let Some(bottom) = bottom_vp else {
+        return false;
+    };
+    let u = (x - bottom.x) / bottom.width;
+    let v = (y - bottom.y) / bottom.height;
+    if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+        return false;
+    }
+    let wx = u * 426.66666;
+    let wy = v * 240.0;
+    let [tx, ty, tw, th] = spec.effective_list_tab_rect(collapse_t);
+    if tw <= 0.5 || th <= 0.5 {
+        return false;
+    }
+    let pad = 3.5;
+    wx >= tx - pad && wx <= tx + tw + pad && wy >= ty - pad && wy <= ty + th + pad
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,7 +422,7 @@ mod tests {
             Some((24, 220))
         );
         assert_eq!(
-            touch_on_menu_board(1280, 720, 426.66666, false, &altar, false, false, 976.0, 342.0),
+            touch_on_menu_board(1280, 720, 426.66666, false, &altar, false, false, 992.0, 450.0),
             Some((160, 120))
         );
         assert_eq!(
@@ -396,7 +433,7 @@ mod tests {
         // MenuID 12 — Buy Weapons: compact top-left Back, left shop list, inert right showcase, modal.
         let buy = lookup_board(12).expect("Buy Weapons board");
         assert_eq!(
-            touch_on_menu_board(1280, 720, 426.66666, false, &buy, false, false, 57.6, 38.88),
+            touch_on_menu_board(1280, 720, 426.66666, false, &buy, false, false, 78.8, 34.74),
             Some((20, 220))
         );
         assert_eq!(
@@ -423,7 +460,7 @@ mod tests {
             Some((20, 220))
         );
         assert_eq!(
-            touch_on_menu_board(1280, 720, 426.66666, false, &hunt, false, false, 956.0, 336.0),
+            touch_on_menu_board(1280, 720, 426.66666, false, &hunt, false, false, 1008.0, 342.0),
             Some((160, 120))
         );
         assert_eq!(
@@ -434,5 +471,30 @@ mod tests {
             touch_on_menu_board(1280, 720, 426.66666, false, &hunt, true, false, 640.0, 360.0),
             Some((160, 120))
         );
+    }
+
+    #[test]
+    fn buy_weapons_purchase_212_and_idols_list_tab_hitboxes() {
+        let reg = MenuBoardRegistry::parse_toml(EMBEDDED_MENU_BOARDS_TOML)
+            .expect("embedded menu_boards.toml must parse");
+        let purchase = reg.get(212).expect("MenuID 212 Buy Weapons (Purchase)");
+        assert_eq!(purchase.bot_rect, [258.0, 58.0, 166.0, 124.5]);
+        // Center of bot_rect [258, 58, 166, 124.5] -> wx=341, wy=120.25 -> (1023, 360.75) in 1280x720.
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &purchase, false, false, 1023.0, 360.75),
+            Some((160, 120))
+        );
+        // Outside bot_rect (Pit / spotlight left side) must return None.
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &purchase, false, false, 400.0, 360.0),
+            None
+        );
+
+        let idols = lookup_board(46).expect("Idols board");
+        assert!(idols.list_tab);
+        // List pill sits directly beneath collapse_tab [220.5, 88, 12.2, 30] + 6 -> y=124..154 -> px 372..462.
+        assert!(hit_list_tab(1280, 720, 426.66666, false, &idols, 0.0, false, 680.0, 417.0));
+        assert!(!hit_list_tab(1280, 720, 426.66666, false, &idols, 1.0, false, 680.0, 417.0));
+        assert!(!hit_list_tab(1280, 720, 426.66666, false, &idols, 0.0, true, 680.0, 417.0));
     }
 }

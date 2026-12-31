@@ -278,10 +278,12 @@ chroma_key = "blue"
 bot_rect = [0.0, 0.0, 426.66666, 240.0]
 modal_dim = 0.55
 modal_rect = [85.33333, 24.0, 256.0, 192.0]
-hover_safe = false
+hover_safe = true
+blocked_hover_bodies = ["list_panel", "BtViewerBg", "opehelpB", "scrollbar", "scrollbar_cursor"]
 collapsible = true
 # Teal SDF pull-tab [expanded_x, collapsed_x, y, w, h] in logical 426.66666 x 240.0 coords.
-collapse_tab = [220.5, 414.5, 95.0, 12.2, 36.0]
+collapse_tab = [220.5, 414.5, 88.0, 12.2, 30.0]
+list_tab = true
 
 # Keep dark navy showroom & faction emblem untouched; shift Idol + maru_kage floor shadow left
 # together so shadows stay grounded cleanly, and lerp back to dead-center 1.0x when collapsed.
@@ -293,16 +295,8 @@ action = { type = "keep" }
 [[boards.rules]]
 screen = "top"
 model = "*"
-is_text = false
 action = { type = "transform", scale_x = 0.86, scale_y = 0.86, offset_x = -68.0, offset_y = 8.0, pivot = { kind = "center" } }
 collapsed_action = { type = "transform", scale_x = 1.0, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "center" } }
-
-# Hide untagged 3DS battery icon in the top-right corner.
-[[boards.rules]]
-screen = "top"
-model = "*"
-native_bbox = [360.0, 0.0, 400.0, 28.0]
-action = { type = "hide" }
 
 # Hide flat sage-green bottom backdrop and opaque sousa_base strip behind the controls legend.
 [[boards.rules]]
@@ -315,6 +309,32 @@ action = { type = "hide" }
 screen = "bottom"
 model = "MenColViewerBt0000"
 node = "sousa_base"
+action = { type = "hide" }
+
+# Hide flat sage-green Idol List backdrop and paint list scroll-clip masks with chroma key.
+[[boards.rules]]
+screen = "bottom"
+model = "MenColViewlistBt0000"
+node = "bg2"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenColViewlistBt0000"
+node = "base"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenColViewlistBt0005"
+action = { type = "paint_chroma", scale_x = 0.45, scale_y = 0.60, offset_x = 84.0, offset_y = -6.0, pivot = { kind = "center" } }
+collapsed_action = { type = "paint_chroma", scale_x = 0.45, scale_y = 0.60, offset_x = 260.0, offset_y = -6.0, pivot = { kind = "center" } }
+
+# Hide List-view dark 1/71 counter floating on dark navy backdrop (Detail card already shows 1/71).
+[[boards.rules]]
+screen = "bottom"
+model = "mask"
+is_text = true
 action = { type = "hide" }
 
 # Pin Back bottom-left and AR Camera shortcut bottom-right (remain clickable while collapsed).
@@ -333,7 +353,7 @@ action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = -8.0, o
 [[boards.rules]]
 screen = "bottom"
 model = "*"
-action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 84.0, offset_y = -6.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 218.0] }
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 84.0, offset_y = -6.0, pivot = { kind = "center" }, clip_rect = [150.0, 0.0, 315.0, 240.0], touch_box = [0.0, 0.0, 320.0, 218.0] }
 collapsed_action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 260.0, offset_y = -6.0, pivot = { kind = "center" } }
 
 # ---------------------------------------------------------------------------
@@ -439,7 +459,7 @@ action = { type = "transform", scale_x = 0.3365, scale_y = 0.4487, offset_x = 47
 [[boards.rules]]
 screen = "bottom"
 model = "MenColGifBt0003"
-action = { type = "transform", scale_x = 0.3365, scale_y = 0.4487, offset_x = 47.5, offset_y = 83.2, pivot = { kind = "custom", x = 160.0, y = 131.5 } }
+action = { type = "transform", scale_x = 0.5625, scale_y = 0.85, offset_x = 0.0, offset_y = 16.0, pivot = { kind = "custom", x = 160.0, y = 215.0 } }
 
 # ---------------------------------------------------------------------------
 # MenuID 54 — AR Cards (540.zrc)
@@ -532,13 +552,6 @@ model = "UpBG"
 is_text = true
 action = { type = "transform", scale_x = 0.525, scale_y = 0.525, offset_x = -86.0, offset_y = -2.0, pivot = { kind = "center" } }
 
-# Hide untagged 3DS battery icon in top-right corner if present.
-[[boards.rules]]
-screen = "top"
-model = "*"
-native_bbox = [360.0, 0.0, 400.0, 28.0]
-action = { type = "hide" }
-
 [[boards.rules]]
 screen = "top"
 model = "*"
@@ -600,13 +613,6 @@ screen = "top"
 model = "UpBG"
 is_text = true
 action = { type = "keep" }
-
-# Hide untagged 3DS battery icon in top-right corner if present.
-[[boards.rules]]
-screen = "top"
-model = "*"
-native_bbox = [360.0, 0.0, 400.0, 28.0]
-action = { type = "hide" }
 
 # Hide flat purple bottom backdrop.
 [[boards.rules]]
@@ -670,36 +676,12 @@ screen = "top"
 model = "MenAlterUp1000"
 action = { type = "keep" }
 
-# Shift title left to clear the right-hand buttons; center the 3D weapon/chalice inside the Sanctuary arch.
-[[boards.rules]]
-screen = "top"
-model = "MenAlterUp0001"
-node = "NN_U0000"
-action = { type = "transform", scale_x = 0.88, scale_y = 0.88, offset_x = -148.0, offset_y = 14.0, pivot = { kind = "center" } }
-
-[[boards.rules]]
-screen = "top"
-model = "MenAlterUp0001"
-node = "NN_U0004"
-action = { type = "transform", scale_x = 0.88, scale_y = 0.88, offset_x = -148.0, offset_y = 14.0, pivot = { kind = "center" } }
-
-[[boards.rules]]
-screen = "top"
-model = "MenAlterUp0001"
-node = "NN_U0005"
-action = { type = "transform", scale_x = 0.88, scale_y = 0.88, offset_x = -148.0, offset_y = 14.0, pivot = { kind = "center" } }
-
+# Keep all top-screen Arms Altar layers untouched so the title stays inside the upper-right
+# black vine corner and every 3D weapon stays dead-center inside its meteor circle!
 [[boards.rules]]
 screen = "top"
 model = "MenAlterUp*"
-action = { type = "transform", scale_x = 0.85, scale_y = 0.85, offset_x = -96.0, offset_y = 16.0, pivot = { kind = "center" } }
-
-# Hide untagged 3DS battery icon in top-right corner if present.
-[[boards.rules]]
-screen = "top"
-model = "*"
-native_bbox = [360.0, 0.0, 400.0, 28.0]
-action = { type = "hide" }
+action = { type = "keep" }
 
 # Hide flat bottom backdrop.
 [[boards.rules]]
@@ -713,11 +695,11 @@ screen = "bottom"
 model = "MenAlterBt9999"
 action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 4.0, offset_y = -2.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
 
-# Group all 4 altar buttons cohesively on the right preserving native bottom-screen orientation.
+# Group all 4 altar buttons cohesively below the upper-right title.
 [[boards.rules]]
 screen = "bottom"
 model = "*"
-action = { type = "transform", scale_x = 0.42, scale_y = 0.56, offset_x = 84.0, offset_y = -6.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+action = { type = "transform", scale_x = 0.36, scale_y = 0.48, offset_x = 88.0, offset_y = 30.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
 
 # ---------------------------------------------------------------------------
 # MenuID 12 — Buy Weapons (120.zrc / 121.zrc)
@@ -738,12 +720,12 @@ screen = "top"
 model = "MenAlterbuyUp0100"
 action = { type = "keep" }
 
-# Move 3D weapon (`Dynamic_00`) down and further right beneath the 6 modifier bars.
+# Move 3D weapon (`Dynamic_00`) down into the open bottom-center-right space below all 6 modifier bars.
 [[boards.rules]]
 screen = "top"
 model = "MenAlterbuyUp0101"
 node = "NN_U0001"
-action = { type = "transform", scale_x = 0.72, scale_y = 0.72, offset_x = 208.0, offset_y = 64.0, pivot = { kind = "center" } }
+action = { type = "transform", scale_x = 0.60, scale_y = 0.60, offset_x = 164.0, offset_y = 102.0, pivot = { kind = "center" } }
 
 # Hide native weapon blue drop-shadow (`NN_U0004` `Dynamic_01`) so it doesn't float behind the Shop List.
 [[boards.rules]]
@@ -759,12 +741,12 @@ model = "MenAlterbuyUp0101"
 node = "NN_U0102"
 action = { type = "keep" }
 
-# Move weapon-category medallion (`NN_U0000` `Dynamic_03`) cleanly down to hug the left of the 3D weapon.
+# Move weapon-category medallion (`NN_U0000` `Dynamic_03`) UP beside the scroll list, cleanly left of Ranged/Melee/Value.
 [[boards.rules]]
 screen = "top"
 model = "MenAlterbuyUp0101"
 node = "NN_U0000"
-action = { type = "transform", scale_x = 0.74, scale_y = 0.74, offset_x = 18.0, offset_y = 6.0, pivot = { kind = "center" } }
+action = { type = "transform", scale_x = 0.70, scale_y = 0.70, offset_x = -46.0, offset_y = -110.0, pivot = { kind = "center" } }
 
 [[boards.rules]]
 screen = "top"
@@ -797,17 +779,17 @@ model = "MenAlterbuyUp0102"
 node = "heart3"
 action = { type = "hide" }
 
-# Shift Heart Pouch (462730) + digits cleanly beside Palutena's price sign bottom-center-left.
+# Shift Heart Pouch + digits into the open white space right of Palutena's head, above her wooden price sign.
 [[boards.rules]]
 screen = "top"
 model = "MenAlterbuyUp0102"
-action = { type = "transform", scale_x = 0.78, scale_y = 0.78, offset_x = -170.0, offset_y = 6.0, pivot = { kind = "center" } }
+action = { type = "transform", scale_x = 0.66, scale_y = 0.66, offset_x = -212.0, offset_y = -4.0, pivot = { kind = "center" } }
 
 [[boards.rules]]
 screen = "top"
 model = "UpHeart"
 is_text = true
-action = { type = "transform", scale_x = 0.78, scale_y = 0.78, offset_x = -170.0, offset_y = 6.0, pivot = { kind = "center" } }
+action = { type = "transform", scale_x = 0.66, scale_y = 0.66, offset_x = -212.0, offset_y = -4.0, pivot = { kind = "center" } }
 
 [[boards.rules]]
 screen = "top"
@@ -820,13 +802,6 @@ screen = "top"
 model = "UpStatusBg"
 is_text = true
 action = { type = "keep" }
-
-# Hide untagged 3DS battery icon in top-right corner if present.
-[[boards.rules]]
-screen = "top"
-model = "*"
-native_bbox = [360.0, 0.0, 400.0, 28.0]
-action = { type = "hide" }
 
 # Hide flat bottom wallpaper and dark maroon footer slab under the list.
 [[boards.rules]]
@@ -851,17 +826,153 @@ model = "*"
 after_modal = true
 action = { type = "modal_latch" }
 
-# Compact Back button nestled cleanly at top-left inside the black header bar (zero overlap with Y Equipped).
+# Compact Back button nestled cleanly at top-left inside the black header bar (zero clipping or overlap with Y Equipped).
 [[boards.rules]]
 screen = "bottom"
 model = "MenAlterbuyBt9999"
-action = { type = "transform", scale_x = 0.42, scale_y = 0.56, offset_x = 6.0, offset_y = -200.0, pivot = { kind = "custom", x = 0.0, y = 204.0 }, touch_box = [0.0, 194.0, 56.0, 240.0] }
+action = { type = "transform", scale_x = 0.285, scale_y = 0.38, offset_x = 14.0, offset_y = -198.5, pivot = { kind = "custom", x = 0.0, y = 204.0 }, touch_box = [0.0, 194.0, 56.0, 240.0] }
 
 # Expanded upper-left Shop List (Y Equipped + 7 rows), clearing both top black header bar and Palutena.
 [[boards.rules]]
 screen = "bottom"
 model = "*"
 action = { type = "transform", scale_x = 0.465, scale_y = 0.62, offset_x = -83.0, offset_y = -15.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 212 — Buy Weapons Purchase Ceremony (`MenuAlterBuy01` states 6..=8)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 212
+name = "Buy Weapons (Purchase)"
+# Opaque dark-maroon modal card docked cleanly inside the empty black right flank of the
+# dramatic angel-wing spotlight (`Pit` & weapon stay 100% unobstructed; crisp opaque No/Yes).
+chroma_key = "none"
+bot_rect = [258.0, 58.0, 166.0, 124.5]
+modal_dim = 0.0
+modal_rect = [258.0, 58.0, 166.0, 124.5]
+hover_safe = true
+
+# Keep full-bleed spotlight backdrop, angel wings, weapon & Pit celebration untouched!
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0100"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0101"
+node = "NN_U0001"
+action = { type = "transform", scale_x = 0.84, scale_y = 0.84, offset_x = -34.0, offset_y = 4.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0101"
+node = "NN_U0004"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0101"
+node = "NN_U0102"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0101"
+node = "NN_U0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0103"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+node = "heart"
+native_bbox = [350.0, 0.0, 600.0, 240.0]
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+node = "heart1"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+node = "heart2"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+node = "heart3"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenAlterbuyUp0102"
+action = { type = "transform", scale_x = 0.72, scale_y = 0.72, offset_x = -238.0, offset_y = -6.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpHeart"
+is_text = true
+action = { type = "transform", scale_x = 0.72, scale_y = 0.72, offset_x = -238.0, offset_y = -6.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpPrice"
+is_text = true
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
+model = "UpStatusBg"
+is_text = true
+action = { type = "hide" }
+
+# Hide shop list, Equipped & Refine panels completely so ONLY the clean opaque modal card shows.
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterbuyBt012*"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterbuyBt0131"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterbuyBt8888"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenAlterbuyBt9999"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BtGoodsPanel*"
+is_text = true
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BtNowPanel*"
+is_text = true
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BtRefinePanel*"
+is_text = true
+action = { type = "hide" }
 
 # ---------------------------------------------------------------------------
 # MenuID 13 — Treasure Hunt (130.zrc — shared Palutena & Viridi)
@@ -893,30 +1004,61 @@ model = "UpWin1"
 is_text = true
 action = { type = "keep" }
 
-# Cream objective card: large, crisp, and completely clear of the right grid & bottom pill.
+# Cream objective card compact in the lower-left, completely clear of all rewards & the right grid.
 [[boards.rules]]
 screen = "top"
 model = "MenStockroomUp0002"
-action = { type = "transform", scale_x = 0.74, scale_y = 0.68, offset_x = -144.0, offset_y = 14.0, pivot = { kind = "center" } }
+action = { type = "transform", scale_x = 0.66, scale_y = 0.44, offset_x = -142.0, offset_y = 54.0, pivot = { kind = "center" } }
 
 [[boards.rules]]
 screen = "top"
 model = "UpWin2"
 is_text = true
-action = { type = "transform", scale_x = 0.74, scale_y = 0.68, offset_x = -144.0, offset_y = 14.0, pivot = { kind = "center" } }
+action = { type = "transform", scale_x = 0.66, scale_y = 0.44, offset_x = -142.0, offset_y = 54.0, pivot = { kind = "center" } }
 
-# Hide untagged 3DS battery icon in top-right corner if present.
+# Weapon reward (`MenStockroomUp0012` + `UpGet2_2`): 3D weapon above, compact stats bars below,
+# strictly left of the 12x10 grid and completely above the cream objective card!
+[[boards.rules]]
+screen = "top"
+model = "MenStockroomUp0012"
+node = "CAPBG"
+action = { type = "transform", scale_x = 0.44, scale_y = 0.46, offset_x = -92.0, offset_y = -48.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpGet2_2"
+is_text = true
+action = { type = "transform", scale_x = 0.44, scale_y = 0.46, offset_x = -92.0, offset_y = -48.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenStockroomUp0012"
+action = { type = "transform", scale_x = 0.58, scale_y = 0.58, offset_x = -36.0, offset_y = -76.0, pivot = { kind = "center" } }
+
+# Heart reward (`MenStockroomUp0013` + `UpGet2_3`): big spinning heart above (`NN_U0006`/`NN_U0000`),
+# heart pouch (`Heart` node) + digits (`UpGet2_3`) locked together between heart & cream card!
+[[boards.rules]]
+screen = "top"
+model = "MenStockroomUp0013"
+node = "Heart"
+action = { type = "transform", scale_x = 0.60, scale_y = 0.60, offset_x = -36.0, offset_y = -14.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenStockroomUp0013"
+action = { type = "transform", scale_x = 0.66, scale_y = 0.66, offset_x = -36.0, offset_y = -58.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpGet2_3"
+is_text = true
+action = { type = "transform", scale_x = 0.60, scale_y = 0.60, offset_x = -36.0, offset_y = -14.0, pivot = { kind = "center" } }
+
+# Center 3D Idol / Aura / Power reward icon generously above the cream objective card.
 [[boards.rules]]
 screen = "top"
 model = "*"
-native_bbox = [360.0, 0.0, 400.0, 28.0]
-action = { type = "hide" }
-
-# Center 3D Idol / Aura / Power reward icon above the cream objective card in the left column.
-[[boards.rules]]
-screen = "top"
-model = "*"
-action = { type = "transform", scale_x = 0.64, scale_y = 0.64, offset_x = -32.0, offset_y = -48.0, pivot = { kind = "center" } }
+action = { type = "transform", scale_x = 0.70, scale_y = 0.70, offset_x = -32.0, offset_y = -32.0, pivot = { kind = "center" } }
 
 # Hide flat bottom backdrop.
 [[boards.rules]]
@@ -942,8 +1084,8 @@ screen = "bottom"
 model = "MenStockroomBt9999"
 action = { type = "transform", scale_x = 0.525, scale_y = 0.70, offset_x = 2.0, offset_y = 0.0, pivot = { kind = "custom", x = 0.0, y = 240.0 }, touch_box = [0.0, 194.0, 56.0, 240.0] }
 
-# Lift 12x10 mural grid, feathers, L/R tabs & counter neatly between top header and bottom pill.
+# Lift 12x10 mural grid, feathers, L/R tabs & counter neatly right, giving the left showcase more room.
 [[boards.rules]]
 screen = "bottom"
 model = "*"
-action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 79.0, offset_y = -8.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+action = { type = "transform", scale_x = 0.405, scale_y = 0.54, offset_x = 92.0, offset_y = -6.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }

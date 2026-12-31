@@ -114,6 +114,30 @@ impl CommandTagTable {
         self.names.get(&hash).map(String::as_str)
     }
 
+    /// Resolves `cmd_paddr` against the submitted main command list `[list_paddr, list_end)`.
+    /// Inside the main list, untagged gaps always reset to `InArena(None)` (even past the
+    /// final tagged span). Outside the main list (e.g. a `JUMP0` into a static shader/material
+    /// upload buffer), falls back to arena lookup and otherwise returns `OutsideArena` so the
+    /// previous draw tag stays sticky.
+    pub fn lookup_in_list(
+        &self,
+        cmd_paddr: u32,
+        list_paddr: u32,
+        list_end: u32,
+        hint: &mut usize,
+    ) -> TagLookup {
+        if self.spans.is_empty() {
+            return TagLookup::OutsideArena;
+        }
+        if list_end > list_paddr && cmd_paddr >= list_paddr && cmd_paddr < list_end {
+            return match self.lookup_with_hint(cmd_paddr, hint) {
+                TagLookup::InArena(tag) => TagLookup::InArena(tag),
+                TagLookup::OutsideArena => TagLookup::InArena(None),
+            };
+        }
+        self.lookup_with_hint(cmd_paddr, hint)
+    }
+
     /// Resolves `cmd_paddr` using a monotonic scan hint (O(1) on forward command lists)
     /// with binary-search + enclosing-span fallback on overlaps/jumps/replays.
     pub fn lookup_with_hint(&self, cmd_paddr: u32, hint: &mut usize) -> TagLookup {
@@ -460,6 +484,9 @@ pub struct MenuBoardSpec {
     /// `426.66666 x 240.0` canvas coordinates (drawn by `present_board.frag`).
     #[serde(default)]
     pub collapse_tab: Option<[f32; 5]>,
+    /// Draws a secondary List/Detail toggle pill directly beneath `collapse_tab` when expanded.
+    #[serde(default)]
+    pub list_tab: bool,
     /// Optional `0.0..=1.0` readability lift applied to dark-green foreground UI text
     /// when composited over dark camera pixels (used by AR Cards).
     #[serde(default)]
@@ -485,6 +512,20 @@ impl MenuBoardSpec {
         let st = t * t * (3.0 - 2.0 * t);
         [ex + (cx - ex) * st, y, w, h]
     }
+
+    /// Logical `[x, y, w, h]` rectangle for the secondary List/Detail toggle pill directly
+    /// beneath `collapse_tab` (empty when `list_tab` is disabled or card is collapsed).
+    #[inline]
+    pub fn effective_list_tab_rect(&self, collapse_t: f32) -> [f32; 4] {
+        if !self.list_tab || collapse_t >= 0.05 {
+            return [0.0; 4];
+        }
+        let [tx, ty, tw, th] = self.effective_tab_rect(collapse_t);
+        if tw <= 0.5 || th <= 0.5 {
+            return [0.0; 4];
+        }
+        [tx, ty + th + 6.0, tw, th]
+    }
 }
 
 /// Lightweight per-frame presenter parameters for `ScreenLayout::MenuBoard`.
@@ -501,6 +542,8 @@ pub struct MenuBoardPresentParams {
     pub tab_dir: f32,
     /// `0.0..=1.0` lift applied to green UI text over dark camera feeds.
     pub ar_text_lift: f32,
+    /// Secondary List/Detail pill icon (`0.0` hidden, `+1.0` List `≡`, `-1.0` Card).
+    pub list_tab_mode: f32,
 }
 
 impl Default for MenuBoardPresentParams {
@@ -512,6 +555,7 @@ impl Default for MenuBoardPresentParams {
             tab_rect: [0.0; 4],
             tab_dir: 1.0,
             ar_text_lift: 0.0,
+            list_tab_mode: 0.0,
         }
     }
 }
@@ -635,6 +679,40 @@ mod tests {
         assert_eq!(
             tbl.lookup_with_hint(0x2000_0250, &mut hint_from_inner),
             TagLookup::InArena(Some(outer))
+        );
+    }
+
+    #[test]
+    fn command_tag_table_lookup_in_list_resets_gaps_and_preserves_jump0_outside() {
+        let tag = DrawTag {
+            model_hash: fnv1a64("ListModel"),
+            node_hash: 0,
+            mat_hash: 0,
+            is_text: false,
+            target_id: 1,
+        };
+        let tbl = CommandTagTable::from_spans(
+            vec![CommandTagSpan {
+                start_paddr: 0x2000_0100,
+                end_paddr: 0x2000_0200,
+                tag,
+            }],
+            HashMap::new(),
+        );
+        let mut hint = 0usize;
+        assert_eq!(
+            tbl.lookup_in_list(0x2000_0140, 0x2000_0000, 0x2000_0500, &mut hint),
+            TagLookup::InArena(Some(tag))
+        );
+        // Past the final span, still inside [list_paddr, list_end): must reset to InArena(None).
+        assert_eq!(
+            tbl.lookup_in_list(0x2000_0380, 0x2000_0000, 0x2000_0500, &mut hint),
+            TagLookup::InArena(None)
+        );
+        // Outside [list_paddr, list_end) (e.g. JUMP0 target): must return OutsideArena.
+        assert_eq!(
+            tbl.lookup_in_list(0x2050_0000, 0x2000_0000, 0x2000_0500, &mut hint),
+            TagLookup::OutsideArena
         );
     }
 }

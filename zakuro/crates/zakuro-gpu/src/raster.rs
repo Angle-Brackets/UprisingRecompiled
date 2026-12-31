@@ -5758,6 +5758,30 @@ fn adjust_idol_toss_top(
 /// - `None`: let the caller continue with normal rasterization (`Vertices::Raw` stays fast).
 /// - `Some(None)`: `Vertices::Raw` needs CPU shading so vertex transforms/bbox/chroma mask can run.
 /// - `Some(Some(n))`: draw was handled (hidden, chroma-masked, or transformed & rasterized).
+/// Exact homogeneous clip-space linear map equivalent to `nx = px + (x - px) * sx + ox`,
+/// `ny = py + (y - py) * sy + oy` for ALL finite `w` (including `w <= 0` behind the near
+/// plane so large 3D floor quads like `maru_kage` stay locked to their 3D model when clipped).
+#[inline]
+fn apply_clip_transform_to_verts(
+    verts: &mut [Vertex],
+    scr_w: f32,
+    scr_h: f32,
+    sx: f32,
+    sy: f32,
+    ox: f32,
+    oy: f32,
+    px: f32,
+    py: f32,
+) {
+    let cy = 1.0 - sy - 2.0 * (py * (1.0 - sy) + oy) / scr_h;
+    let cx = 1.0 - sx - 2.0 * (px * (1.0 - sx) + ox) / scr_w;
+    for v in verts.iter_mut() {
+        let w = v.clip[3];
+        v.clip[0] = sy * v.clip[0] + cy * w;
+        v.clip[1] = sx * v.clip[1] + cx * w;
+    }
+}
+
 fn apply_menu_board_draw<M: GpuMemory>(
     registers: &[u32],
     memory: &mut M,
@@ -5933,7 +5957,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
         true
     } else if let Some(action) = &matched_action {
         match action {
-            NodeAction::Keep => false,
+            NodeAction::Keep => screen == BoardScreen::Bottom && modal_seen,
             NodeAction::Hide => maybe_fade && !is_explicit_hide,
             NodeAction::PaintChroma { .. } | NodeAction::Transform { .. } | NodeAction::ModalLatch => true,
         }
@@ -5946,20 +5970,19 @@ fn apply_menu_board_draw<M: GpuMemory>(
         return Some(None);
     }
 
-    if screen == BoardScreen::Bottom
-        && !resources.portraits.menu_board_bot_painted
-        && spec.chroma_key != ChromaKey::None
-    {
+    if screen == BoardScreen::Bottom && !resources.portraits.menu_board_bot_painted {
         resources.portraits.menu_board_bot_painted = true;
         resources.portraits.menu_board_modal_seen = false;
-        let [r, g, b] = spec.chroma_key.as_rgb();
-        let mut cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
-            clip: [x, y, 0.0, 1.0],
-            color: [r, g, b, 1.0],
-            quaternion: [0.0, 0.0, 0.0, 1.0],
-            ..Default::default()
-        });
-        let _ = rasterize_solid_mask(registers, memory, resources, &mut cover, spec.chroma_key.as_abgr());
+        if spec.chroma_key != ChromaKey::None {
+            let [r, g, b] = spec.chroma_key.as_rgb();
+            let mut cover: [Vertex; 3] = [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]].map(|[x, y]| Vertex {
+                clip: [x, y, 0.0, 1.0],
+                color: [r, g, b, 1.0],
+                quaternion: [0.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            });
+            let _ = rasterize_solid_mask(registers, memory, resources, &mut cover, spec.chroma_key.as_abgr());
+        }
     }
 
     if is_explicit_hide {
@@ -5974,7 +5997,6 @@ fn apply_menu_board_draw<M: GpuMemory>(
             !v.clip[0].is_finite()
                 || !v.clip[1].is_finite()
                 || !v.clip[3].is_finite()
-                || v.clip[3] <= 1e-4
         })
     {
         return None;
@@ -5990,21 +6012,32 @@ fn apply_menu_board_draw<M: GpuMemory>(
         let by = (v.clip[1] / w * 0.5 + 0.5) * scr_w;
         [scr_w - by, scr_h - bx]
     };
-    let set_xy = |v: &mut Vertex, nx: f32, ny: f32| {
-        let w = v.clip[3];
-        v.clip[0] = ((scr_h - ny) / (scr_h * 0.5) - 1.0) * w;
-        v.clip[1] = ((scr_w - nx) / (scr_w * 0.5) - 1.0) * w;
-    };
+    // Exact homogeneous clip-space linear map equivalent to `nx = px + (x - px) * sx + ox`,
+    // `ny = py + (y - py) * sy + oy` for ALL finite `w` (including `w <= 0` behind the near
+    // plane so large 3D floor quads like `maru_kage` stay locked to their 3D model when clipped).
+    let apply_clip_transform =
+        |verts: &mut [Vertex], sx: f32, sy: f32, ox: f32, oy: f32, px: f32, py: f32| {
+            apply_clip_transform_to_verts(verts, scr_w, scr_h, sx, sy, ox, oy, px, py);
+        };
 
     let (mut left, mut upper, mut right, mut lower) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let mut any_in_front = false;
     for v in &shaded {
+        if v.clip[3] <= 1e-4 {
+            continue;
+        }
+        any_in_front = true;
         let [sx, sy] = to_xy(v);
         left = left.min(sx);
         upper = upper.min(sy);
         right = right.max(sx);
         lower = lower.max(sy);
     }
-    let draw_bbox = [left, upper, right, lower];
+    let draw_bbox = if any_in_front {
+        [left, upper, right, lower]
+    } else {
+        [0.0, 0.0, scr_w, scr_h]
+    };
 
     let rule_action = spec
         .rules
@@ -6016,6 +6049,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
     let explicit_hide_matched = tag.is_some() && matches!(rule_action, Some(NodeAction::Hide));
     if maybe_fade
         && !explicit_hide_matched
+        && any_in_front
         && (right - left) >= (scr_w - 20.0)
         && (lower - upper) >= (scr_h - 20.0)
     {
@@ -6034,10 +6068,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
         let dst_h = mh / bh * 240.0;
         let sx = dst_w / 320.0;
         let sy = dst_h / 240.0;
-        for v in verts.iter_mut() {
-            let [px, py] = to_xy(v);
-            set_xy(v, dst_x0 + px * sx, dst_y0 + py * sy);
-        }
+        apply_clip_transform(verts, sx, sy, dst_x0, dst_y0, 0.0, 0.0);
     };
 
     if let Some(action) = rule_action {
@@ -6068,12 +6099,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                         PivotKind::Origin => (0.0, 0.0),
                         PivotKind::Custom { x, y } => (x, y),
                     };
-                    for v in &mut shaded {
-                        let [x, y] = to_xy(v);
-                        let nx = px + (x - px) * scale_x + offset_x;
-                        let ny = py + (y - py) * scale_y + offset_y;
-                        set_xy(v, nx, ny);
-                    }
+                    apply_clip_transform(&mut shaded, scale_x, scale_y, offset_x, offset_y, px, py);
                 }
                 let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
                 let mut tris = if topology == 1 || topology == 2 {
@@ -6097,7 +6123,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                 if screen != BoardScreen::Bottom {
                     return None;
                 }
-                if right <= 0.0 || left >= scr_w || lower <= 0.0 || upper >= scr_h {
+                if any_in_front && (right <= 0.0 || left >= scr_w || lower <= 0.0 || upper >= scr_h) {
                     return Some(Some(0));
                 }
                 resources.portraits.menu_board_modal_seen = true;
@@ -6123,12 +6149,7 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     PivotKind::Origin => (0.0, 0.0),
                     PivotKind::Custom { x, y } => (x, y),
                 };
-                for v in &mut shaded {
-                    let [x, y] = to_xy(v);
-                    let nx = px + (x - px) * scale_x + offset_x;
-                    let ny = py + (y - py) * scale_y + offset_y;
-                    set_xy(v, nx, ny);
-                }
+                apply_clip_transform(&mut shaded, scale_x, scale_y, offset_x, offset_y, px, py);
                 if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
                     // Pixel-exact rotated PICA200 framebuffer scissor intersecting ColorTarget
                     // so curved/angled quads and spinning 3D drums clip crisply on Vulkan & software.
@@ -12741,6 +12762,8 @@ pub struct TextureCache {
     /// last seen dynamic input generation on `pack`, so binding/device swaps
     /// invalidate cached dynamic replacement lookups on the next command list.
     pack_generation: u64,
+    /// last seen generation of built-in dynamic UI patches (`PromptOverlay`, `RoundedAlphaMask`).
+    builtin_dynamic_generation: u64,
     rows: Vec<u8>,
 }
 
@@ -12800,6 +12823,12 @@ impl TextureCache {
         self.list += 1;
         self.write_epoch = 0;
         self.written.clear();
+        let bgen = crate::pack::builtin_dynamic_generation();
+        if bgen != self.builtin_dynamic_generation {
+            self.builtin_dynamic_generation = bgen;
+            self.entries.clear();
+            self.texels = 0;
+        }
         if let Some(pack) = self.pack.as_ref() {
             let gen = pack.dynamic_generation();
             if gen != self.pack_generation {
@@ -13271,7 +13300,10 @@ fn picture_for(
     }) {
         return Some(material);
     }
-    crate::pack::find_builtin(data, format, width, height, rows)
+    if let Some(mat) = crate::pack::find_builtin(data, format, width, height, rows) {
+        return Some(mat);
+    }
+    crate::pack::find_builtin_patched(data, texels, format, width, height, rows)
 }
 
 /// a quick hash of a texture's bytes, to notice when they change. four
@@ -15067,6 +15099,38 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
     if portraits_on() && !resources.portraits.adding {
         if read_float24(registers, REG_VIEWPORT_WIDTH) == 120.0 && read_float24(registers, REG_VIEWPORT_HEIGHT) == 200.0 {
             note_top_buffer(registers, resources);
+            // Globally remove the 3DS top-right battery indicator (`common_imsg` 256x128 La4
+            // in `[378..402, -2..16]`) BEFORE `MenuBoard` transforms untagged top draws so
+            // the blue battery icon never floats into merged hubs (Idols, How to Play, Treasure Hunt).
+            if may_be_top_battery_draw(registers, vertices.len()) {
+                #[cfg(feature = "vulkan")]
+                if matches!(vertices, Vertices::Raw { .. }) {
+                    return None;
+                }
+                if let Some(shaded) = shaded_in_order(registers, vertices.clone()) {
+                    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
+                    let strip_wifi = resources.portraits.together_hud_active
+                        || together_menu_live(&resources.portraits);
+                    let (filter, saw_battery) =
+                        filter_top_battery_triangles(&shaded, topology, strip_wifi);
+                    if saw_battery && !resources.portraits.in_battle {
+                        resources.portraits.frontend_menu_seen = true;
+                    }
+                    match filter {
+                        TopHudFilter::KeepAll => {}
+                        TopHudFilter::CullAll => return Some(0),
+                        TopHudFilter::KeepSubset(kept) => {
+                            let mut regs_buf = copy_regs(registers);
+                            let regs = &mut regs_buf[..registers.len()];
+                            regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
+                            resources.portraits.adding = true;
+                            let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
+                            resources.portraits.adding = false;
+                            return res;
+                        }
+                    }
+                }
+            }
             if resources.portraits.menu_board.is_some()
                 && !resources.portraits.menu_override
             {
@@ -15268,38 +15332,6 @@ fn rasterize_now_inner<M: GpuMemory>(registers: &[u32], memory: &mut M, resource
                         return res;
                     }
                     return Some(0);
-                }
-            }
-            // Globally remove the 3DS top-right battery indicator (`common_imsg` 256x128 La4
-            // in `[378..402, -2..16]`) across battles and menus while still recording
-            // `frontend_menu_seen` outside of battle.
-            if may_be_top_battery_draw(registers, vertices.len()) {
-                #[cfg(feature = "vulkan")]
-                if matches!(vertices, Vertices::Raw { .. }) {
-                    return None;
-                }
-                if let Some(shaded) = shaded_in_order(registers, vertices.clone()) {
-                    let topology = (registers[REG_PRIMITIVE_CONFIG] >> 8) & 3;
-                    let strip_wifi = resources.portraits.together_hud_active
-                        || together_menu_live(&resources.portraits);
-                    let (filter, saw_battery) =
-                        filter_top_battery_triangles(&shaded, topology, strip_wifi);
-                    if saw_battery && !resources.portraits.in_battle {
-                        resources.portraits.frontend_menu_seen = true;
-                    }
-                    match filter {
-                        TopHudFilter::KeepAll => {}
-                        TopHudFilter::CullAll => return Some(0),
-                        TopHudFilter::KeepSubset(kept) => {
-                            let mut regs_buf = copy_regs(registers);
-                            let regs = &mut regs_buf[..registers.len()];
-                            regs[REG_PRIMITIVE_CONFIG] &= !(3 << 8);
-                            resources.portraits.adding = true;
-                            let res = rasterize(regs, memory, resources, Vertices::Shaded(&kept));
-                            resources.portraits.adding = false;
-                            return res;
-                        }
-                    }
                 }
             }
             if !resources.portraits.in_battle && is_title_sky(registers) {
@@ -23820,5 +23852,45 @@ pub(crate) mod tests {
             assert_eq!(sample_bot(&mut memory, 1, 170), [255, 0, 255, 255], "sub={sub} modal={modal} exterior (1, 170) stays magenta");
             assert_eq!(sample_bot(&mut memory, 20, 215), [255, 0, 255, 255], "sub={sub} modal={modal} footer (20, 215) stays magenta");
         }
+    }
+
+    #[test]
+    fn homogeneous_clip_transform_matches_perspective_and_preserves_non_positive_w() {
+        let (scr_w, scr_h) = (400.0_f32, 240.0_f32);
+        let (sx, sy, ox, oy, px, py) = (0.86_f32, 0.86_f32, -68.0_f32, 8.0_f32, 200.0_f32, 120.0_f32);
+        let to_xy = |c: [f32; 4]| -> [f32; 2] {
+            let bx = (c[0] / c[3] * 0.5 + 0.5) * scr_h;
+            let by = (c[1] / c[3] * 0.5 + 0.5) * scr_w;
+            [scr_w - by, scr_h - bx]
+        };
+
+        let mut verts = vec![
+            Vertex { clip: [0.3, -0.4, 0.2, 2.5], ..Vertex::default() },
+            Vertex { clip: [-0.8, 0.6, 0.0, 0.0], ..Vertex::default() },
+            Vertex { clip: [0.5, -0.25, -0.5, -1.5], ..Vertex::default() },
+        ];
+        let orig_xy = to_xy(verts[0].clip);
+        let orig_zero_w = verts[1].clip;
+        let orig_neg_w = verts[2].clip;
+
+        apply_clip_transform_to_verts(&mut verts, scr_w, scr_h, sx, sy, ox, oy, px, py);
+
+        // Positive w matches perspective-divided target exactly.
+        let new_xy = to_xy(verts[0].clip);
+        let exp_x = px + (orig_xy[0] - px) * sx + ox;
+        let exp_y = py + (orig_xy[1] - py) * sy + oy;
+        assert!((new_xy[0] - exp_x).abs() < 1e-4, "x: {} vs {}", new_xy[0], exp_x);
+        assert!((new_xy[1] - exp_y).abs() < 1e-4, "y: {} vs {}", new_xy[1], exp_y);
+        assert_eq!(verts[0].clip[3], 2.5);
+
+        // w == 0 scales linearly without NaN/Inf.
+        assert!((verts[1].clip[0] - sy * orig_zero_w[0]).abs() < 1e-6);
+        assert!((verts[1].clip[1] - sx * orig_zero_w[1]).abs() < 1e-6);
+        assert_eq!(verts[1].clip[3], 0.0);
+
+        // w < 0 transforms finitely and preserves w and z.
+        assert!(verts[2].clip[0].is_finite() && verts[2].clip[1].is_finite());
+        assert_eq!(verts[2].clip[2], orig_neg_w[2]);
+        assert_eq!(verts[2].clip[3], orig_neg_w[3]);
     }
 }

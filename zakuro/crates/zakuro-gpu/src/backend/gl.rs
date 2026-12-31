@@ -728,7 +728,7 @@ impl Presenter for GlPresenter {
                                     [
                                         self.menu_board_params.tab_dir,
                                         self.menu_board_params.ar_text_lift,
-                                        0.0,
+                                        self.menu_board_params.list_tab_mode,
                                         0.0,
                                     ],
                                 );
