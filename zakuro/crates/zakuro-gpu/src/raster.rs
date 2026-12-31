@@ -6176,6 +6176,18 @@ fn apply_menu_board_draw<M: GpuMemory>(
                             PivotKind::Custom { x, y } => (x, y),
                         };
                         apply_clip_transform(&mut verts, scale_x, scale_y, offset_x, offset_y, px, py);
+                        let mut regs_buf;
+                        let eff_regs: &[u32] = if scale_x * scale_y < 0.0 {
+                            regs_buf = copy_regs(&base_regs[..registers.len()]);
+                            let cull = regs_buf[REG_FACE_CULLING] & 3;
+                            if cull == 1 || cull == 2 {
+                                regs_buf[REG_FACE_CULLING] =
+                                    (regs_buf[REG_FACE_CULLING] & !3) | (3 - cull);
+                            }
+                            &regs_buf[..registers.len()]
+                        } else {
+                            &base_regs[..registers.len()]
+                        };
                         if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
                             let sl = (scr_h - cy1).floor().max(0.0) as i32;
                             let sr = (scr_h - cy0).ceil().min(scr_h) as i32;
@@ -6186,13 +6198,13 @@ fn apply_menu_board_draw<M: GpuMemory>(
                             }
                             let prev_scissor = resources.portraits.menu_board_scissor.replace([sl, sb, sr, st]);
                             resources.portraits.adding = true;
-                            let res = rasterize(&base_regs[..registers.len()], memory, resources, Vertices::Shaded(&verts));
+                            let res = rasterize(eff_regs, memory, resources, Vertices::Shaded(&verts));
                             resources.portraits.adding = false;
                             resources.portraits.menu_board_scissor = prev_scissor;
                             total_pixels += res.unwrap_or(0);
                         } else {
                             resources.portraits.adding = true;
-                            let res = rasterize(&base_regs[..registers.len()], memory, resources, Vertices::Shaded(&verts));
+                            let res = rasterize(eff_regs, memory, resources, Vertices::Shaded(&verts));
                             resources.portraits.adding = false;
                             total_pixels += res.unwrap_or(0);
                         }
@@ -6333,6 +6345,18 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     lower,
                 );
                 apply_clip_transform(&mut shaded, scale_x, scale_y, offset_x, effective_oy, px, py);
+                let mut regs_buf;
+                let eff_regs: &[u32] = if scale_x * scale_y < 0.0 {
+                    regs_buf = copy_regs(registers);
+                    let cull = regs_buf[REG_FACE_CULLING] & 3;
+                    if cull == 1 || cull == 2 {
+                        regs_buf[REG_FACE_CULLING] =
+                            (regs_buf[REG_FACE_CULLING] & !3) | (3 - cull);
+                    }
+                    &regs_buf[..registers.len()]
+                } else {
+                    registers
+                };
                 if let Some([cx0, cy0, cx1, cy1]) = clip_rect {
                     // Pixel-exact rotated PICA200 framebuffer scissor intersecting ColorTarget
                     // so curved/angled quads and spinning 3D drums clip crisply on Vulkan & software.
@@ -6345,13 +6369,13 @@ fn apply_menu_board_draw<M: GpuMemory>(
                     }
                     let prev_scissor = resources.portraits.menu_board_scissor.replace([sl, sb, sr, st]);
                     resources.portraits.adding = true;
-                    let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+                    let res = rasterize(eff_regs, memory, resources, Vertices::Shaded(&shaded));
                     resources.portraits.adding = false;
                     resources.portraits.menu_board_scissor = prev_scissor;
                     return Some(res);
                 }
                 resources.portraits.adding = true;
-                let res = rasterize(registers, memory, resources, Vertices::Shaded(&shaded));
+                let res = rasterize(eff_regs, memory, resources, Vertices::Shaded(&shaded));
                 resources.portraits.adding = false;
                 return Some(res);
             }

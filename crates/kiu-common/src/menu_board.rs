@@ -287,12 +287,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_menu_boards_parse_all_twenty_screens() {
+    fn embedded_menu_boards_parse_all_twenty_two_screens() {
         let reg = MenuBoardRegistry::parse_toml(EMBEDDED_MENU_BOARDS_TOML)
             .expect("embedded menu_boards.toml must parse");
-        assert_eq!(reg.len(), 20);
+        assert_eq!(reg.len(), 22);
         for id in [
-            8u8, 10, 11, 12, 13, 16, 17, 19, 21, 22, 23, 24, 36, 38, 39, 46, 47, 48, 54, 212,
+            8u8, 10, 11, 12, 13, 16, 17, 19, 21, 22, 23, 24, 36, 38, 39, 41, 46, 47, 48, 50, 54,
+            212,
         ] {
             let spec = reg.get(id).expect("board missing");
             assert!(!spec.name.is_empty());
@@ -485,7 +486,7 @@ mod tests {
             Some((20, 220))
         );
         assert_eq!(
-            touch_on_menu_board(1280, 720, 426.66666, false, &hunt, false, false, 1008.0, 342.0),
+            touch_on_menu_board(1280, 720, 426.66666, false, &hunt, false, false, 908.0, 369.0),
             Some((160, 120))
         );
         assert_eq!(
@@ -552,7 +553,7 @@ mod tests {
         // Right-column Options submenus: pinned Back (72, 660), content center, inert left showcase.
         for (id, cx, cy) in [
             (19u8, 848.0, 306.0),
-            (21, 832.0, 306.0),
+            (21, 968.0, 306.0),
             (22, 840.0, 312.0),
             (24, 840.0, 330.0),
             (39, 840.0, 348.0),
@@ -588,6 +589,48 @@ mod tests {
         assert_eq!(
             touch_on_menu_board(1280, 720, 426.66666, false, &sub, false, false, 640.0, 690.0),
             None
+        );
+
+        // StreetPass Hub (41) & View Gems (50): pinned Back, right-column controls, Pouch hitbox, inert left showcase, modal remap.
+        let sp_hub = lookup_board(41).expect("StreetPass Hub board");
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_hub, false, false, 59.2, 684.0),
+            Some((24, 220))
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_hub, false, false, 1056.0, 300.0),
+            Some((160, 120))
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_hub, false, false, 1199.0, 460.0),
+            Some((284, 209))
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_hub, false, false, 300.0, 360.0),
+            None
+        );
+
+        let sp_view = lookup_board(50).expect("View Gems board");
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_view, false, false, 59.2, 684.0),
+            Some((24, 220))
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_view, false, false, 1032.0, 396.0),
+            Some((160, 120))
+        );
+        // Centered scrollbar track (`offset_x = 80.0`, `offset_y = 12.0`, `scale = 0.405/0.54`).
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_view, false, false, 960.0, 487.0),
+            Some((160, 176))
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_view, false, false, 300.0, 360.0),
+            None
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_view, true, false, 640.0, 360.0),
+            Some((160, 120))
         );
     }
 }

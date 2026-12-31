@@ -6612,11 +6612,12 @@ unsafe fn copy_hash_string_in_place(ctx: &mut Context, dst: u32, src: u32) {
     }
 }
 
-/// Patches `MenuOptionOther`'s in-RAM D-pad navigation list to bypass `itunomani` (SpotPass).
+/// Patches `MenuOptionOther`'s in-RAM D-pad navigation list to bypass `caption` (Subtitles)
+/// and `itunomani` (SpotPass).
 unsafe fn patch_opt_other_nav_list(
     ctx: &mut Context,
     list_ptr: u32,
-    caption_hs: u32,
+    name_hs: u32,
     secret_hs: u32,
     return_hs: u32,
     story_cleared: bool,
@@ -6625,7 +6626,7 @@ unsafe fn patch_opt_other_nav_list(
         return;
     }
     unsafe {
-        let caption_hash = mem_read32(ctx, caption_hs);
+        let name_hash = mem_read32(ctx, name_hs);
         let secret_hash = mem_read32(ctx, secret_hs);
         let return_hash = mem_read32(ctx, return_hs);
         let sentinel = mem_read32(ctx, list_ptr);
@@ -6638,20 +6639,24 @@ unsafe fn patch_opt_other_nav_list(
             if valid_kiu_ptr(item) && item != sentinel {
                 let body_hash = mem_read32(ctx, item.wrapping_add(0x0C));
                 if story_cleared {
-                    if body_hash == caption_hash {
+                    if body_hash == name_hash {
                         // down -> secret, downLeft -> return
                         copy_hash_string_in_place(ctx, item.wrapping_add(0xBC), secret_hs);
                         copy_hash_string_in_place(ctx, item.wrapping_add(0x16C), return_hs);
-                    } else if body_hash == secret_hash || body_hash == return_hash {
-                        // up -> caption
-                        copy_hash_string_in_place(ctx, item.wrapping_add(0x90), caption_hs);
+                    } else if body_hash == secret_hash {
+                        // up -> name
+                        copy_hash_string_in_place(ctx, item.wrapping_add(0x90), name_hs);
+                    } else if body_hash == return_hash {
+                        // up -> secret
+                        copy_hash_string_in_place(ctx, item.wrapping_add(0x90), secret_hs);
                     }
-                } else if body_hash == caption_hash {
-                    // down -> return
+                } else if body_hash == name_hash {
+                    // down -> return, downLeft -> return
                     copy_hash_string_in_place(ctx, item.wrapping_add(0xBC), return_hs);
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0x16C), return_hs);
                 } else if body_hash == return_hash {
-                    // up -> caption
-                    copy_hash_string_in_place(ctx, item.wrapping_add(0x90), caption_hs);
+                    // up -> name
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0x90), name_hs);
                 }
             }
             let next = mem_read32(ctx, node.wrapping_add(4));
@@ -6874,15 +6879,17 @@ def_override!(fn override_opt_ctrl_on_touch<R: KiuRegion>(aot_ctx: *mut AotExecC
 });
 
 // `MenuOptionOther::OnInit(r0=self)`:
-// Dummies out SpotPass (`itunomani`) completely (off-screen, unraycastable, bypassed in both
-// story-not-cleared and story-cleared D-pad nav lists) and nudges `Hidden Options` up to fill the gap.
+// Dummies out Subtitles (`caption`) and SpotPass (`itunomani`) completely (off-screen,
+// unraycastable, bypassed in both story-not-cleared and story-cleared D-pad nav lists)
+// and moves `Hidden Options` up right beneath `Profile` with exact native spacing.
 def_override!(fn override_opt_other_init<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let self_ptr = (*aot_ctx).ctx.r[0];
         let game_info = mem_read32(&mut (*aot_ctx).ctx, R::ADDRS.bss(KIU_GAME_INFO_GLOBAL_AOT));
         if valid_kiu_ptr(game_info) {
             let idx_addr = game_info.wrapping_add(0x2B560);
-            if mem_read32(&mut (*aot_ctx).ctx, idx_addr) == 2 {
+            let cur_idx = mem_read32(&mut (*aot_ctx).ctx, idx_addr);
+            if cur_idx == 1 || cur_idx == 2 {
                 mem_write32(&mut (*aot_ctx).ctx, idx_addr, 0);
             }
         }
@@ -6893,6 +6900,15 @@ def_override!(fn override_opt_other_init<R: KiuRegion>(aot_ctx: *mut AotExecCont
             let work_key = R::ADDRS.bss(KIU_MENU_WORK_KEY_AOT);
             {
                 let ctx = &mut (*aot_ctx).ctx;
+                let caption_actor = mem_read32(ctx, self_ptr.wrapping_add(0xEC));
+                if valid_kiu_ptr(caption_actor) {
+                    mem_write32(ctx, caption_actor.wrapping_add(0x78), 100.0_f32.to_bits());
+                    let work = find_actor_component(ctx, caption_actor, work_key);
+                    if valid_kiu_ptr(work) {
+                        let wf = mem_read32(ctx, work.wrapping_add(0x64));
+                        mem_write32(ctx, work.wrapping_add(0x64), wf | 0x4);
+                    }
+                }
                 let itu_actor = mem_read32(ctx, self_ptr.wrapping_add(0xE0));
                 if valid_kiu_ptr(itu_actor) {
                     mem_write32(ctx, itu_actor.wrapping_add(0x78), 100.0_f32.to_bits());
@@ -6910,11 +6926,11 @@ def_override!(fn override_opt_other_init<R: KiuRegion>(aot_ctx: *mut AotExecCont
                     let param = (*aot_ctx).ctx.r[0];
                     if valid_kiu_ptr(param) {
                         let ctx = &mut (*aot_ctx).ctx;
-                        let caption_hs = param.wrapping_add(0xF4);
+                        let name_hs = param.wrapping_add(0xC8);
                         let secret_hs = param.wrapping_add(0x178);
                         let return_hs = param.wrapping_add(0x1A4);
-                        patch_opt_other_nav_list(ctx, param.wrapping_add(0x3B4), caption_hs, secret_hs, return_hs, false);
-                        patch_opt_other_nav_list(ctx, param.wrapping_add(0x3CC), caption_hs, secret_hs, return_hs, true);
+                        patch_opt_other_nav_list(ctx, param.wrapping_add(0x3B4), name_hs, secret_hs, return_hs, false);
+                        patch_opt_other_nav_list(ctx, param.wrapping_add(0x3CC), name_hs, secret_hs, return_hs, true);
                     }
                 }
             }
@@ -6926,7 +6942,7 @@ def_override!(fn override_opt_other_init<R: KiuRegion>(aot_ctx: *mut AotExecCont
                     if valid_kiu_ptr(secret_actor) {
                         let y = read_f32(ctx, secret_actor.wrapping_add(0x78));
                         if y.is_finite() && y < 50.0 {
-                            mem_write32(ctx, secret_actor.wrapping_add(0x78), (y + 3.1_f32).to_bits());
+                            mem_write32(ctx, secret_actor.wrapping_add(0x78), (y + 6.2_f32).to_bits());
                         }
                     }
                 }

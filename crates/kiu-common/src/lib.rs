@@ -5703,9 +5703,9 @@ mod tests {
         let pre_i3 = ui.pre_frame(&flags, &mut mem, 0, false);
         assert!(pre_i3.menu_board_collapse_t < 1.0);
 
-        // Transitioning Idols (46) -> unmerged dual menu (41) switches straight to `LargeTop`
+        // Transitioning Idols (46) -> unmerged dual menu (52) switches straight to `LargeTop`
         // and resets `menu_board_collapsed` / `menu_board_collapse_t`.
-        mem.write_bytes(0x0821_0000 + 0x72C, &41u32.to_le_bytes());
+        mem.write_bytes(0x0821_0000 + 0x72C, &52u32.to_le_bytes());
         flags.on_menu_board_gpu_id.store(0, Ordering::Release);
         let pre_a = ui.pre_frame(&flags, &mut mem, 0, false);
         assert!(!ui.menu_board_collapsed);

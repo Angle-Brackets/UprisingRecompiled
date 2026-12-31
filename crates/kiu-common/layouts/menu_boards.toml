@@ -1058,12 +1058,12 @@ is_text = true
 action = { type = "transform", scale_x = 0.60, scale_y = 0.60, offset_x = -140.0, offset_y = 58.0, pivot = { kind = "center" } }
 
 # Weapon reward (`MenStockroomUp0012` + `UpGet2_2`): 3D weapon above, readable 1:1 stats bars below,
-# clipped cleanly left of the 12x10 grid and completely above the cream objective card!
+# clipped cleanly left of the enlarged 12x10 grid and completely above the cream objective card!
 [[boards.rules]]
 screen = "top"
 model = "MenStockroomUp0012"
 node = "CAPBG"
-action = { type = "transform", scale_x = 0.54, scale_y = 0.58, offset_x = -82.0, offset_y = -42.0, pivot = { kind = "center" }, clip_rect = [0.0, 0.0, 234.0, 240.0] }
+action = { type = "transform", scale_x = 0.54, scale_y = 0.58, offset_x = -82.0, offset_y = -42.0, pivot = { kind = "center" }, clip_rect = [0.0, 0.0, 194.0, 240.0] }
 
 [[boards.rules]]
 screen = "top"
@@ -1125,11 +1125,11 @@ screen = "bottom"
 model = "MenStockroomBt9999"
 action = { type = "transform", scale_x = 0.525, scale_y = 0.70, offset_x = 2.0, offset_y = 0.0, pivot = { kind = "custom", x = 0.0, y = 240.0 }, touch_box = [0.0, 194.0, 56.0, 240.0] }
 
-# Lift 12x10 mural grid, feathers, L/R tabs & counter neatly right, giving the left showcase more room.
+# Enlarge 12x10 mural grid, feathers, L/R tabs & counter neatly right at 1:1 square pixels (`0.555/0.74 = 0.75`).
 [[boards.rules]]
 screen = "bottom"
 model = "*"
-action = { type = "transform", scale_x = 0.405, scale_y = 0.54, offset_x = 92.0, offset_y = -6.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+action = { type = "transform", scale_x = 0.555, scale_y = 0.74, offset_x = 67.0, offset_y = 3.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
 
 # ---------------------------------------------------------------------------
 # MenuID 19 — Controls / More Controls (190.zrc)
@@ -1238,11 +1238,19 @@ screen = "bottom"
 model = "MenOptionSoundBt9999"
 action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "origin" }, touch_box = [0.0, 194.0, 56.0, 240.0] }
 
-# Sliders, handle, Sound Test, soundBase, and all slider text labels in rigid 1:1 lockstep (`0.525/0.70 = 0.75`).
+# Mirror `soundBase` enclosing frame horizontally so its flat edge aligns flush with the right screen edge
+# and its ornate left curve cleanly encloses the full width of the MUSIC/SFX/VOICE bars.
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionSoundBt0001"
+is_text = false
+action = { type = "transform", scale_x = -0.68, scale_y = 0.72, offset_x = 64.0, offset_y = -18.0, pivot = { kind = "center" } }
+
+# Sliders, handle, Sound Test, `soundBase` text labels (`<-Lower` / `Higher->`), and slider text un-mirrored in rigid 1:1 lockstep (`0.495/0.66 = 0.75`).
 [[boards.rules]]
 screen = "bottom"
 model = "*"
-action = { type = "transform", scale_x = 0.525, scale_y = 0.70, offset_x = 48.0, offset_y = -18.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+action = { type = "transform", scale_x = 0.495, scale_y = 0.66, offset_x = 82.0, offset_y = -18.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
 
 # ---------------------------------------------------------------------------
 # MenuID 22 — Other Options (220.zrc)
@@ -1264,6 +1272,11 @@ action = { type = "keep" }
 
 [[boards.rules]]
 screen = "top"
+model = "MenOptionOtherUp0002"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "top"
 model = "MenOptionOtherUp0005"
 action = { type = "hide" }
 
@@ -1277,7 +1290,18 @@ screen = "bottom"
 model = "MenOptionOtherBt0000"
 action = { type = "hide" }
 
-# Dummy out SpotPass (`itunomani`), its label text, and its confirmation modal.
+# Dummy out Subtitles (`caption`) and SpotPass (`itunomani`), their label text, and confirmation modal.
+[[boards.rules]]
+screen = "bottom"
+model = "MenOptionOtherBt0002"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "caption"
+is_text = true
+action = { type = "hide" }
+
 [[boards.rules]]
 screen = "bottom"
 model = "MenOptionOtherBt0004"
@@ -1445,3 +1469,237 @@ action = { type = "transform", scale_x = 0.75, scale_y = 1.0, offset_x = 0.0, of
 screen = "bottom"
 model = "*"
 action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 50.0, offset_y = -4.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 41 — StreetPass Weapon Gems Hub (410.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 41
+name = "Weapon Gems Hub"
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+# Full-bleed StreetPass sky/mail backdrop + title bar + bottom help strip + (X)/(Y) pills.
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0666"
+action = { type = "keep" }
+
+# Keep top title bar text and bottom `(X)` / `(Y)` / help strip text glued to their bars.
+[[boards.rules]]
+screen = "top"
+model = "*"
+is_text = true
+native_bbox = [0.0, 0.0, 400.0, 34.0]
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+is_text = true
+native_bbox = [0.0, 182.0, 400.0, 240.0]
+action = { type = "keep" }
+
+# Shift 3D Outbox gem, sender profile card, toast banner (`up_info`), empty prompt (`up_help_line`),
+# Weapon Status overlay, and mid-screen text cleanly left with generous scale.
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0002"
+action = { type = "transform", scale_x = 0.66, scale_y = 0.66, offset_x = -72.0, offset_y = -2.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "up_info"
+is_text = true
+action = { type = "transform", scale_x = 0.66, scale_y = 0.66, offset_x = -72.0, offset_y = -2.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "up_help_line"
+is_text = true
+action = { type = "transform", scale_x = 0.74, scale_y = 0.74, offset_x = -62.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0003"
+action = { type = "transform", scale_x = 0.52, scale_y = 0.52, offset_x = -84.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "transform", scale_x = 0.52, scale_y = 0.52, offset_x = -84.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+# Hide flat bottom background.
+[[boards.rules]]
+screen = "bottom"
+model = "MenCmnBg0000"
+action = { type = "hide" }
+
+# Pin compact Back arrow bottom-left inside the black footer bar, clear of `(X) Weapon Status`.
+[[boards.rules]]
+screen = "bottom"
+model = "CmnBack0000"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 4.0, offset_y = 0.0, pivot = { kind = "custom", x = 0.0, y = 240.0 }, touch_box = [0.0, 194.0, 60.0, 240.0] }
+
+# Pull the gathered-gems Pouch + counter inside the right screen edge, cleanly above `(Y) Help`.
+[[boards.rules]]
+screen = "bottom"
+model = "MenPresentSeedBt0004"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 84.0, offset_y = -20.0, pivot = { kind = "center" }, touch_box = [248.0, 178.0, 320.0, 240.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "bag"
+is_text = true
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 84.0, offset_y = -20.0, pivot = { kind = "center" } }
+
+# Place CREATE GEM / FUSE GEMS / VIEW GEMS on the right column at 1:1 square pixels (`0.45/0.60 = 0.75`).
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 104.0, offset_y = -20.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 50 — View Weapon Gems (500.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 50
+name = "View Gems"
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+# Full-bleed StreetPass backdrop + title bar + bottom help strip + (X) pill.
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0000"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0666"
+action = { type = "keep" }
+
+# Heart Pouch + heart count (`UpHeart`) + conversion amount (`UpHeartCount`) MUST precede
+# the bottom `native_bbox` `keep` rule since their native positions sit in `y = 182..240`.
+[[boards.rules]]
+screen = "top"
+model = "MenPreSdListUp0102"
+action = { type = "transform", scale_x = 0.50, scale_y = 0.50, offset_x = 76.0, offset_y = -120.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpHeart"
+is_text = true
+action = { type = "transform", scale_x = 0.50, scale_y = 0.50, offset_x = 76.0, offset_y = -120.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenPreSdListUp0555"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.54, offset_x = -93.0, offset_y = 4.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "UpHeartCount"
+is_text = true
+action = { type = "transform", scale_x = 0.54, scale_y = 0.54, offset_x = -93.0, offset_y = 4.0, pivot = { kind = "center" } }
+
+# Lock sender stats card text (`UpSeed`) to enlarged `MenPresentSeedUp0002` (above bottom `native_bbox` `keep`).
+[[boards.rules]]
+screen = "top"
+model = "UpSeed"
+is_text = true
+action = { type = "transform", scale_x = 0.54, scale_y = 0.54, offset_x = -93.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+# Keep top title bar text and bottom `(X)` / help strip text glued to their bars.
+[[boards.rules]]
+screen = "top"
+model = "*"
+is_text = true
+native_bbox = [0.0, 0.0, 400.0, 34.0]
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+is_text = true
+native_bbox = [0.0, 182.0, 400.0, 240.0]
+action = { type = "keep" }
+
+# Shift 3D gem & sender card cleanly into the left half; keep Weapon Status fitted before cabinet.
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0002"
+action = { type = "transform", scale_x = 0.54, scale_y = 0.54, offset_x = -93.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0003"
+action = { type = "transform", scale_x = 0.44, scale_y = 0.44, offset_x = -102.0, offset_y = 4.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "transform", scale_x = 0.44, scale_y = 0.44, offset_x = -102.0, offset_y = 4.0, pivot = { kind = "center" } }
+
+# Hide ONLY the flat bottom background plane, keeping scrollbar (`NN_B0700`, `NN_B0701`) visible.
+[[boards.rules]]
+screen = "bottom"
+model = "MenPreSdListBt0000"
+node = "Plt_MenPreSdListBt0017"
+action = { type = "hide" }
+
+# Center the horizontal scrollbar (`NN_B0700` track + `NN_B0701` thumb) directly underneath the 5x3 cabinet.
+[[boards.rules]]
+screen = "bottom"
+model = "MenPreSdListBt0000"
+action = { type = "transform", scale_x = 0.405, scale_y = 0.54, offset_x = 80.0, offset_y = 12.0, pivot = { kind = "center" }, touch_box = [16.0, 160.0, 316.0, 192.0] }
+
+# Latch Convert / Caution confirmation modals.
+[[boards.rules]]
+screen = "bottom"
+model = "MenCmnWindow0000"
+action = { type = "modal_latch" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenPreSdListBt0100"
+action = { type = "modal_latch" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenPreSdListBt0103"
+action = { type = "modal_latch" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+after_modal = true
+action = { type = "modal_latch" }
+
+# Pin compact Back arrow bottom-left inside the black footer bar, clear of `(X) Weapon Status`.
+[[boards.rules]]
+screen = "bottom"
+model = "MenPresentSeedBt9999"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 4.0, offset_y = 0.0, pivot = { kind = "custom", x = 0.0, y = 240.0 }, touch_box = [0.0, 194.0, 60.0, 240.0] }
+
+# Wooden 5x3 shelf, scrollbar, Pouch, and Convert-to-Hearts chalice on the right at 1:1 square pixels (`0.405/0.54 = 0.75`).
+[[boards.rules]]
+screen = "bottom"
+model = "MenPreSdListBt0003"
+action = { type = "transform", scale_x = 0.405, scale_y = 0.54, offset_x = 98.0, offset_y = 12.0, pivot = { kind = "center" }, clip_rect = [0.0, 0.0, 312.0, 240.0], touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.405, scale_y = 0.54, offset_x = 98.0, offset_y = 12.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
