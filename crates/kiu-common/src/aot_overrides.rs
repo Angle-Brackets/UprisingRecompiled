@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use recomp_abi::{Context, EXIT_UNWIND};
 
-use zakuro_aot::runtime::{mem_read32, mem_read8, mem_write32, mem_write8};
+use zakuro_aot::runtime::{mem_read16, mem_read32, mem_read8, mem_write16, mem_write32, mem_write8};
 use zakuro_aot::{AotExecContext, CompileOptions, OverrideFn, PluginState};
 
 use crate::hints::{
@@ -196,33 +196,73 @@ static CHECKPOINT_MGR_PTR: AtomicU32 = AtomicU32::new(0);
 static CHECKPOINT_RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
 const CHECKPOINT_SUPPRESS_OFF: u32 = 0xAC4;
 
-#[derive(Clone, Copy, Default)]
-struct GroundCarrySlot {
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct DaybreakSlot {
     locate: u32,
+    /// Bits 31..2: 4-byte-aligned actor pointer.
+    /// Bit 0 (`1`): marked by `locate580` on current tick, cleared by `controller580`.
+    /// Bit 1 (`2`): physics completed on the paired second half-step, cleared by next first half-step.
     actor: u32,
-    elapsed_bits: u32,
+    elapsed: f32,
+    pose_valid: bool,
+    pose: [u32; 4],
+    normal: [u32; 3],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum GroundCarryAction {
+enum DaybreakLocateAction {
     PassThrough,
     SkipFirstHalf,
-    RunAccumulated { elapsed: f32, prev_elapsed_bits: u32 },
+    RunAccumulated {
+        idx: usize,
+        elapsed: f32,
+        prev_slot: DaybreakSlot,
+    },
 }
 
-struct GroundItemCarryTable {
-    slots: [GroundCarrySlot; 64],
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DaybreakControllerAction {
+    PassThrough,
+    SkipFirstHalf,
+    RunAccumulated {
+        idx: usize,
+        elapsed: f32,
+        prev_slot: DaybreakSlot,
+    },
 }
 
-impl GroundItemCarryTable {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaybreakContactState {
+    /// Slot tracked and waiting for paired second half-step (`contact580 == 0`).
+    Skip,
+    /// Slot tracked and physics completed on this pair (`contact580 == 1`).
+    Ready(usize),
+    /// Untracked or ineligible (`contact580 == 2`): run native unchanged.
+    PassThrough,
+}
+
+/// Exact port of Darkshade's `daybreak_only587.c` unified 64-slot table combining
+/// `carry573[64]` and `ground_pose581[64]` for Daybreak pieces (item IDs 58..=60).
+struct DaybreakCarryTable {
+    slots: [DaybreakSlot; 64],
+}
+
+impl DaybreakCarryTable {
     const fn new() -> Self {
         Self {
-            slots: [GroundCarrySlot { locate: 0, actor: 0, elapsed_bits: 0 }; 64],
+            slots: [DaybreakSlot {
+                locate: 0,
+                actor: 0,
+                elapsed: 0.0,
+                pose_valid: false,
+                pose: [0; 4],
+                normal: [0; 3],
+            }; 64],
         }
     }
 
     fn clear(&mut self) {
-        self.slots = [GroundCarrySlot::default(); 64];
+        self.slots = [DaybreakSlot::default(); 64];
     }
 
     fn forget(&mut self, locate: u32) {
@@ -231,40 +271,19 @@ impl GroundItemCarryTable {
         }
         for slot in &mut self.slots {
             if slot.locate == locate {
-                slot.locate = 0;
+                *slot = DaybreakSlot::default();
                 break;
             }
         }
     }
 
-    fn restore_elapsed(&mut self, locate: u32, actor: u32, prev_elapsed_bits: u32) {
-        if locate == 0 || prev_elapsed_bits == 0 {
-            return;
-        }
-        for slot in &mut self.slots {
-            if slot.locate == locate && slot.actor == actor {
-                slot.elapsed_bits = prev_elapsed_bits;
-                return;
-            }
-        }
-        for slot in &mut self.slots {
-            if slot.locate == 0 {
-                *slot = GroundCarrySlot {
-                    locate,
-                    actor,
-                    elapsed_bits: prev_elapsed_bits,
-                };
-                return;
-            }
+    fn restore_slot(&mut self, idx: usize, prev: DaybreakSlot) {
+        if idx < self.slots.len() {
+            self.slots[idx] = prev;
         }
     }
 
-    /// Exact port of Darkshade's `daybreak_physics313` (`ground_item_physics_v385.c`) 64-slot carry table.
-    fn step(&mut self, locate: u32, actor: u32, dt_bits: u32) -> GroundCarryAction {
-        if locate == 0 || dt_bits.wrapping_sub(1) >= 0x7F7F_FFFF {
-            self.forget(locate);
-            return GroundCarryAction::PassThrough;
-        }
+    fn locate_step(&mut self, locate: u32, actor: u32, dt: f32) -> DaybreakLocateAction {
         let mut found_idx: Option<usize> = None;
         let mut empty_idx: Option<usize> = None;
         for (i, slot) in self.slots.iter().enumerate() {
@@ -276,34 +295,122 @@ impl GroundItemCarryTable {
                 empty_idx = Some(i);
             }
         }
-        let idx = match found_idx {
-            Some(i) => i,
+        if !(dt > 0.0_f32 && dt < 1.0_f32) {
+            if let Some(i) = found_idx {
+                self.slots[i] = DaybreakSlot::default();
+            }
+            return DaybreakLocateAction::PassThrough;
+        }
+        let (idx, prev_slot) = match found_idx {
+            Some(i) => (i, self.slots[i]),
             None => match empty_idx {
                 Some(i) => {
-                    self.slots[i] = GroundCarrySlot { locate, actor, elapsed_bits: 0 };
-                    i
+                    self.slots[i] = DaybreakSlot {
+                        locate,
+                        ..DaybreakSlot::default()
+                    };
+                    (i, DaybreakSlot::default())
                 }
-                None => return GroundCarryAction::PassThrough,
+                None => return DaybreakLocateAction::PassThrough,
             },
         };
         let slot = &mut self.slots[idx];
-        if slot.actor != actor {
-            slot.actor = actor;
-            slot.elapsed_bits = 0;
+        if (slot.actor & !3) != actor {
+            slot.elapsed = 0.0_f32;
+            slot.pose_valid = false;
         }
-        if slot.elapsed_bits == 0 {
-            slot.elapsed_bits = dt_bits;
-            return GroundCarryAction::SkipFirstHalf;
+        slot.actor = actor | 1;
+        if !(slot.elapsed > 0.0_f32) {
+            slot.elapsed = dt;
+            return DaybreakLocateAction::SkipFirstHalf;
         }
-        let prev_elapsed_bits = slot.elapsed_bits;
-        let elapsed = f32::from_bits(prev_elapsed_bits) + f32::from_bits(dt_bits);
-        slot.elapsed_bits = 0;
-        GroundCarryAction::RunAccumulated { elapsed, prev_elapsed_bits }
+        let elapsed = slot.elapsed + dt;
+        slot.actor |= 2;
+        // Negative means physics completed; the controller consumes this step.
+        slot.elapsed = -elapsed;
+        DaybreakLocateAction::RunAccumulated { idx, elapsed, prev_slot }
+    }
+
+    fn update_locate_scaled(&mut self, idx: usize, locate: u32, actor: u32, scaled_elapsed: f32) {
+        if idx < self.slots.len()
+            && self.slots[idx].locate == locate
+            && (self.slots[idx].actor & !3) == actor
+        {
+            self.slots[idx].elapsed = -scaled_elapsed;
+        }
+    }
+
+    fn controller_step(&mut self, locate: u32, actor: u32) -> DaybreakControllerAction {
+        let Some(idx) = self.slots.iter().position(|s| s.locate == locate) else {
+            return DaybreakControllerAction::PassThrough;
+        };
+        let prev_slot = self.slots[idx];
+        let slot = &mut self.slots[idx];
+        let marked = (slot.actor & 1) != 0;
+        slot.actor &= !1;
+        if !marked || (slot.actor & !3) != actor {
+            slot.locate = 0;
+            slot.pose_valid = false;
+            return DaybreakControllerAction::PassThrough;
+        }
+        if slot.elapsed > 0.0_f32 {
+            return DaybreakControllerAction::SkipFirstHalf;
+        }
+        let elapsed = -slot.elapsed;
+        slot.elapsed = 0.0_f32;
+        DaybreakControllerAction::RunAccumulated { idx, elapsed, prev_slot }
+    }
+
+    fn contact(&self, locate: u32, actor: u32) -> DaybreakContactState {
+        for (i, slot) in self.slots.iter().enumerate() {
+            if slot.locate == locate && (slot.actor & !3) == actor {
+                return if (slot.actor & 2) != 0 {
+                    DaybreakContactState::Ready(i)
+                } else {
+                    DaybreakContactState::Skip
+                };
+            }
+        }
+        DaybreakContactState::PassThrough
+    }
+
+    fn floor_pose_matches(
+        &self,
+        idx: usize,
+        locate: u32,
+        actor: u32,
+        pose: [u32; 4],
+        normal: [u32; 3],
+    ) -> bool {
+        idx < self.slots.len()
+            && self.slots[idx].locate == locate
+            && (self.slots[idx].actor & !3) == actor
+            && self.slots[idx].pose_valid
+            && self.slots[idx].pose == pose
+            && self.slots[idx].normal == normal
+    }
+
+    fn store_floor_pose(
+        &mut self,
+        idx: usize,
+        locate: u32,
+        actor: u32,
+        pose: [u32; 4],
+        normal: [u32; 3],
+    ) {
+        if idx < self.slots.len()
+            && self.slots[idx].locate == locate
+            && (self.slots[idx].actor & !3) == actor
+        {
+            self.slots[idx].pose_valid = true;
+            self.slots[idx].pose = pose;
+            self.slots[idx].normal = normal;
+        }
     }
 }
 
-static GROUND_CARRY: std::sync::Mutex<GroundItemCarryTable> =
-    std::sync::Mutex::new(GroundItemCarryTable::new());
+static DAYBREAK_CARRY: std::sync::Mutex<DaybreakCarryTable> =
+    std::sync::Mutex::new(DaybreakCarryTable::new());
 
 /// Requests native 60 FPS gameplay simulation when eligible (disabled automatically
 /// in Together Mode and during foreground 30 FPS Moflex movies).
@@ -351,7 +458,7 @@ pub fn reset_60fps_runtime_state() {
     CHECKPOINT_OPEN_STEPS.store(0, Ordering::Relaxed);
     CHECKPOINT_MGR_PTR.store(0, Ordering::Relaxed);
     CHECKPOINT_RESTORE_PENDING.store(false, Ordering::Relaxed);
-    if let Ok(mut table) = GROUND_CARRY.lock() {
+    if let Ok(mut table) = DAYBREAK_CARRY.lock() {
         table.clear();
     }
 }
@@ -437,7 +544,7 @@ struct KiuAddresses {
     fn_weapon_reload_cmp: u32,
     fn_weapon_interval_cmp: u32,
     fn_enemy_rand_interval: u32,
-    fn_item_ground_physics: u32,
+    fn_daybreak_locate: u32,
     fn_item_destroy: u32,
     fn_net_item_set_deadline: u32,
     fn_net_item_adj_deadline: u32,
@@ -471,6 +578,20 @@ struct KiuAddresses {
     fn_opt_ctrl_on_a: u32,
     fn_opt_ctrl_on_touch: u32,
     fn_opt_other_init: u32,
+    // Darkshade v643 patches: Daybreak-only cadence, held-fire audio, source velocity limits,
+    // Lightning ground posture guard, and Together far-fighter pose update (8 hooks).
+    fn_daybreak_controller: u32,
+    fn_daybreak_floor: u32,
+    fn_daybreak_sound: u32,
+    fn_held_fire_audio: u32,
+    fn_sound_source_limit_a: u32,
+    fn_sound_source_limit_b: u32,
+    fn_lightning_posture: u32,
+    fn_pose_dist_check: u32,
+    // Grounded bullet speed and friction parity at 60 FPS (#105, 3 hooks).
+    fn_locate_integrate: u32,
+    fn_locate_grounded_gravity: u32,
+    fn_locate_friction_alpha: u32,
     // Non-overridden guest helpers & return-address / data constants
     fn_opt_ctrl_get_param: u32,
     fn_opt_ctrl_apply_focus: u32,
@@ -478,7 +599,6 @@ struct KiuAddresses {
     fn_opt_other_get_param: u32,
     fn_menu_raycast: u32,
     fn_menu_dispatch_down: u32,
-    fn_item_get_state: u32,
     fn_idol_native_work: u32,
     fn_idol_param_key: u32,
     fn_idol_find_param: u32,
@@ -497,13 +617,11 @@ struct KiuAddresses {
     menu_body_name_key: u32,
     air_reticle_vtable: u32,
     perspective_proj_vtable: u32,
+    actor_type_vtable: u32,
+    together_pose_lr: u32,
     /// `.bss` offset relative to USA/EUR for globals in `0x00D4_9DE4..0x00DC_5000`
     /// (`0` for USA/EUR, `-0x68` for JPN).
     bss_delta: i32,
-    actor_type_vtable: u32,
-    // Grounded bullet speed and friction parity at 60 FPS (#105, 2 hooks).
-    fn_locate_grounded_gravity: u32,
-    fn_locate_friction_alpha: u32,
 }
 
 impl KiuAddresses {
@@ -512,7 +630,7 @@ impl KiuAddresses {
         usa_addr.wrapping_add_signed(self.bss_delta)
     }
 
-    const fn override_addrs(self) -> [u32; 56] {
+    const fn override_addrs(self) -> [u32; 65] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -548,7 +666,7 @@ impl KiuAddresses {
             self.fn_weapon_reload_cmp,
             self.fn_weapon_interval_cmp,
             self.fn_enemy_rand_interval,
-            self.fn_item_ground_physics,
+            self.fn_daybreak_locate,
             self.fn_item_destroy,
             self.fn_net_item_set_deadline,
             self.fn_net_item_adj_deadline,
@@ -568,7 +686,16 @@ impl KiuAddresses {
             self.fn_menu_font_draw_slot_actor,
             self.fn_menu_font_draw_block,
             self.fn_disp_string_draw,
-            // after `fn_item_ground_physics`, see `override_00406608`
+            self.fn_daybreak_controller,
+            self.fn_daybreak_floor,
+            self.fn_daybreak_sound,
+            self.fn_held_fire_audio,
+            self.fn_sound_source_limit_a,
+            self.fn_sound_source_limit_b,
+            self.fn_lightning_posture,
+            self.fn_pose_dist_check,
+            // before `fn_locate_grounded_gravity`, see `override_00405b88`
+            self.fn_locate_integrate,
             self.fn_locate_grounded_gravity,
             self.fn_locate_friction_alpha,
         ]
@@ -610,7 +737,7 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_weapon_reload_cmp: 0x004D_46B4,
     fn_weapon_interval_cmp: 0x004D_4B04,
     fn_enemy_rand_interval: 0x0061_FFFC,
-    fn_item_ground_physics: 0x0040_5B88,
+    fn_daybreak_locate: 0x003E_5CD4,
     fn_item_destroy: 0x007F_F96C,
     fn_net_item_set_deadline: 0x00A2_8D10,
     fn_net_item_adj_deadline: 0x00A2_8FCC,
@@ -637,13 +764,23 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_opt_ctrl_on_a: 0x0031_87E4,
     fn_opt_ctrl_on_touch: 0x002E_14DC,
     fn_opt_other_init: 0x0020_71B8,
+    fn_daybreak_controller: 0x007E_21F4,
+    fn_daybreak_floor: 0x007F_CB88,
+    fn_daybreak_sound: 0x007F_DC00,
+    fn_held_fire_audio: 0x0050_38C0,
+    fn_sound_source_limit_a: 0x0092_8A90,
+    fn_sound_source_limit_b: 0x0092_8D14,
+    fn_lightning_posture: 0x0046_E8DC,
+    fn_pose_dist_check: 0x0041_7C70,
+    fn_locate_integrate: 0x0040_5B88,
+    fn_locate_grounded_gravity: 0x0040_6608,
+    fn_locate_friction_alpha: 0x0042_F94C,
     fn_opt_ctrl_get_param: 0x0032_70EC,
     fn_opt_ctrl_apply_focus: 0x002E_1CF8,
     fn_opt_ctrl_sync_toggles: 0x0031_8DD0,
     fn_opt_other_get_param: 0x002F_3000,
     fn_menu_raycast: 0x00A3_8324,
     fn_menu_dispatch_down: 0x00A3_8728,
-    fn_item_get_state: 0x0054_A3A0,
     fn_idol_native_work: 0x002F_2DE0,
     fn_idol_param_key: 0x001F_53D8,
     fn_idol_find_param: 0x0032_6D74,
@@ -662,10 +799,9 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     menu_body_name_key: 0x00D7_1744,
     air_reticle_vtable: 0x00CF_1B40,
     perspective_proj_vtable: 0x00D2_0080,
-    bss_delta: 0,
     actor_type_vtable: 0x00CA_046C,
-    fn_locate_grounded_gravity: 0x0040_6608,
-    fn_locate_friction_alpha: 0x0042_F94C,
+    together_pose_lr: 0x0082_3BF8,
+    bss_delta: 0,
 };
 
 const EUR_ADDRS: KiuAddresses = KiuAddresses {
@@ -703,7 +839,7 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_weapon_reload_cmp: 0x004D_474C,
     fn_weapon_interval_cmp: 0x004D_4B9C,
     fn_enemy_rand_interval: 0x0062_0148,
-    fn_item_ground_physics: 0x0040_5C20,
+    fn_daybreak_locate: 0x003E_5D6C,
     fn_item_destroy: 0x007F_FB04,
     fn_net_item_set_deadline: 0x00A2_8F94,
     fn_net_item_adj_deadline: 0x00A2_9250,
@@ -730,13 +866,23 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_opt_ctrl_on_a: 0x0031_887C,
     fn_opt_ctrl_on_touch: 0x002E_1574,
     fn_opt_other_init: 0x0020_7198,
+    fn_daybreak_controller: 0x007E_238C,
+    fn_daybreak_floor: 0x007F_CD20,
+    fn_daybreak_sound: 0x007F_DD98,
+    fn_held_fire_audio: 0x0050_3990,
+    fn_sound_source_limit_a: 0x0092_8C28,
+    fn_sound_source_limit_b: 0x0092_8EAC,
+    fn_lightning_posture: 0x0046_E974,
+    fn_pose_dist_check: 0x0041_7D08,
+    fn_locate_integrate: 0x0040_5C20,
+    fn_locate_grounded_gravity: 0x0040_66A0,
+    fn_locate_friction_alpha: 0x0042_F9E4,
     fn_opt_ctrl_get_param: 0x0032_7184,
     fn_opt_ctrl_apply_focus: 0x002E_1D90,
     fn_opt_ctrl_sync_toggles: 0x0031_8E68,
     fn_opt_other_get_param: 0x002F_3098,
     fn_menu_raycast: 0x00A3_85A8,
     fn_menu_dispatch_down: 0x00A3_89AC,
-    fn_item_get_state: 0x0054_A470,
     fn_idol_native_work: 0x002F_2E78,
     fn_idol_param_key: 0x001F_53B8,
     fn_idol_find_param: 0x0032_6E0C,
@@ -755,10 +901,9 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     menu_body_name_key: 0x00D7_1744,
     air_reticle_vtable: 0x00CF_1BE0,
     perspective_proj_vtable: 0x00D2_0120,
-    bss_delta: 0,
     actor_type_vtable: 0x00CA_046C,
-    fn_locate_grounded_gravity: 0x0040_66A0,
-    fn_locate_friction_alpha: 0x0042_F9E4,
+    together_pose_lr: 0x0082_3D90,
+    bss_delta: 0,
 };
 
 const JPN_ADDRS: KiuAddresses = KiuAddresses {
@@ -796,7 +941,7 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_weapon_reload_cmp: 0x004D_45AC,
     fn_weapon_interval_cmp: 0x004D_49FC,
     fn_enemy_rand_interval: 0x0061_FEFC,
-    fn_item_ground_physics: 0x0040_5A80,
+    fn_daybreak_locate: 0x003E_5BCC,
     fn_item_destroy: 0x007F_F7E4,
     fn_net_item_set_deadline: 0x00A2_8DFC,
     fn_net_item_adj_deadline: 0x00A2_90B8,
@@ -823,13 +968,23 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_opt_ctrl_on_a: 0,
     fn_opt_ctrl_on_touch: 0,
     fn_opt_other_init: 0,
+    fn_daybreak_controller: 0x007E_206C,
+    fn_daybreak_floor: 0x007F_CA00,
+    fn_daybreak_sound: 0x007F_DA78,
+    fn_held_fire_audio: 0x0050_37B8,
+    fn_sound_source_limit_a: 0x0092_8908,
+    fn_sound_source_limit_b: 0x0092_8B8C,
+    fn_lightning_posture: 0x0046_E7D4,
+    fn_pose_dist_check: 0x0041_7B68,
+    fn_locate_integrate: 0x0040_5A80,
+    fn_locate_grounded_gravity: 0x0040_6500,
+    fn_locate_friction_alpha: 0x0042_F844,
     fn_opt_ctrl_get_param: 0,
     fn_opt_ctrl_apply_focus: 0,
     fn_opt_ctrl_sync_toggles: 0,
     fn_opt_other_get_param: 0,
     fn_menu_raycast: 0x00A3_8410,
     fn_menu_dispatch_down: 0x00A3_8814,
-    fn_item_get_state: 0x0054_A298,
     fn_idol_native_work: 0x002F_2CE4,
     fn_idol_param_key: 0x001F_53A4,
     fn_idol_find_param: 0x0032_6C6C,
@@ -848,10 +1003,9 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     menu_body_name_key: 0x00D7_16DC,
     air_reticle_vtable: 0x00CF_1A20,
     perspective_proj_vtable: 0x00D1_FF60,
+    actor_type_vtable: 0, // JPN ROM unavailable to verify exact vtable address
+    together_pose_lr: 0x0082_3A70,
     bss_delta: -0x68,
-    actor_type_vtable: 0, // not known
-    fn_locate_grounded_gravity: 0x0040_6500,
-    fn_locate_friction_alpha: 0x0042_F844,
 };
 
 trait KiuRegion {
@@ -873,9 +1027,9 @@ impl KiuRegion for Jpn {
     const ADDRS: KiuAddresses = JPN_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 56] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 56] = EUR_ADDRS.override_addrs();
-pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 56] = JPN_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 65] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 65] = EUR_ADDRS.override_addrs();
+pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 65] = JPN_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -892,7 +1046,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 56] {
+const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 65] {
     [
         (R::ADDRS.fn_on_foot_mode, override_006ea040::<R>),
         (R::ADDRS.fn_flying_mode, override_00a3edcc::<R>),
@@ -928,7 +1082,7 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 56] {
         (R::ADDRS.fn_weapon_reload_cmp, override_004d46b4::<R>),
         (R::ADDRS.fn_weapon_interval_cmp, override_004d4b04::<R>),
         (R::ADDRS.fn_enemy_rand_interval, override_0061fffc::<R>),
-        (R::ADDRS.fn_item_ground_physics, override_00405b88::<R>),
+        (R::ADDRS.fn_daybreak_locate, override_003e5cd4::<R>),
         (R::ADDRS.fn_item_destroy, override_007ff96c::<R>),
         (R::ADDRS.fn_net_item_set_deadline, override_00a28d10::<R>),
         (R::ADDRS.fn_net_item_adj_deadline, override_00a28fcc::<R>),
@@ -948,32 +1102,41 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 56] {
         (R::ADDRS.fn_menu_font_draw_slot_actor, override_menu_font_draw_slot_actor::<R>),
         (R::ADDRS.fn_menu_font_draw_block, override_menu_font_draw_block::<R>),
         (R::ADDRS.fn_disp_string_draw, override_disp_string_draw::<R>),
+        (R::ADDRS.fn_daybreak_controller, override_007e21f4::<R>),
+        (R::ADDRS.fn_daybreak_floor, override_007fcb88::<R>),
+        (R::ADDRS.fn_daybreak_sound, override_007fdc00::<R>),
+        (R::ADDRS.fn_held_fire_audio, override_005038c0::<R>),
+        (R::ADDRS.fn_sound_source_limit_a, override_00928a90::<R>),
+        (R::ADDRS.fn_sound_source_limit_b, override_00928d14::<R>),
+        (R::ADDRS.fn_lightning_posture, override_0046e8dc::<R>),
+        (R::ADDRS.fn_pose_dist_check, override_00417c70::<R>),
+        (R::ADDRS.fn_locate_integrate, override_00405b88::<R>),
         (R::ADDRS.fn_locate_grounded_gravity, override_00406608::<R>),
         (R::ADDRS.fn_locate_friction_alpha, override_0042f94c::<R>),
     ]
 }
 
-const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 63] {
+const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 72] {
     let base = overrides_for_region::<R>();
-    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 63];
+    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 72];
     let mut i = 0;
-    while i < 56 {
+    while i < 65 {
         out[i] = base[i];
         i += 1;
     }
-    out[56] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
-    out[57] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
-    out[58] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
-    out[59] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
-    out[60] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
-    out[61] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
-    out[62] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
+    out[65] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
+    out[66] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
+    out[67] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
+    out[68] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
+    out[69] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
+    out[70] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
+    out[71] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
     out
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 63] = overrides_with_extra::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 63] = overrides_with_extra::<Eur>();
-const JPN_OVERRIDES: [(u32, OverrideFn); 56] = overrides_for_region::<Jpn>();
+const USA_OVERRIDES: [(u32, OverrideFn); 72] = overrides_with_extra::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 72] = overrides_with_extra::<Eur>();
+const JPN_OVERRIDES: [(u32, OverrideFn); 65] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
@@ -4926,16 +5089,117 @@ unsafe fn restore_guest_state(ctx: &mut Context, saved: &SavedGuestState) {
 }
 
 #[inline]
-fn forget_ground_carry(locate: u32) {
-    if let Ok(mut table) = GROUND_CARRY.lock() {
+fn valid_kiu_ptr_range(p: u32, bytes: u32) -> bool {
+    p >= 0x0010_0000 && p <= 0x2000_0000u32.saturating_sub(bytes) && (p & 3) == 0
+}
+
+#[inline]
+fn held_fire_counter_next_bits(cur_bits: u32, frame_bits: u32) -> Option<u32> {
+    let frame_f = f32::from_bits(frame_bits);
+    if frame_bits >= 0x7F80_0000 || !(frame_f > 0.0_f32) || frame_bits == 0x4000_0000 {
+        return None;
+    }
+    let next = f32::from_bits(cur_bits) + frame_f * 0.5_f32;
+    Some(if next >= 3.0_f32 { 0.0_f32.to_bits() } else { next.to_bits() })
+}
+
+#[inline]
+fn sound_velocity_limit_scaled(limit_bits: u32, frame_bits: u32) -> Option<f32> {
+    let frame_f = f32::from_bits(frame_bits);
+    if frame_bits < 0x7F80_0000 && frame_f > 0.0_f32 && frame_bits != 0x4000_0000 {
+        Some(f32::from_bits(limit_bits) * (frame_f * 0.5_f32))
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_daybreak_item_id(char_kind: u8, char_id: u16) -> bool {
+    char_kind == 5 && char_id.wrapping_sub(58) < 3
+}
+
+#[inline]
+unsafe fn is_daybreak_actor(ctx: &mut Context, actor: u32) -> bool {
+    if !valid_kiu_ptr(actor) {
+        return false;
+    }
+    let character = unsafe { mem_read32(ctx, actor.wrapping_add(0x1E4)) };
+    if !valid_kiu_ptr(character) {
+        return false;
+    }
+    let char_kind = unsafe { mem_read8(ctx, character.wrapping_add(0x2C)) };
+    let char_id = unsafe { mem_read16(ctx, character.wrapping_add(0x20)) };
+    is_daybreak_item_id(char_kind, char_id)
+}
+
+#[inline]
+fn lightning_posture_should_keep(limit: f32, vel: [f32; 3]) -> bool {
+    let speed2 = vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2];
+    let limit2 = limit * limit;
+    let a = speed2.to_bits();
+    let b = limit2.to_bits();
+    limit > 0.0_f32
+        && (a & 0x8000_0000) == 0
+        && (a & 0x7F80_0000) != 0x7F80_0000
+        && (b & 0x7F80_0000) != 0x7F80_0000
+        && speed2 > 0.0_f32
+        && speed2 < limit2
+}
+
+/// Gravity term (`-0.5*g*dt^2`) of a grounded bullet's step at 60 FPS, or `None` to leave it alone.
+///
+/// `LocateProc::Integrate` drops a bullet by that much even while it rests on the floor, and cuts
+/// the step's level travel short where the sweep hits the floor, at `clearance / fall` of it. Half
+/// the `dt` is a quarter of the drop, so less is cut and the bullet runs up to 4x too fast (#105).
+/// Falling as far as a 30 FPS step does cuts the same fraction off. After a hit the game also
+/// moves the bullet back by `pullback` along its path, a fixed length taken twice as often at
+/// 60 FPS, so the fall is shortened by what that second pull costs.
+///
+/// `vertical` and `level` are this step's `vy*dt` and level travel before the cut.
+#[inline]
+fn grounded_bullet_drop(
+    vertical: f32,
+    gravity_term: f32,
+    level: f32,
+    clearance: f32,
+    pullback: f32,
+) -> Option<f32> {
+    // a step that goes up is a bounce
+    if !(gravity_term.is_finite() && gravity_term < 0.0 && vertical <= -gravity_term) {
+        return None;
+    }
+    let fall_60 = -(vertical + gravity_term);
+    let fall_30 = -(2.0 * vertical + 4.0 * gravity_term);
+    // how much of the pull is level, along a path falling `fall_30`
+    let pull = |level: f32| pullback * level / level.hypot(fall_30);
+    let extra = (pull(level) - 0.5 * pull(2.0 * level)) / level;
+    let cut = clearance / fall_30 + if extra.is_finite() { extra } else { 0.0 };
+    Some(-((clearance / cut).max(fall_60) + vertical))
+}
+
+/// Whether contact friction stops a bullet within one 30 FPS step: `min(friction*30*dt, 1)` is 1
+/// at 30 FPS from a friction of 1, and only half of it at 60 FPS.
+#[inline]
+fn friction_stops_at_30fps(friction_x30: f32) -> bool {
+    friction_x30.is_finite() && friction_x30 >= 30.0
+}
+
+#[inline]
+fn is_together_pose_fighter_chid(chid: u16) -> bool {
+    chid <= 2 || chid == 700
+}
+
+#[inline]
+fn forget_daybreak_carry(locate: u32) {
+    if let Ok(mut table) = DAYBREAK_CARRY.lock() {
         table.forget(locate);
     }
 }
 
 #[inline]
-fn restore_ground_carry(locate: u32, actor: u32, prev_elapsed_bits: u32) {
-    if let Ok(mut table) = GROUND_CARRY.lock() {
-        table.restore_elapsed(locate, actor, prev_elapsed_bits);
+fn restore_daybreak_slot(idx: usize, prev_slot: DaybreakSlot) {
+    if let Ok(mut table) = DAYBREAK_CARRY.lock() {
+        table.restore_slot(idx, prev_slot);
     }
 }
 
@@ -5553,94 +5817,532 @@ def_override!(fn override_0061fffc<R: KiuRegion>(aot_ctx: *mut AotExecContext, o
     }
 });
 
-// `fn_item_ground_physics` (`0x0040_5B88` USA / `0x0040_5C20` EUR)
-def_override!(fn override_00405b88<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+// `fn_daybreak_locate` (`0x003E_5CD4` USA / `0x003E_5D6C` EUR / `0x003E_5BCC` JPN, `daybreak_only587.c`)
+def_override!(fn override_003e5cd4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let locate = (*aot_ctx).ctx.r[0];
-        let frame = (*aot_ctx).ctx.r[1];
-        let actor = (*aot_ctx).ctx.r[2];
-
-        let is_passive_item_actor = valid_kiu_ptr(actor) && {
-            let character = mem_read32(&mut (*aot_ctx).ctx, actor.wrapping_add(0x1E4));
-            valid_kiu_ptr(character)
-                && mem_read8(&mut (*aot_ctx).ctx, character.wrapping_add(0x2C)) == 5
-        };
-        if !is_passive_item_actor {
-            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_item_ground_physics);
+        let frame = (*aot_ctx).ctx.r[3];
+        if !valid_kiu_ptr(locate) || !valid_kiu_ptr(frame) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_locate);
             return;
         }
-        if !native_60fps_active() {
-            forget_ground_carry(locate);
-            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_item_ground_physics);
-            return;
-        }
-
-        let saved = save_guest_state(&(*aot_ctx).ctx);
-        (*aot_ctx).ctx.r[0] = locate;
-        let ok = call_guest_fn_with_budget(aot_ctx, R::ADDRS.fn_item_get_state, 131_072);
-        if !ok {
-            restore_guest_state(&mut (*aot_ctx).ctx, &saved);
-            (*aot_ctx).ctx.exit = 0;
-            forget_ground_carry(locate);
-            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_item_ground_physics);
-            return;
-        }
-        let state = (*aot_ctx).ctx.r[0];
-        restore_guest_state(&mut (*aot_ctx).ctx, &saved);
-
-        if state != 1 && state != 2 {
-            forget_ground_carry(locate);
-            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_item_ground_physics);
-            return;
-        }
-        if !valid_kiu_ptr(frame) {
-            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_item_ground_physics);
+        let actor = mem_read32(&mut (*aot_ctx).ctx, locate.wrapping_add(0x30));
+        if !is_daybreak_actor(&mut (*aot_ctx).ctx, actor) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_locate);
             return;
         }
         let dt_addr = frame.wrapping_add(12);
+        let units_addr = frame.wrapping_add(24);
         let dt_bits = mem_read32(&mut (*aot_ctx).ctx, dt_addr);
-        let action = GROUND_CARRY
+        let dt = f32::from_bits(dt_bits);
+        let frame_units_bits = mem_read32(&mut (*aot_ctx).ctx, KIU_FRAME_UNITS_GLOBAL);
+        if !native_60fps_active() || frame_units_bits != 0x3F80_0000 || !(dt > 0.0_f32 && dt < 1.0_f32) {
+            forget_daybreak_carry(locate);
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_locate);
+            return;
+        }
+        let action = DAYBREAK_CARRY
             .lock()
-            .map(|mut table| table.step(locate, actor, dt_bits))
-            .unwrap_or(GroundCarryAction::PassThrough);
+            .map(|mut table| table.locate_step(locate, actor, dt))
+            .unwrap_or(DaybreakLocateAction::PassThrough);
         match action {
-            GroundCarryAction::PassThrough => {
-                let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_item_ground_physics);
+            DaybreakLocateAction::PassThrough => {
+                let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_locate);
             }
-            GroundCarryAction::SkipFirstHalf => {
+            DaybreakLocateAction::SkipFirstHalf => {
+                (*aot_ctx).ctx.r[0] = 0;
                 return_to_lr(&mut (*aot_ctx).ctx);
             }
-            GroundCarryAction::RunAccumulated { elapsed, prev_elapsed_bits } => {
+            DaybreakLocateAction::RunAccumulated { idx, elapsed, prev_slot } => {
+                let old_units_bits = mem_read32(&mut (*aot_ctx).ctx, units_addr);
+                let old_units = f32::from_bits(old_units_bits);
                 mem_write32(&mut (*aot_ctx).ctx, dt_addr, elapsed.to_bits());
-                let orig_budget = (*aot_ctx).ctx.budget;
-                let boosted = orig_budget.max(200_000);
-                (*aot_ctx).ctx.budget = boosted;
-                let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_item_ground_physics);
-                let remaining = (*aot_ctx).ctx.budget;
-                let spent = boosted.saturating_sub(remaining).max(0);
-                (*aot_ctx).ctx.budget = if orig_budget > 0 {
-                    orig_budget.saturating_sub(spent).max(0)
+                mem_write32(&mut (*aot_ctx).ctx, units_addr, (old_units * (elapsed / dt)).to_bits());
+                let completed = call_original_with_budget(
+                    aot_ctx,
+                    orig_body,
+                    R::ADDRS.fn_daybreak_locate,
+                    200_000,
+                );
+                mem_write32(&mut (*aot_ctx).ctx, units_addr, old_units_bits);
+                if !completed && (*aot_ctx).ctx.r[15] == R::ADDRS.fn_daybreak_locate {
+                    mem_write32(&mut (*aot_ctx).ctx, dt_addr, dt_bits);
+                    restore_daybreak_slot(idx, prev_slot);
+                } else if completed {
+                    let scaled_elapsed = read_f32(&mut (*aot_ctx).ctx, dt_addr);
+                    mem_write32(
+                        &mut (*aot_ctx).ctx,
+                        dt_addr,
+                        (scaled_elapsed * (dt / elapsed)).to_bits(),
+                    );
+                    if let Ok(mut table) = DAYBREAK_CARRY.lock() {
+                        table.update_locate_scaled(idx, locate, actor, scaled_elapsed);
+                    }
                 } else {
-                    orig_budget
-                };
-                mem_write32(&mut (*aot_ctx).ctx, dt_addr, dt_bits);
-                if !completed && (*aot_ctx).ctx.r[15] == R::ADDRS.fn_item_ground_physics {
-                    restore_ground_carry(locate, actor, prev_elapsed_bits);
+                    mem_write32(&mut (*aot_ctx).ctx, dt_addr, dt_bits);
                 }
             }
         }
     }
 });
 
-// `fn_item_destroy` (`0x007F_F96C` USA / `0x007F_FB04` EUR)
+// `fn_daybreak_controller` (`0x007E_21F4` USA / `0x007E_238C` EUR / `0x007E_206C` JPN, `daybreak_only587.c`)
+def_override!(fn override_007e21f4<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if !native_60fps_active()
+            || mem_read32(&mut (*aot_ctx).ctx, KIU_FRAME_UNITS_GLOBAL) != 0x3F80_0000
+        {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_controller);
+            return;
+        }
+        let proc_ptr = (*aot_ctx).ctx.r[0];
+        let frame = (*aot_ctx).ctx.r[3];
+        if !valid_kiu_ptr(proc_ptr) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_controller);
+            return;
+        }
+        let locate = mem_read32(&mut (*aot_ctx).ctx, proc_ptr.wrapping_add(12));
+        if !valid_kiu_ptr(locate) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_controller);
+            return;
+        }
+        let actor = mem_read32(&mut (*aot_ctx).ctx, locate.wrapping_add(0x30));
+        if !is_daybreak_actor(&mut (*aot_ctx).ctx, actor) {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_controller);
+            return;
+        }
+        let action = DAYBREAK_CARRY
+            .lock()
+            .map(|mut table| table.controller_step(locate, actor))
+            .unwrap_or(DaybreakControllerAction::PassThrough);
+        match action {
+            DaybreakControllerAction::PassThrough => {
+                let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_controller);
+            }
+            DaybreakControllerAction::SkipFirstHalf => {
+                (*aot_ctx).ctx.r[0] = 0;
+                return_to_lr(&mut (*aot_ctx).ctx);
+            }
+            DaybreakControllerAction::RunAccumulated { idx, elapsed, prev_slot } => {
+                if !valid_kiu_ptr(frame) {
+                    let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_controller);
+                    return;
+                }
+                let dt_addr = frame.wrapping_add(12);
+                let units_addr = frame.wrapping_add(24);
+                let dt_bits = mem_read32(&mut (*aot_ctx).ctx, dt_addr);
+                let old_units_bits = mem_read32(&mut (*aot_ctx).ctx, units_addr);
+                let dt = f32::from_bits(dt_bits);
+                let old_units = f32::from_bits(old_units_bits);
+                if !(dt > 0.0_f32 && dt < 1.0_f32 && elapsed > 0.0_f32 && elapsed < 2.0_f32) {
+                    let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_controller);
+                    return;
+                }
+                mem_write32(&mut (*aot_ctx).ctx, dt_addr, elapsed.to_bits());
+                mem_write32(&mut (*aot_ctx).ctx, units_addr, (old_units * (elapsed / dt)).to_bits());
+                let completed = call_original_with_budget(
+                    aot_ctx,
+                    orig_body,
+                    R::ADDRS.fn_daybreak_controller,
+                    200_000,
+                );
+                mem_write32(&mut (*aot_ctx).ctx, dt_addr, dt_bits);
+                mem_write32(&mut (*aot_ctx).ctx, units_addr, old_units_bits);
+                if !completed && (*aot_ctx).ctx.r[15] == R::ADDRS.fn_daybreak_controller {
+                    restore_daybreak_slot(idx, prev_slot);
+                }
+            }
+        }
+    }
+});
+
+unsafe fn daybreak_contact_for_proc(ctx: &mut Context, proc_ptr: u32) -> (DaybreakContactState, u32, u32) {
+    if !native_60fps_active() || unsafe { mem_read32(ctx, KIU_FRAME_UNITS_GLOBAL) } != 0x3F80_0000 {
+        return (DaybreakContactState::PassThrough, 0, 0);
+    }
+    if !valid_kiu_ptr(proc_ptr) {
+        return (DaybreakContactState::PassThrough, 0, 0);
+    }
+    let locate = unsafe { mem_read32(ctx, proc_ptr.wrapping_add(12)) };
+    if !valid_kiu_ptr(locate) {
+        return (DaybreakContactState::PassThrough, 0, 0);
+    }
+    let actor = unsafe { mem_read32(ctx, locate.wrapping_add(0x30)) };
+    if !unsafe { is_daybreak_actor(ctx, actor) } {
+        return (DaybreakContactState::PassThrough, 0, 0);
+    }
+    let state = DAYBREAK_CARRY
+        .lock()
+        .map(|table| table.contact(locate, actor))
+        .unwrap_or(DaybreakContactState::PassThrough);
+    (state, locate, actor)
+}
+
+// `fn_daybreak_floor` (`0x007F_CB88` USA / `0x007F_CD20` EUR / `0x007F_CA00` JPN, `daybreak_only587.c`)
+def_override!(fn override_007fcb88<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let proc_ptr = (*aot_ctx).ctx.r[0];
+        let (state, locate, actor) = daybreak_contact_for_proc(&mut (*aot_ctx).ctx, proc_ptr);
+        match state {
+            DaybreakContactState::Skip => {
+                return_to_lr(&mut (*aot_ctx).ctx);
+            }
+            DaybreakContactState::PassThrough => {
+                let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_floor);
+            }
+            DaybreakContactState::Ready(idx) => {
+                let ctx = &mut (*aot_ctx).ctx;
+                let flags = mem_read16(ctx, proc_ptr.wrapping_add(0x1C));
+                let loc_flags = mem_read32(ctx, locate.wrapping_add(0x13C));
+                if (flags & 0x80) == 0 || (loc_flags & 1) == 0 || (flags & 0x40) != 0 {
+                    let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_floor);
+                    return;
+                }
+                let pose = [
+                    mem_read32(ctx, actor.wrapping_add(0x64)),
+                    mem_read32(ctx, actor.wrapping_add(0x68)),
+                    mem_read32(ctx, actor.wrapping_add(0x6C)),
+                    mem_read32(ctx, actor.wrapping_add(0x70)),
+                ];
+                let normal = [
+                    mem_read32(ctx, locate.wrapping_add(0xD8)),
+                    mem_read32(ctx, locate.wrapping_add(0xDC)),
+                    mem_read32(ctx, locate.wrapping_add(0xE0)),
+                ];
+                let matched = DAYBREAK_CARRY
+                    .lock()
+                    .map(|table| table.floor_pose_matches(idx, locate, actor, pose, normal))
+                    .unwrap_or(false);
+                if matched {
+                    mem_write16(ctx, proc_ptr.wrapping_add(0x1C), flags | 0x40);
+                    return_to_lr(ctx);
+                    return;
+                }
+                let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_floor);
+                if completed {
+                    let ctx = &mut (*aot_ctx).ctx;
+                    let new_pose = [
+                        mem_read32(ctx, actor.wrapping_add(0x64)),
+                        mem_read32(ctx, actor.wrapping_add(0x68)),
+                        mem_read32(ctx, actor.wrapping_add(0x6C)),
+                        mem_read32(ctx, actor.wrapping_add(0x70)),
+                    ];
+                    let new_normal = [
+                        mem_read32(ctx, locate.wrapping_add(0xD8)),
+                        mem_read32(ctx, locate.wrapping_add(0xDC)),
+                        mem_read32(ctx, locate.wrapping_add(0xE0)),
+                    ];
+                    if let Ok(mut table) = DAYBREAK_CARRY.lock() {
+                        table.store_floor_pose(idx, locate, actor, new_pose, new_normal);
+                    }
+                }
+            }
+        }
+    }
+});
+
+// `fn_daybreak_sound` (`0x007F_DC00` USA / `0x007F_DD98` EUR / `0x007F_DA78` JPN, `daybreak_only587.c`,
+// AAPCS-VFP: `r0 = proc`, `s0 = units`)
+def_override!(fn override_007fdc00<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let proc_ptr = (*aot_ctx).ctx.r[0];
+        let (state, _, _) = daybreak_contact_for_proc(&mut (*aot_ctx).ctx, proc_ptr);
+        match state {
+            DaybreakContactState::Skip => {
+                return_to_lr(&mut (*aot_ctx).ctx);
+            }
+            DaybreakContactState::PassThrough => {
+                let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_sound);
+            }
+            DaybreakContactState::Ready(_) => {
+                let orig_s0 = vfp_u32(&(*aot_ctx).ctx, 0);
+                vfp_set_s(&mut (*aot_ctx).ctx, 0, f32::from_bits(orig_s0) * 2.0_f32);
+                let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_daybreak_sound);
+                if !completed && (*aot_ctx).ctx.r[15] == R::ADDRS.fn_daybreak_sound {
+                    vfp_set_u32(&mut (*aot_ctx).ctx, 0, orig_s0);
+                }
+            }
+        }
+    }
+});
+
+// `fn_item_destroy` (`0x007F_F96C` USA / `0x007F_FB04` EUR / `0x007F_F7E4` JPN, `daybreak_only587.c::destroy587`)
 def_override!(fn override_007ff96c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
     unsafe {
         let proc_ptr = (*aot_ctx).ctx.r[0];
         if valid_kiu_ptr(proc_ptr) {
             let locate = mem_read32(&mut (*aot_ctx).ctx, proc_ptr.wrapping_add(12));
-            forget_ground_carry(locate);
+            if valid_kiu_ptr(locate) {
+                let actor = mem_read32(&mut (*aot_ctx).ctx, locate.wrapping_add(0x30));
+                if is_daybreak_actor(&mut (*aot_ctx).ctx, actor) {
+                    forget_daybreak_carry(locate);
+                }
+            }
         }
         let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_item_destroy);
+    }
+});
+
+// `fn_held_fire_audio` (mid-fn non-loop: `0x0050_38C0` USA / `0x0050_3990` EUR / `0x0050_37B8` JPN,
+// `held_fire_audio_v418.s`). Save `r4` before `call_original` because the branch runs straight
+// into the function epilogue (`pop {r4-fp, pc}`).
+def_override!(fn override_005038c0<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let r4 = (*aot_ctx).ctx.r[4];
+        let desired_bc = if valid_kiu_ptr(r4) {
+            let ctx = &mut (*aot_ctx).ctx;
+            let frame_bits = mem_read32(ctx, KIU_FRAME_UNITS_GLOBAL);
+            let cur_bits = mem_read32(ctx, r4.wrapping_add(0xBC));
+            held_fire_counter_next_bits(cur_bits, frame_bits)
+        } else {
+            None
+        };
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_held_fire_audio);
+        if completed {
+            if let Some(next_bits) = desired_bc {
+                mem_write32(&mut (*aot_ctx).ctx, r4.wrapping_add(0xBC), next_bits);
+            }
+        }
+    }
+});
+
+unsafe fn scale_sound_velocity_limit(
+    aot_ctx: *mut AotExecContext,
+    orig_body: *const u8,
+    site_pc: u32,
+    vfp_reg: usize,
+) {
+    unsafe {
+        let mut orig_bits: Option<u32> = None;
+        {
+            let ctx = &mut (*aot_ctx).ctx;
+            let frame_bits = mem_read32(ctx, KIU_FRAME_UNITS_GLOBAL);
+            let cur_bits = vfp_u32(ctx, vfp_reg);
+            if let Some(scaled) = sound_velocity_limit_scaled(cur_bits, frame_bits) {
+                orig_bits = Some(cur_bits);
+                vfp_set_s(ctx, vfp_reg, scaled);
+            }
+        }
+        let completed = call_original(aot_ctx, orig_body, site_pc);
+        if !completed && (*aot_ctx).ctx.r[15] == site_pc {
+            if let Some(cur_bits) = orig_bits {
+                vfp_set_u32(&mut (*aot_ctx).ctx, vfp_reg, cur_bits);
+            }
+        }
+    }
+}
+
+// `fn_sound_source_limit_a` (mid-fn non-loop right after `vldr s17, [r0, #0x220]`:
+// `0x0092_8A90` USA / `0x0092_8C28` EUR / `0x0092_8908` JPN, `source_velocity_v428.s`)
+def_override!(fn override_00928a90<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        scale_sound_velocity_limit(aot_ctx, orig_body, R::ADDRS.fn_sound_source_limit_a, 17);
+    }
+});
+
+// `fn_sound_source_limit_b` (mid-fn non-loop right after `vldr s16, [r0, #0x220]`:
+// `0x0092_8D14` USA / `0x0092_8EAC` EUR / `0x0092_8B8C` JPN, `source_velocity_v428.s`)
+def_override!(fn override_00928d14<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        scale_sound_velocity_limit(aot_ctx, orig_body, R::ADDRS.fn_sound_source_limit_b, 16);
+    }
+});
+
+/// Whether `locate` is the `LocateProc` of a bullet (character kind 7) in a native 60 FPS step.
+/// Daybreak pieces are items (kind 5), which step at 30 Hz already.
+unsafe fn is_60fps_bullet_locate<R: KiuRegion>(ctx: &mut Context, locate: u32) -> bool {
+    if !native_60fps_active()
+        || unsafe { mem_read32(ctx, KIU_FRAME_UNITS_GLOBAL) } != 0x3F80_0000
+        || !valid_kiu_ptr_range(locate, 0x14C)
+    {
+        return false;
+    }
+    let actor = unsafe { mem_read32(ctx, locate.wrapping_add(0x30)) };
+    if !valid_kiu_ptr_range(actor, 0x1E8)
+        || (R::ADDRS.actor_type_vtable != 0
+            && unsafe { mem_read32(ctx, actor) } != R::ADDRS.actor_type_vtable)
+    {
+        return false;
+    }
+    let character = unsafe { mem_read32(ctx, actor.wrapping_add(0x1E4)) };
+    valid_kiu_ptr_range(character, 0x30)
+        && unsafe { mem_read32(ctx, character.wrapping_add(0x1C)) } == actor
+        && unsafe { mem_read8(ctx, character.wrapping_add(0x2C)) } == 7
+}
+
+/// Runs the original from `site_pc` with `s4` replaced, putting it back if the original was
+/// preempted before its first instruction and will come through here again.
+unsafe fn call_original_with_s4(
+    aot_ctx: *mut AotExecContext,
+    orig_body: *const u8,
+    site_pc: u32,
+    s4: Option<f32>,
+) {
+    unsafe {
+        let orig_bits = vfp_u32(&(*aot_ctx).ctx, 4);
+        if let Some(value) = s4 {
+            vfp_set_s(&mut (*aot_ctx).ctx, 4, value);
+        }
+        let completed = call_original(aot_ctx, orig_body, site_pc);
+        if s4.is_some() && !completed && (*aot_ctx).ctx.r[15] == site_pc {
+            vfp_set_u32(&mut (*aot_ctx).ctx, 4, orig_bits);
+        }
+    }
+}
+
+// `LocateProc::Integrate` (`0x0040_5B88` USA / `0x0040_5C20` EUR / `0x0040_5A80` JPN), run as it is.
+// A hook owns all the code reachable from its address that no earlier hook has claimed, and runs
+// through its own address without stopping. `fn_locate_grounded_gravity` is inside a loop, so on
+// its own it would own the code leading up to it and never be called. This hook, listed first,
+// claims the loop, and each pass then crosses into the gravity hook.
+def_override!(fn override_00405b88<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe { call_original(aot_ctx, orig_body, R::ADDRS.fn_locate_integrate); }
+});
+
+// `fn_locate_grounded_gravity` (mid-fn in `LocateProc::Integrate`, at `vadd.f32 s0, s0, s4`:
+// `0x0040_6608` USA / `0x0040_66A0` EUR / `0x0040_6500` JPN). `r4` = locate, `s0` = vy*dt,
+// `s1`, `s2` = vz*dt, vx*dt, `s4` = -0.5*g*dt^2, `s19` = radius, `s20` = radius + 0.01. It sits in
+// the sub-step loop, which a 60 FPS step goes through once.
+def_override!(fn override_00406608<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let locate = ctx.r[4];
+        // on the floor at the end of the last step
+        let grounded = is_60fps_bullet_locate::<R>(ctx, locate)
+            && mem_read32(ctx, locate.wrapping_add(0x144)) & 1 != 0;
+        let drop = if grounded {
+            // swept as a ray (1) or a sphere (2), a hit is pulled back by half the radius
+            let swept = matches!(mem_read32(ctx, locate.wrapping_add(0x9C)), 1 | 2);
+            let pullback = if swept { 0.5 * vfp_s(ctx, 19) } else { 0.0 };
+            let level = vfp_s(ctx, 1).hypot(vfp_s(ctx, 2));
+            grounded_bullet_drop(vfp_s(ctx, 0), vfp_s(ctx, 4), level, vfp_s(ctx, 20), pullback)
+        } else {
+            None
+        };
+        call_original_with_s4(aot_ctx, orig_body, R::ADDRS.fn_locate_grounded_gravity, drop);
+    }
+});
+
+// `fn_locate_friction_alpha` (mid-fn in `LocateProc::BounceAndFriction`, at `vmov r3, s4`:
+// `0x0042_F94C` USA / `0x0042_F9E4` EUR / `0x0042_F844` JPN). `r4` = locate, `s0` = friction*30,
+// `s4` = friction*30*dt, which the next instructions cap at 1.
+def_override!(fn override_0042f94c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let locate = ctx.r[4];
+        let stop = friction_stops_at_30fps(vfp_s(ctx, 0)) && is_60fps_bullet_locate::<R>(ctx, locate);
+        call_original_with_s4(aot_ctx, orig_body, R::ADDRS.fn_locate_friction_alpha, stop.then_some(1.0));
+    }
+});
+
+unsafe fn keep_lightning_pose583<R: KiuRegion>(ctx: &mut Context, component: u32) -> bool {
+    const EXPECTED: &[u8; 32] = b"MID_ITEM_THUND_00:item_thund_00\0";
+    if !native_60fps_active()
+        || unsafe { mem_read32(ctx, KIU_FRAME_UNITS_GLOBAL) } != 0x3F80_0000
+        || !valid_kiu_ptr(component)
+    {
+        return false;
+    }
+    let actor = unsafe { mem_read32(ctx, component.wrapping_add(0x30)) };
+    let locate = unsafe { mem_read32(ctx, component.wrapping_add(0x38)) };
+    if !valid_kiu_ptr_range(actor, 0x1E8) || !valid_kiu_ptr_range(locate, 0x148) {
+        return false;
+    }
+    if R::ADDRS.actor_type_vtable != 0 && unsafe { mem_read32(ctx, actor) } != R::ADDRS.actor_type_vtable {
+        return false;
+    }
+    if unsafe { mem_read32(ctx, locate.wrapping_add(0x30)) } != actor {
+        return false;
+    }
+    let character = unsafe { mem_read32(ctx, actor.wrapping_add(0x1E4)) };
+    if !valid_kiu_ptr_range(character, 0x30)
+        || unsafe { mem_read32(ctx, character.wrapping_add(0x1C)) } != actor
+        || unsafe { mem_read8(ctx, character.wrapping_add(0x2C)) } != 7
+    {
+        return false;
+    }
+    let name_ptr = unsafe { mem_read32(ctx, actor.wrapping_add(0x1BC)) };
+    if name_ptr < 0x0010_0000 || name_ptr > 0x2000_0000u32 - (EXPECTED.len() as u32) {
+        return false;
+    }
+    for (i, &b) in EXPECTED.iter().enumerate() {
+        if unsafe { mem_read8(ctx, name_ptr.wrapping_add(i as u32)) } != b {
+            return false;
+        }
+    }
+    if (unsafe { mem_read32(ctx, locate.wrapping_add(0x13C)) } & 1) == 0 {
+        return false;
+    }
+    let limit = unsafe { read_f32(ctx, locate.wrapping_add(0x70)) }
+        * unsafe { read_f32(ctx, locate.wrapping_add(0x7C)) };
+    let vel = [
+        unsafe { read_f32(ctx, locate.wrapping_add(0x44)) },
+        unsafe { read_f32(ctx, locate.wrapping_add(0x48)) },
+        unsafe { read_f32(ctx, locate.wrapping_add(0x4C)) },
+    ];
+    lightning_posture_should_keep(limit, vel)
+}
+
+// `fn_lightning_posture` (mid-fn non-loop right at `cmp r0, #0x37800000; ble 0x46ea84`:
+// `0x0046_E8DC` USA / `0x0046_E974` EUR / `0x0046_E7D4` JPN, `lightning_posture583.c` / `lightning_fast588.s`)
+def_override!(fn override_0046e8dc<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let mut orig_r0: Option<u32> = None;
+        let component = (*aot_ctx).ctx.r[4];
+        if keep_lightning_pose583::<R>(&mut (*aot_ctx).ctx, component) {
+            orig_r0 = Some((*aot_ctx).ctx.r[0]);
+            (*aot_ctx).ctx.r[0] = 0;
+        }
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_lightning_posture);
+        if !completed && (*aot_ctx).ctx.r[15] == R::ADDRS.fn_lightning_posture {
+            if let Some(r0) = orig_r0 {
+                (*aot_ctx).ctx.r[0] = r0;
+            }
+        }
+    }
+});
+
+// `fn_pose_dist_check` (clean fn entry: `0x0041_7C70` USA / `0x0041_7D08` EUR / `0x0041_7B68` JPN,
+// filtered by `caller_lr == together_pose_lr`, `together_pose_v425.s`).
+// Avoids hooking `0x0082_3C1C` inside the actor loop `0x823A34..0x823C48`, where AOT ownership
+// would skip the override on iterations 2..N.
+def_override!(fn override_00417c70<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let caller_lr = (*aot_ctx).ctx.r[14];
+        let model_ctrl = (*aot_ctx).ctx.r[0];
+        let completed = call_original(aot_ctx, orig_body, R::ADDRS.fn_pose_dist_check);
+        if !completed || caller_lr != R::ADDRS.together_pose_lr || !valid_kiu_ptr(model_ctrl) {
+            return;
+        }
+        let ctx = &mut (*aot_ctx).ctx;
+        let flags = mem_read8(ctx, model_ctrl.wrapping_add(0x1C));
+        if (flags & 0x02) != 0
+            || !native_60fps_active()
+            || mem_read32(ctx, KIU_FRAME_UNITS_GLOBAL) != 0x3F80_0000
+        {
+            return;
+        }
+        let battle = mem_read32(ctx, R::ADDRS.bss(KIU_WORLD_GLOBAL));
+        if !valid_kiu_ptr(battle)
+            || mem_read8(ctx, battle.wrapping_add(0x123C)) == 0
+            || mem_read8(ctx, battle.wrapping_add(0x123D)) == 0
+        {
+            return;
+        }
+        let actor = ctx.r[9];
+        if !valid_kiu_ptr(actor) {
+            return;
+        }
+        let character = mem_read32(ctx, actor.wrapping_add(0x1E4));
+        if !valid_kiu_ptr(character) {
+            return;
+        }
+        let chid = mem_read16(ctx, character.wrapping_add(0x20));
+        if is_together_pose_fighter_chid(chid) {
+            mem_write8(ctx, model_ctrl.wrapping_add(0x1C), flags | 0x02);
+            // Preserve the exact far-actor ordinal (`sl`) for non-fighter actors.
+            ctx.r[10] = ctx.r[10].wrapping_add(1);
+        }
     }
 });
 
@@ -7207,132 +7909,6 @@ def_override!(fn override_disp_string_draw<R: KiuRegion>(aot_ctx: *mut AotExecCo
     }
 });
 
-#[inline]
-fn valid_kiu_ptr_range(p: u32, bytes: u32) -> bool {
-    p >= 0x0010_0000 && p <= 0x2000_0000u32.saturating_sub(bytes) && (p & 3) == 0
-}
-
-/// Gravity term (`-0.5*g*dt^2`) of a grounded bullet's step at 60 FPS, or `None` to leave it alone.
-///
-/// `LocateProc::Integrate` drops a bullet by that much even while it rests on the floor, and cuts
-/// the step's level travel short where the sweep hits the floor, at `clearance / fall` of it. Half
-/// the `dt` is a quarter of the drop, so less is cut and the bullet runs up to 4x too fast (#105).
-/// Falling as far as a 30 FPS step does cuts the same fraction off. After a hit the game also
-/// moves the bullet back by `pullback` along its path, a fixed length taken twice as often at
-/// 60 FPS, so the fall is shortened by what that second pull costs.
-///
-/// `vertical` and `level` are this step's `vy*dt` and level travel before the cut.
-#[inline]
-fn grounded_bullet_drop(
-    vertical: f32,
-    gravity_term: f32,
-    level: f32,
-    clearance: f32,
-    pullback: f32,
-) -> Option<f32> {
-    // a step that goes up is a bounce
-    if !(gravity_term.is_finite() && gravity_term < 0.0 && vertical <= -gravity_term) {
-        return None;
-    }
-    let fall_60 = -(vertical + gravity_term);
-    let fall_30 = -(2.0 * vertical + 4.0 * gravity_term);
-    // how much of the pull is level, along a path falling `fall_30`
-    let pull = |level: f32| pullback * level / level.hypot(fall_30);
-    let extra = (pull(level) - 0.5 * pull(2.0 * level)) / level;
-    let cut = clearance / fall_30 + if extra.is_finite() { extra } else { 0.0 };
-    Some(-((clearance / cut).max(fall_60) + vertical))
-}
-
-/// Whether contact friction stops a bullet within one 30 FPS step: `min(friction*30*dt, 1)` is 1
-/// at 30 FPS from a friction of 1, and only half of it at 60 FPS.
-#[inline]
-fn friction_stops_at_30fps(friction_x30: f32) -> bool {
-    friction_x30.is_finite() && friction_x30 >= 30.0
-}
-
-/// Whether `locate` is the `LocateProc` of a bullet (character kind 7) in a native 60 FPS step.
-/// Daybreak pieces are items (kind 5), which step at 30 Hz already.
-unsafe fn is_60fps_bullet_locate<R: KiuRegion>(ctx: &mut Context, locate: u32) -> bool {
-    if !native_60fps_active()
-        || unsafe { mem_read32(ctx, KIU_FRAME_UNITS_GLOBAL) } != 0x3F80_0000
-        || !valid_kiu_ptr_range(locate, 0x14C)
-    {
-        return false;
-    }
-    let actor = unsafe { mem_read32(ctx, locate.wrapping_add(0x30)) };
-    if !valid_kiu_ptr_range(actor, 0x1E8)
-        || (R::ADDRS.actor_type_vtable != 0
-            && unsafe { mem_read32(ctx, actor) } != R::ADDRS.actor_type_vtable)
-    {
-        return false;
-    }
-    let character = unsafe { mem_read32(ctx, actor.wrapping_add(0x1E4)) };
-    valid_kiu_ptr_range(character, 0x30)
-        && unsafe { mem_read32(ctx, character.wrapping_add(0x1C)) } == actor
-        && unsafe { mem_read8(ctx, character.wrapping_add(0x2C)) } == 7
-}
-
-/// Runs the original from `site_pc` with `s4` replaced, putting it back if the original was
-/// preempted before its first instruction and will come through here again.
-unsafe fn call_original_with_s4(
-    aot_ctx: *mut AotExecContext,
-    orig_body: *const u8,
-    site_pc: u32,
-    s4: Option<f32>,
-) {
-    unsafe {
-        let orig_bits = vfp_u32(&(*aot_ctx).ctx, 4);
-        if let Some(value) = s4 {
-            vfp_set_s(&mut (*aot_ctx).ctx, 4, value);
-        }
-        let completed = call_original(aot_ctx, orig_body, site_pc);
-        if s4.is_some() && !completed && (*aot_ctx).ctx.r[15] == site_pc {
-            vfp_set_u32(&mut (*aot_ctx).ctx, 4, orig_bits);
-        }
-    }
-}
-
-// `fn_locate_grounded_gravity` (mid-fn in `LocateProc::Integrate`, at `vadd.f32 s0, s0, s4`:
-// `0x0040_6608` USA / `0x0040_66A0` EUR / `0x0040_6500` JPN). `r4` = locate, `s0` = vy*dt,
-// `s1`, `s2` = vz*dt, vx*dt, `s4` = -0.5*g*dt^2, `s19` = radius, `s20` = radius + 0.01. It sits in
-// the sub-step loop, which a 60 FPS step goes through once.
-//
-// A hook owns all the code reachable from its address that no earlier hook has claimed, and runs
-// through its own address without stopping. In a loop, this one would own the code leading up to
-// it and never be called, so `fn_item_ground_physics`, the hook on the function itself, has to be
-// listed before it. Each pass then crosses from that one into this.
-def_override!(fn override_00406608<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
-    unsafe {
-        let ctx = &mut (*aot_ctx).ctx;
-        let locate = ctx.r[4];
-        // on the floor at the end of the last step
-        let grounded = is_60fps_bullet_locate::<R>(ctx, locate)
-            && mem_read32(ctx, locate.wrapping_add(0x144)) & 1 != 0;
-        let drop = if grounded {
-            // swept as a ray (1) or a sphere (2), a hit is pulled back by half the radius
-            let swept = matches!(mem_read32(ctx, locate.wrapping_add(0x9C)), 1 | 2);
-            let pullback = if swept { 0.5 * vfp_s(ctx, 19) } else { 0.0 };
-            let level = vfp_s(ctx, 1).hypot(vfp_s(ctx, 2));
-            grounded_bullet_drop(vfp_s(ctx, 0), vfp_s(ctx, 4), level, vfp_s(ctx, 20), pullback)
-        } else {
-            None
-        };
-        call_original_with_s4(aot_ctx, orig_body, R::ADDRS.fn_locate_grounded_gravity, drop);
-    }
-});
-
-// `fn_locate_friction_alpha` (mid-fn in `LocateProc::BounceAndFriction`, at `vmov r3, s4`:
-// `0x0042_F94C` USA / `0x0042_F9E4` EUR / `0x0042_F844` JPN). `r4` = locate, `s0` = friction*30,
-// `s4` = friction*30*dt, which the next instructions cap at 1.
-def_override!(fn override_0042f94c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
-    unsafe {
-        let ctx = &mut (*aot_ctx).ctx;
-        let locate = ctx.r[4];
-        let stop = friction_stops_at_30fps(vfp_s(ctx, 0)) && is_60fps_bullet_locate::<R>(ctx, locate);
-        call_original_with_s4(aot_ctx, orig_body, R::ADDRS.fn_locate_friction_alpha, stop.then_some(1.0));
-    }
-});
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7555,8 +8131,8 @@ mod tests {
             0x002E_14DC,
         ];
         let usa = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
-        assert_eq!(usa.len(), 63);
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 56);
+        assert_eq!(usa.len(), 72);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 65);
         assert!(
             usa.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
@@ -7566,7 +8142,7 @@ mod tests {
             assert_eq!(usa[i].0, addr);
         }
         for (offset, &addr) in usa_extra.iter().enumerate() {
-            assert_eq!(usa[56 + offset].0, addr);
+            assert_eq!(usa[65 + offset].0, addr);
         }
         let usa_set: std::collections::BTreeSet<u32> = usa.iter().map(|&(a, _)| a).collect();
         assert_eq!(usa_set.len(), usa.len(), "duplicate USA override addr");
@@ -7584,8 +8160,8 @@ mod tests {
             0x002E_1574,
         ];
         let eur = overrides_for(KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH);
-        assert_eq!(eur.len(), 63);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 56);
+        assert_eq!(eur.len(), 72);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 65);
         assert!(
             eur.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
@@ -7596,8 +8172,8 @@ mod tests {
             assert_ne!(eur[i].0, usa[i].0);
         }
         for (offset, &addr) in eur_extra.iter().enumerate() {
-            assert_eq!(eur[56 + offset].0, addr);
-            assert_ne!(eur[56 + offset].0, usa[56 + offset].0);
+            assert_eq!(eur[65 + offset].0, addr);
+            assert_ne!(eur[65 + offset].0, usa[65 + offset].0);
         }
         let eur_set: std::collections::BTreeSet<u32> = eur.iter().map(|&(a, _)| a).collect();
         assert_eq!(eur_set.len(), eur.len(), "duplicate EUR override addr");
@@ -7606,7 +8182,7 @@ mod tests {
         }
 
         let jpn = overrides_for(KIU_JPN_PROGRAM_ID, 0xDEAD_BEEF);
-        assert_eq!(jpn.len(), 56);
+        assert_eq!(jpn.len(), 65);
         assert_eq!(jpn.len(), KIU_JPN_OVERRIDE_ADDRS.len());
         assert!(
             jpn.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
@@ -8121,8 +8697,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 56);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 56);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 65);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 65);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -8297,8 +8873,8 @@ mod tests {
     #[test]
     fn native_60fps_and_crash_guard_override_tables_unique_and_within_limit() {
         use std::collections::BTreeSet;
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 56);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 56);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 65);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 65);
         assert!(KIU_USA_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert!(KIU_EUR_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[44], 0x0030_11BC);
@@ -8326,7 +8902,7 @@ mod tests {
             (31, 0x004D_46B4, 0x004D_474C),
             (32, 0x004D_4B04, 0x004D_4B9C),
             (33, 0x0061_FFFC, 0x0062_0148),
-            (34, 0x0040_5B88, 0x0040_5C20),
+            (34, 0x003E_5CD4, 0x003E_5D6C),
             (35, 0x007F_F96C, 0x007F_FB04),
             (36, 0x00A2_8D10, 0x00A2_8F94),
             (37, 0x00A2_8FCC, 0x00A2_9250),
@@ -8345,6 +8921,26 @@ mod tests {
         assert_eq!(EUR_ADDRS.wait296_vtable, 0x00D0_CA70);
         assert_eq!(USA_ADDRS.fade296_vtable, 0x00D0_C8E0);
         assert_eq!(EUR_ADDRS.fade296_vtable, 0x00D0_C980);
+        let v643_expected: [(usize, u32, u32); 8] = [
+            (54, 0x007E_21F4, 0x007E_238C),
+            (55, 0x007F_CB88, 0x007F_CD20),
+            (56, 0x007F_DC00, 0x007F_DD98),
+            (57, 0x0050_38C0, 0x0050_3990),
+            (58, 0x0092_8A90, 0x0092_8C28),
+            (59, 0x0092_8D14, 0x0092_8EAC),
+            (60, 0x0046_E8DC, 0x0046_E974),
+            (61, 0x0041_7C70, 0x0041_7D08),
+        ];
+        for (idx, usa_addr, eur_addr) in v643_expected {
+            assert_eq!(KIU_USA_OVERRIDE_ADDRS[idx], usa_addr, "USA v643 idx {idx}");
+            assert_eq!(KIU_EUR_OVERRIDE_ADDRS[idx], eur_addr, "EUR v643 idx {idx}");
+        }
+        assert_eq!(USA_ADDRS.actor_type_vtable, 0x00CA_046C);
+        assert_eq!(EUR_ADDRS.actor_type_vtable, 0x00CA_046C);
+        assert_eq!(JPN_ADDRS.actor_type_vtable, 0);
+        assert_eq!(USA_ADDRS.together_pose_lr, 0x0082_3BF8);
+        assert_eq!(EUR_ADDRS.together_pose_lr, 0x0082_3D90);
+        assert_eq!(JPN_ADDRS.together_pose_lr, 0x0082_3A70);
     }
 
     #[test]
@@ -8427,50 +9023,215 @@ mod tests {
     }
 
     #[test]
-    fn ground_item_carry_table_pairs_half_steps_resets_on_actor_change_and_forgets() {
-        let mut table = GroundItemCarryTable::new();
-        let dt = (1.0_f32 / 60.0_f32).to_bits();
+    fn daybreak_only587_table_pairs_locate_controller_floor_pose_cache_and_forget() {
+        // Only Daybreak item IDs 58..=60 with char_kind == 5 are handled.
+        for id in 58..=60u16 {
+            assert!(is_daybreak_item_id(5, id));
+        }
+        for id in [0, 57, 61, u16::MAX] {
+            assert!(!is_daybreak_item_id(5, id));
+        }
+        assert!(!is_daybreak_item_id(4, 58));
+        assert!(!is_daybreak_item_id(7, 59));
+
+        let mut table = DaybreakCarryTable::new();
+        let dt = 1.0_f32 / 60.0_f32;
         let loc = 0x0810_0000;
         let actor_a = 0x0820_0000;
         let actor_b = 0x0820_1000;
+        let pose = [1, 2, 3, 4];
+        let normal = [5, 6, 7];
 
-        // First half skips; second half sums and clears; third skips again.
-        assert_eq!(table.step(loc, actor_a, dt), GroundCarryAction::SkipFirstHalf);
-        match table.step(loc, actor_a, dt) {
-            GroundCarryAction::RunAccumulated { elapsed, prev_elapsed_bits } => {
+        // First half: locate skips, contact is Skip, controller skips without clearing.
+        assert_eq!(table.locate_step(loc, actor_a, dt), DaybreakLocateAction::SkipFirstHalf);
+        assert_eq!(table.contact(loc, actor_a), DaybreakContactState::Skip);
+        assert_eq!(table.controller_step(loc, actor_a), DaybreakControllerAction::SkipFirstHalf);
+
+        // Second half: locate runs accumulated elapsed, marks Ready(idx), stores negative elapsed.
+        let (idx, prev_slot) = match table.locate_step(loc, actor_a, dt) {
+            DaybreakLocateAction::RunAccumulated { idx, elapsed, prev_slot } => {
                 assert!((elapsed - 1.0_f32 / 30.0_f32).abs() < 1e-7);
-                assert_eq!(prev_elapsed_bits, dt);
-                // Restoring prev_elapsed_bits (e.g. after entry budget exit) re-arms the second half.
-                table.restore_elapsed(loc, actor_a, prev_elapsed_bits);
-                assert!(matches!(
-                    table.step(loc, actor_a, dt),
-                    GroundCarryAction::RunAccumulated { .. }
-                ));
+                (idx, prev_slot)
             }
             other => panic!("expected RunAccumulated, got {other:?}"),
+        };
+        assert_eq!(table.contact(loc, actor_a), DaybreakContactState::Ready(idx));
+        table.update_locate_scaled(idx, loc, actor_a, 0.030_f32);
+
+        // Floor pose cache hits only after store, and misses on actor change or forget.
+        assert!(!table.floor_pose_matches(idx, loc, actor_a, pose, normal));
+        table.store_floor_pose(idx, loc, actor_a, pose, normal);
+        assert!(table.floor_pose_matches(idx, loc, actor_a, pose, normal));
+        assert!(!table.floor_pose_matches(idx, loc, actor_a, [9, 2, 3, 4], normal));
+
+        // Controller consumes the negative scaled elapsed and preserves Ready until next first half.
+        match table.controller_step(loc, actor_a) {
+            DaybreakControllerAction::RunAccumulated { idx: cidx, elapsed, prev_slot: cprev } => {
+                assert_eq!(cidx, idx);
+                assert!((elapsed - 0.030_f32).abs() < 1e-7);
+                // Preemption restore re-arms the controller handoff cleanly.
+                table.restore_slot(cidx, cprev);
+            }
+            other => panic!("expected controller RunAccumulated, got {other:?}"),
         }
-        assert_eq!(table.step(loc, actor_a, dt), GroundCarryAction::SkipFirstHalf);
+        assert!(matches!(
+            table.controller_step(loc, actor_a),
+            DaybreakControllerAction::RunAccumulated { .. }
+        ));
+        assert_eq!(table.contact(loc, actor_a), DaybreakContactState::Ready(idx));
 
-        // Actor mismatch resets carry rather than pairing across reused slot.
-        assert_eq!(table.step(loc, actor_b, dt), GroundCarryAction::SkipFirstHalf);
-        assert!(matches!(table.step(loc, actor_b, dt), GroundCarryAction::RunAccumulated { .. }));
+        // Preemption restore on locate rolls back to first-half state.
+        table.restore_slot(idx, prev_slot);
+        assert_eq!(table.contact(loc, actor_a), DaybreakContactState::Skip);
 
-        // Destroy forgets entry so next physics call starts fresh.
-        assert_eq!(table.step(loc, actor_b, dt), GroundCarryAction::SkipFirstHalf);
+        // Actor change resets carry and invalidates floor pose cache.
+        assert_eq!(table.locate_step(loc, actor_b, dt), DaybreakLocateAction::SkipFirstHalf);
+        assert!(!table.floor_pose_matches(idx, loc, actor_b, pose, normal));
+
+        // Unmarked controller call clears the slot (passes through native).
+        assert_eq!(table.controller_step(loc, actor_b), DaybreakControllerAction::SkipFirstHalf);
+        assert_eq!(table.controller_step(loc, actor_b), DaybreakControllerAction::PassThrough);
+        assert_eq!(table.contact(loc, actor_b), DaybreakContactState::PassThrough);
+
+        // Forget clears slot and floor pose cache.
+        assert_eq!(table.locate_step(loc, actor_a, dt), DaybreakLocateAction::SkipFirstHalf);
+        assert!(matches!(table.locate_step(loc, actor_a, dt), DaybreakLocateAction::RunAccumulated { .. }));
+        table.store_floor_pose(idx, loc, actor_a, pose, normal);
         table.forget(loc);
-        assert_eq!(table.step(loc, actor_b, dt), GroundCarryAction::SkipFirstHalf);
+        assert_eq!(table.contact(loc, actor_a), DaybreakContactState::PassThrough);
+        assert!(!table.floor_pose_matches(idx, loc, actor_a, pose, normal));
 
-        // Zero / negative / NaN / Inf dt passes through and forgets slot.
-        for bad in [0.0_f32.to_bits(), (-0.01_f32).to_bits(), f32::INFINITY.to_bits(), f32::NAN.to_bits()] {
-            assert_eq!(table.step(loc, actor_b, bad), GroundCarryAction::PassThrough);
+        // Invalid dt forgets existing entry and passes through.
+        assert_eq!(table.locate_step(loc, actor_a, dt), DaybreakLocateAction::SkipFirstHalf);
+        for bad in [0.0_f32, -0.01_f32, 1.0_f32, f32::INFINITY, f32::NAN] {
+            assert_eq!(table.locate_step(loc, actor_a, bad), DaybreakLocateAction::PassThrough);
         }
 
         // Fill all 64 slots; 65th distinct locate passes through safely without panicking.
         table.clear();
         for i in 0..64u32 {
-            assert_eq!(table.step(0x0830_0000 + i * 16, actor_a, dt), GroundCarryAction::SkipFirstHalf);
+            assert_eq!(table.locate_step(0x0830_0000 + i * 16, actor_a, dt), DaybreakLocateAction::SkipFirstHalf);
         }
-        assert_eq!(table.step(0x0840_0000, actor_a, dt), GroundCarryAction::PassThrough);
+        assert_eq!(table.locate_step(0x0840_0000, actor_a, dt), DaybreakLocateAction::PassThrough);
+    }
+
+    #[test]
+    fn held_fire_audio_v418_advances_half_step_and_wraps_at_three() {
+        let one = 1.0_f32.to_bits();
+        let mut cur = 0.0_f32.to_bits();
+        let expected = [0.5_f32, 1.0, 1.5, 2.0, 2.5, 0.0];
+        for exp in expected {
+            cur = held_fire_counter_next_bits(cur, one).expect("60 Hz step must be handled");
+            assert_eq!(f32::from_bits(cur), exp);
+        }
+        for native in [2.0_f32, 0.0, -1.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(held_fire_counter_next_bits(0.5_f32.to_bits(), native.to_bits()), None);
+        }
+    }
+
+    #[test]
+    fn source_velocity_v428_scales_only_non_30hz_finite_positive_steps() {
+        let limit = 10.0_f32.to_bits();
+        assert_eq!(sound_velocity_limit_scaled(limit, 1.0_f32.to_bits()), Some(5.0_f32));
+        for native in [2.0_f32, 0.0, -0.5, f32::INFINITY, f32::NAN] {
+            assert_eq!(sound_velocity_limit_scaled(limit, native.to_bits()), None);
+        }
+    }
+
+    #[test]
+    fn lightning_posture583_keeps_only_settled_nonzero_subthreshold_velocity() {
+        assert!(lightning_posture_should_keep(2.0, [0.5, 0.5, 0.5]));
+        assert!(!lightning_posture_should_keep(2.0, [0.0, 0.0, 0.0]));
+        assert!(!lightning_posture_should_keep(2.0, [2.0, 0.0, 0.0]));
+        assert!(!lightning_posture_should_keep(2.0, [3.0, 0.0, 0.0]));
+        assert!(!lightning_posture_should_keep(0.0, [0.5, 0.0, 0.0]));
+        assert!(!lightning_posture_should_keep(-1.0, [0.5, 0.0, 0.0]));
+        assert!(!lightning_posture_should_keep(f32::NAN, [0.5, 0.0, 0.0]));
+        assert!(!lightning_posture_should_keep(f32::INFINITY, [0.5, 0.0, 0.0]));
+        assert!(!lightning_posture_should_keep(2.0, [f32::NAN, 0.0, 0.0]));
+        assert!(!lightning_posture_should_keep(2.0, [f32::INFINITY, 0.0, 0.0]));
+    }
+
+    /// Level travel over 1/30 s of a bullet resting on a floor, the way `LocateProc::Integrate`
+    /// sweeps it: each step stops where its fall meets the floor, then is pulled back.
+    fn grounded_travel(radius: f32, pullback: f32, gravity: f32, speed: f32, fps: u32, fixed: bool) -> f32 {
+        let dt = 1.0 / fps as f32;
+        let (level, clearance) = (speed * dt, radius + 0.01);
+        let mut drop = -0.5 * gravity * dt * dt;
+        if fixed {
+            drop = grounded_bullet_drop(0.0, drop, level, clearance, pullback).expect("grounded");
+        }
+        let hit = clearance / -drop;
+        let step = if hit < 1.0 { level * hit - pullback * level / level.hypot(drop) } else { level };
+        step * (fps / 30) as f32
+    }
+
+    #[test]
+    fn grounded_bullets_travel_as_far_at_60_fps_as_at_30() {
+        // (radius, pullback, gravity, speed)
+        for (radius, pullback, gravity, speed) in [
+            (0.5_f32, 0.25_f32, 3600.0_f32, 528.5_f32), // thunder
+            (0.0, 0.0, 52.2, 120.0),                     // quakeS
+            (0.5, 0.25, 10800.0, 528.0),                 // spike_homing
+            (1.0, 0.5, 3600.0, 300.0),                   // wave
+        ] {
+            let native = grounded_travel(radius, pullback, gravity, speed, 30, false);
+            let broken = grounded_travel(radius, pullback, gravity, speed, 60, false);
+            let fixed = grounded_travel(radius, pullback, gravity, speed, 60, true);
+            assert!(broken / native > 1.9, "g={gravity}: {}x", broken / native);
+            assert!((fixed / native - 1.0).abs() < 0.015, "g={gravity}: {}x", fixed / native);
+        }
+        // Phosphora's pillar, measured in the game at 30 FPS: 4.285 units a step
+        let pillar = grounded_travel(0.5, 0.25, 3600.0, 528.5, 30, false);
+        assert!((pillar - 4.285).abs() < 0.05, "{pillar}");
+    }
+
+    #[test]
+    fn grounded_bullet_drop_leaves_bounces_and_invalid_steps_alone() {
+        let drop = |vertical, term| grounded_bullet_drop(vertical, term, 8.8, 0.51, 0.0);
+        assert_eq!(drop(0.0, -0.5), Some(-2.0));
+        // falls 2*0.1 + 4*0.5 at 30 FPS, 0.1 of it from vy here
+        assert!((drop(-0.1, -0.5).unwrap() + 2.1).abs() < 1e-6);
+        assert!(drop(0.5, -0.5).is_some());
+        assert_eq!(drop(0.6, -0.5), None, "an upward step is a bounce");
+        for (vertical, term) in [(0.0, 0.0), (0.0, 0.5), (0.0, f32::NAN), (f32::NAN, -0.5), (0.0, f32::NEG_INFINITY)] {
+            assert_eq!(drop(vertical, term), None);
+        }
+        // standing still, or a pull that outweighs the fall: never less than the game's own fall
+        assert_eq!(grounded_bullet_drop(0.0, -0.5, 0.0, 0.51, 0.25), Some(-2.0));
+        assert_eq!(grounded_bullet_drop(0.0, -0.5, 8.8, 0.1, 50.0), Some(-0.5));
+    }
+
+    #[test]
+    fn locate_integrate_claims_its_loop_before_the_gravity_hook_inside_it() {
+        for (addrs, table) in [
+            (&USA_ADDRS, &KIU_USA_OVERRIDE_ADDRS),
+            (&EUR_ADDRS, &KIU_EUR_OVERRIDE_ADDRS),
+            (&JPN_ADDRS, &KIU_JPN_OVERRIDE_ADDRS),
+        ] {
+            let at = |addr: u32| table.iter().position(|&a| a == addr).expect("hooked");
+            assert!(at(addrs.fn_locate_integrate) < at(addrs.fn_locate_grounded_gravity));
+            assert_eq!(addrs.fn_locate_grounded_gravity - addrs.fn_locate_integrate, 0xA80);
+        }
+    }
+
+    #[test]
+    fn full_friction_stops_bullets_at_60_fps() {
+        assert!(friction_stops_at_30fps(30.0));
+        assert!(friction_stops_at_30fps(45.0));
+        for partial in [0.0, 29.9, -30.0, f32::NAN, f32::INFINITY] {
+            assert!(!friction_stops_at_30fps(partial));
+        }
+    }
+
+    #[test]
+    fn together_pose_v425_matches_only_pit_dark_pit_and_net_pit_chids() {
+        for chid in [0u16, 1, 2, 700] {
+            assert!(is_together_pose_fighter_chid(chid), "expected chid {chid} allowed");
+        }
+        for chid in [3u16, 58, 699, 701, u16::MAX] {
+            assert!(!is_together_pose_fighter_chid(chid), "expected chid {chid} excluded");
+        }
     }
 
     #[test]
@@ -9035,77 +9796,5 @@ mod tests {
             snap2.lookup_with_hint(0x20FF_E500, &mut hint),
             zakuro_gpu::TagLookup::OutsideArena
         );
-    }
-
-    /// Level travel over 1/30 s of a bullet resting on a floor, the way `LocateProc::Integrate`
-    /// sweeps it: each step stops where its fall meets the floor, then is pulled back.
-    fn grounded_travel(radius: f32, pullback: f32, gravity: f32, speed: f32, fps: u32, fixed: bool) -> f32 {
-        let dt = 1.0 / fps as f32;
-        let (level, clearance) = (speed * dt, radius + 0.01);
-        let mut drop = -0.5 * gravity * dt * dt;
-        if fixed {
-            drop = grounded_bullet_drop(0.0, drop, level, clearance, pullback).expect("grounded");
-        }
-        let hit = clearance / -drop;
-        let step = if hit < 1.0 { level * hit - pullback * level / level.hypot(drop) } else { level };
-        step * (fps / 30) as f32
-    }
-
-    #[test]
-    fn grounded_bullets_travel_as_far_at_60_fps_as_at_30() {
-        // (radius, pullback, gravity, speed)
-        for (radius, pullback, gravity, speed) in [
-            (0.5_f32, 0.25_f32, 3600.0_f32, 528.5_f32), // thunder
-            (0.0, 0.0, 52.2, 120.0),                     // quakeS
-            (0.5, 0.25, 10800.0, 528.0),                 // spike_homing
-            (1.0, 0.5, 3600.0, 300.0),                   // wave
-        ] {
-            let native = grounded_travel(radius, pullback, gravity, speed, 30, false);
-            let broken = grounded_travel(radius, pullback, gravity, speed, 60, false);
-            let fixed = grounded_travel(radius, pullback, gravity, speed, 60, true);
-            assert!(broken / native > 1.9, "g={gravity}: {}x", broken / native);
-            assert!((fixed / native - 1.0).abs() < 0.015, "g={gravity}: {}x", fixed / native);
-        }
-        // Phosphora's pillar, measured in the game at 30 FPS: 4.285 units a step
-        let pillar = grounded_travel(0.5, 0.25, 3600.0, 528.5, 30, false);
-        assert!((pillar - 4.285).abs() < 0.05, "{pillar}");
-    }
-
-    #[test]
-    fn grounded_bullet_drop_leaves_bounces_and_invalid_steps_alone() {
-        let drop = |vertical, term| grounded_bullet_drop(vertical, term, 8.8, 0.51, 0.0);
-        assert_eq!(drop(0.0, -0.5), Some(-2.0));
-        // falls 2*0.1 + 4*0.5 at 30 FPS, 0.1 of it from vy here
-        assert!((drop(-0.1, -0.5).unwrap() + 2.1).abs() < 1e-6);
-        assert!(drop(0.5, -0.5).is_some());
-        assert_eq!(drop(0.6, -0.5), None, "an upward step is a bounce");
-        for (vertical, term) in [(0.0, 0.0), (0.0, 0.5), (0.0, f32::NAN), (f32::NAN, -0.5), (0.0, f32::NEG_INFINITY)] {
-            assert_eq!(drop(vertical, term), None);
-        }
-        // standing still, or a pull that outweighs the fall: never less than the game's own fall
-        assert_eq!(grounded_bullet_drop(0.0, -0.5, 0.0, 0.51, 0.25), Some(-2.0));
-        assert_eq!(grounded_bullet_drop(0.0, -0.5, 8.8, 0.1, 50.0), Some(-0.5));
-    }
-
-    #[test]
-    fn item_ground_physics_claims_its_loop_before_the_gravity_hook_inside_it() {
-        for (addrs, table) in [
-            (&USA_ADDRS, &KIU_USA_OVERRIDE_ADDRS),
-            (&EUR_ADDRS, &KIU_EUR_OVERRIDE_ADDRS),
-            (&JPN_ADDRS, &KIU_JPN_OVERRIDE_ADDRS),
-        ] {
-            let at = |addr: u32| table.iter().position(|&a| a == addr).expect("hooked");
-            assert!(at(addrs.fn_item_ground_physics) < at(addrs.fn_locate_grounded_gravity));
-            assert_eq!(addrs.fn_locate_grounded_gravity - addrs.fn_item_ground_physics, 0xA80);
-        }
-    }
-
-    #[test]
-    fn full_friction_stops_bullets_at_60_fps() {
-        assert!(friction_stops_at_30fps(30.0));
-        assert!(friction_stops_at_30fps(45.0));
-        for partial in [0.0, 29.9, -30.0, f32::NAN, f32::INFINITY] {
-            assert!(!friction_stops_at_30fps(partial));
-        }
     }
 }
