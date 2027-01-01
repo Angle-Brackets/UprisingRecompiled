@@ -1471,6 +1471,69 @@ model = "*"
 action = { type = "transform", scale_x = 0.54, scale_y = 0.72, offset_x = 50.0, offset_y = -4.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
 
 # ---------------------------------------------------------------------------
+# MenuID 40 — StreetPass Help (400.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 40
+name = "StreetPass Help"
+chroma_key = "cyan"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.55
+modal_rect = [85.33333, 24.0, 256.0, 192.0]
+hover_safe = true
+
+# Full-bleed sky (slight overscan removes 1% side seam), sun, moon, temple, and clouds.
+[[boards.rules]]
+screen = "top"
+model = "MenPresentHelpUp0000"
+node = "NN_U0000"
+action = { type = "transform", scale_x = 1.04, scale_y = 1.04, offset_x = 0.0, offset_y = 0.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "top"
+model = "MenPresentHelpUp0000"
+action = { type = "keep" }
+
+# Shift diagram cleanly to the top center, clipping off-screen parked slides outside [0..400].
+[[boards.rules]]
+screen = "top"
+model = "MenPresentHelpUp0001"
+action = { type = "transform", scale_x = 0.68, scale_y = 0.68, offset_x = 0.0, offset_y = -40.0, pivot = { kind = "center" }, clip_rect = [64.0, 0.0, 336.0, 166.0] }
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "transform", scale_x = 0.68, scale_y = 0.68, offset_x = 0.0, offset_y = -40.0, pivot = { kind = "center" }, clip_rect = [64.0, 0.0, 336.0, 166.0] }
+
+# Hide flat bottom background sheets.
+[[boards.rules]]
+screen = "bottom"
+model = "MenPresentHelpBt0000"
+action = { type = "hide" }
+
+# Dock explanation text + card bottom-left and NEXT/QUIT button bottom-right at 1:1 square pixels (0.45/0.60 = 0.75).
+[[boards.rules]]
+screen = "bottom"
+model = "MenPresentHelpBt0001"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = 100.0, offset_y = 38.0, pivot = { kind = "center" }, touch_box = [60.0, 165.0, 260.0, 232.0] }
+
+[[boards.rules]]
+screen = "bottom"
+model = "MenPresentHelpBt0003"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = -26.0, offset_y = 119.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BottomBG"
+is_text = true
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = -26.0, offset_y = 119.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = -26.0, offset_y = 119.0, pivot = { kind = "center" } }
+
+# ---------------------------------------------------------------------------
 # MenuID 41 — StreetPass Weapon Gems Hub (410.zrc)
 # ---------------------------------------------------------------------------
 [[boards]]
@@ -1507,6 +1570,15 @@ model = "*"
 is_text = true
 native_bbox = [0.0, 182.0, 400.0, 240.0]
 action = { type = "keep" }
+
+# Hide empty black Mii portrait quad when no 3DS `CFL_Res.dat` Mii archive is loaded.
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0002"
+node = "NN_U0603"
+mat = "Dynamic_05"
+when_no_mii = true
+action = { type = "hide" }
 
 # Shift 3D Outbox gem, sender profile card, toast banner (`up_info`), empty prompt (`up_help_line`),
 # Weapon Status overlay, and mid-screen text cleanly left with generous scale.
@@ -1635,6 +1707,15 @@ model = "*"
 is_text = true
 native_bbox = [0.0, 182.0, 400.0, 240.0]
 action = { type = "keep" }
+
+# Hide empty black Mii portrait quad when no 3DS `CFL_Res.dat` Mii archive is loaded.
+[[boards.rules]]
+screen = "top"
+model = "MenPresentSeedUp0002"
+node = "NN_U0603"
+mat = "Dynamic_05"
+when_no_mii = true
+action = { type = "hide" }
 
 # Shift 3D gem & sender card cleanly into the left half; keep Weapon Status fitted before cabinet.
 [[boards.rules]]

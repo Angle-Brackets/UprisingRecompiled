@@ -12,6 +12,22 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static MII_RESOURCES_LOADED: AtomicBool = AtomicBool::new(false);
+
+/// Records whether a real 3DS `CFL_Res.dat` Mii resource archive was loaded.
+#[inline]
+pub fn set_mii_resources_loaded(loaded: bool) {
+    MII_RESOURCES_LOADED.store(loaded, Ordering::Relaxed);
+}
+
+/// Returns `true` when a real 3DS `CFL_Res.dat` Mii resource archive is loaded.
+#[inline]
+pub fn mii_resources_loaded() -> bool {
+    MII_RESOURCES_LOADED.load(Ordering::Relaxed)
+}
+
 /// 64-bit FNV-1a hash used to key model, node, and material names compactly.
 /// Returns `0` for empty strings (meaning "untagged / unset").
 #[inline]
@@ -404,6 +420,10 @@ pub struct BoardRule {
     pub native_bbox: Option<[f32; 4]>,
     #[serde(default)]
     pub after_modal: Option<bool>,
+    /// Restricts this rule based on whether a real 3DS `CFL_Res.dat` Mii archive
+    /// was loaded (`Some(true)` = only when missing, `Some(false)` = only when present).
+    #[serde(default)]
+    pub when_no_mii: Option<bool>,
     pub action: NodeAction,
     /// Optional alternate action when `MenuBoardSpec::collapsible` is collapsed
     /// (`collapse_t = 1.0`), smoothly interpolated for matching transforms/chroma masks.
@@ -437,6 +457,11 @@ impl BoardRule {
         }
         if let Some(want_modal) = self.after_modal {
             if modal_seen != want_modal {
+                return false;
+            }
+        }
+        if let Some(want_no_mii) = self.when_no_mii {
+            if !mii_resources_loaded() != want_no_mii {
                 return false;
             }
         }
@@ -651,6 +676,7 @@ mod tests {
             is_text: Some(false),
             native_bbox: None,
             after_modal: Some(false),
+            when_no_mii: None,
             action: NodeAction::Hide,
             collapsed_action: None,
             model_pat: CompiledPattern::Any,
@@ -725,5 +751,46 @@ mod tests {
             tbl.lookup_in_list(0x2050_0000, 0x2000_0000, 0x2000_0500, &mut hint),
             TagLookup::OutsideArena
         );
+    }
+
+    #[test]
+    fn board_rule_when_no_mii_tracks_archive_state() {
+        let mut rule_missing = BoardRule {
+            screen: BoardScreen::Top,
+            model: "MenPresentSeedUp0002".to_owned(),
+            node: "NN_U0211".to_owned(),
+            mat: "Dynamic_04".to_owned(),
+            is_text: Some(false),
+            native_bbox: None,
+            after_modal: None,
+            when_no_mii: Some(true),
+            action: NodeAction::Hide,
+            collapsed_action: None,
+            model_pat: CompiledPattern::Any,
+            node_pat: CompiledPattern::Any,
+            mat_pat: CompiledPattern::Any,
+        };
+        let mut rule_present = rule_missing.clone();
+        rule_present.when_no_mii = Some(false);
+        rule_missing.compile();
+        rule_present.compile();
+
+        let tag = DrawTag {
+            model_hash: fnv1a64("MenPresentSeedUp0002"),
+            node_hash: fnv1a64("NN_U0211"),
+            mat_hash: fnv1a64("Dynamic_04"),
+            is_text: false,
+            target_id: 0,
+        };
+
+        set_mii_resources_loaded(false);
+        assert!(rule_missing.matches_tag(BoardScreen::Top, Some(tag), false, None));
+        assert!(!rule_present.matches_tag(BoardScreen::Top, Some(tag), false, None));
+
+        set_mii_resources_loaded(true);
+        assert!(!rule_missing.matches_tag(BoardScreen::Top, Some(tag), false, None));
+        assert!(rule_present.matches_tag(BoardScreen::Top, Some(tag), false, None));
+
+        set_mii_resources_loaded(false);
     }
 }

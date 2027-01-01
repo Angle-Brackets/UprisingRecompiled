@@ -156,6 +156,12 @@ pub fn touch_on_menu_board(
         if rule.after_modal.is_some_and(|want| want != modal_open) {
             continue;
         }
+        if rule
+            .when_no_mii
+            .is_some_and(|want| !zakuro_gpu::mii_resources_loaded() != want)
+        {
+            continue;
+        }
         if matches!(rule.action, NodeAction::Transform { touch_box: Some(_), .. }) {
             has_explicit_touch_box = true;
         }
@@ -287,13 +293,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_menu_boards_parse_all_twenty_two_screens() {
+    fn embedded_menu_boards_parse_all_twenty_three_screens() {
         let reg = MenuBoardRegistry::parse_toml(EMBEDDED_MENU_BOARDS_TOML)
             .expect("embedded menu_boards.toml must parse");
-        assert_eq!(reg.len(), 22);
+        assert_eq!(reg.len(), 23);
         for id in [
-            8u8, 10, 11, 12, 13, 16, 17, 19, 21, 22, 23, 24, 36, 38, 39, 41, 46, 47, 48, 50, 54,
-            212,
+            8u8, 10, 11, 12, 13, 16, 17, 19, 21, 22, 23, 24, 36, 38, 39, 40, 41, 46, 47, 48, 50,
+            54, 212,
         ] {
             let spec = reg.get(id).expect("board missing");
             assert!(!spec.name.is_empty());
@@ -632,5 +638,35 @@ mod tests {
             touch_on_menu_board(1280, 720, 426.66666, false, &sp_view, true, false, 640.0, 360.0),
             Some((160, 120))
         );
+
+        // StreetPass Help (40): bottom-right NEXT/QUIT button (`offset_x=100, offset_y=38, scale=0.45/0.60`), inert sky/text.
+        let sp_help = lookup_board(40).expect("StreetPass Help board");
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_help, false, false, 1040.0, 614.0),
+            Some((160, 198))
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_help, false, false, 300.0, 360.0),
+            None
+        );
+        assert_eq!(
+            touch_on_menu_board(1280, 720, 426.66666, false, &sp_help, false, false, 450.0, 614.0),
+            None
+        );
+
+        // Missing-Mii black quad hide rules on StreetPass Hub (41) and View Gems (50).
+        for spec in [sp_hub, sp_view] {
+            assert!(
+                spec.rules.iter().any(|r| {
+                    r.model == "MenPresentSeedUp0002"
+                        && r.node == "NN_U0603"
+                        && r.mat == "Dynamic_05"
+                        && r.when_no_mii == Some(true)
+                        && matches!(r.action, NodeAction::Hide)
+                }),
+                "missing when_no_mii Mii-quad hide rule on board {}",
+                spec.menu_id
+            );
+        }
     }
 }

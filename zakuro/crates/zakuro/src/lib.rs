@@ -8146,7 +8146,7 @@ impl App {
                 self.updater.start_check(self.settings.update_prereleases, self.data_dir.as_deref());
                 self.menus.update_state = self.updater.state().clone();
             }
-            #[cfg(not(target_os = "horizon"))]
+            #[cfg(all(not(target_os = "horizon"), any(debug_assertions, feature = "dev-tools")))]
             Action::CheckStreetPassNow => {
                 if let Some(game) = &mut self.game {
                     if let Some(t) = game.streetpass.trigger_exchange(
@@ -8158,7 +8158,7 @@ impl App {
                         self.menus.toast = Some((t, Instant::now()));
                     }
                     let drawer = self.menus.streetpass.endpoint_drawer_open;
-                    self.menus.streetpass = game.streetpass.ui_state(drawer);
+                    self.menus.streetpass = game.streetpass.ui_state(drawer, self.settings.streetpass_enabled);
                 } else {
                     self.menus.toast = Some((
                         format!("{}Load the game first to sync.", streetpass::STREETPASS_TOAST_PREFIX),
@@ -10412,7 +10412,7 @@ impl App {
                             self.menus.toast = Some((t, Instant::now()));
                         }
                         let drawer = self.menus.streetpass.endpoint_drawer_open;
-                        self.menus.streetpass = game.streetpass.ui_state(drawer);
+                        self.menus.streetpass = game.streetpass.ui_state(drawer, self.settings.streetpass_enabled);
                     }
                 }
                 if post.layout_changed {
@@ -11873,6 +11873,10 @@ impl App {
                     menus.in_try_practice = in_try_practice;
                     menus.in_idol_toss = in_idol_toss;
                     menus.fullscreen = window_fullscreen;
+                    #[cfg(not(target_os = "horizon"))]
+                    {
+                        menus.streetpass.enabled = settings.streetpass_enabled;
+                    }
                     if menus.in_multiplayer {
                         menus.cheats_open = false;
                     }

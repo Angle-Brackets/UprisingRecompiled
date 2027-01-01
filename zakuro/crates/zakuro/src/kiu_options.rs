@@ -7619,6 +7619,133 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
     let col_w = label_col_width(ui);
     let cw = combo_width(ui);
 
+    #[cfg(not(target_os = "horizon"))]
+    if kiu_mode {
+        menus.streetpass.enabled = settings.streetpass_enabled;
+        plate(ui, "STREETPASS WEAPON GEMS");
+        egui::Grid::new("kiu_system_streetpass_grid")
+            .num_columns(2)
+            .min_col_width(col_w)
+            .spacing([16.0, 8.0])
+            .show(ui, |ui| {
+                row(
+                    ui,
+                    "Enable StreetPass Relay",
+                    "Opt-in anonymous exchange of validated Weapon Gems after chapters, PvP matches, and room joins.",
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let resp = ui.checkbox(&mut settings.streetpass_enabled, "");
+                            menus.streetpass.enabled = settings.streetpass_enabled;
+                            crate::menus::streetpass_status_pill(ui, settings.streetpass_enabled);
+                            resp
+                        })
+                        .inner
+                    },
+                );
+                let sp = &mut menus.streetpass;
+                let sync_title = if cfg!(any(debug_assertions, feature = "dev-tools")) {
+                    "Relay Sync"
+                } else {
+                    "Relay Server"
+                };
+                let sync_desc = if cfg!(any(debug_assertions, feature = "dev-tools")) {
+                    "Only legal, validated Weapon Gems are exchanged (max 50 staged in 00.SAV)."
+                } else {
+                    "Optional custom StreetPass relay server. Only change this if you know what you're doing."
+                };
+                row(
+                    ui,
+                    sync_title,
+                    sync_desc,
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+                            #[cfg(any(debug_assertions, feature = "dev-tools"))]
+                            {
+                                let can_check = settings.streetpass_enabled
+                                    && !sp.syncing
+                                    && sp.cooldown_secs == 0;
+                                let label = if sp.syncing {
+                                    "Checking..."
+                                } else if sp.cooldown_secs > 0 {
+                                    "Cooling Down"
+                                } else {
+                                    "Check StreetPass Now"
+                                };
+                                if ui
+                                    .add_enabled_ui(can_check, |ui| {
+                                        parchment_button(ui, label, vec2(170.0, 28.0), false)
+                                    })
+                                    .inner
+                                    .clicked()
+                                {
+                                    actions.push(Action::CheckStreetPassNow);
+                                }
+                            }
+                            if parchment_button(
+                                ui,
+                                if sp.endpoint_drawer_open {
+                                    "Hide Custom URL"
+                                } else {
+                                    "Custom URL"
+                                },
+                                vec2(120.0, 28.0),
+                                sp.endpoint_drawer_open,
+                            )
+                            .clicked()
+                            {
+                                sp.endpoint_drawer_open = !sp.endpoint_drawer_open;
+                            }
+                        })
+                        .response
+                    },
+                );
+            });
+        let sp = &mut menus.streetpass;
+        let box_text = if sp.box_ready { "Ready" } else { "Visit StreetPass in-game once" };
+        ui.label(
+            RichText::new(format!(
+                "Status: {box_text} · Outbox: {} · Staged: {}/50 · Queued: {}",
+                sp.outbox_summary, sp.staging_count, sp.pending_count
+            ))
+            .small()
+            .color(MUTED_INK),
+        );
+        ui.label(
+            RichText::new(if sp.cooldown_secs > 0 {
+                format!("{} (next sync in {}s)", sp.last_status, sp.cooldown_secs)
+            } else {
+                sp.last_status.clone()
+            })
+            .small()
+            .strong()
+            .color(Color32::from_rgb(0x1E, 0x6B, 0x3A)),
+        );
+        if sp.endpoint_drawer_open {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Warning: Only change the relay server URL if you know what you're doing. Leave blank to use the default server.")
+                    .small()
+                    .strong()
+                    .color(Color32::from_rgb(0x9A, 0x4E, 0x00)),
+            );
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut settings.streetpass_endpoint_url)
+                        .desired_width(280.0)
+                        .hint_text(crate::ws_room::DEFAULT_PUBLIC_ROOM_URL)
+                        .font(egui::TextStyle::Monospace),
+                );
+                if parchment_button(ui, "Reset", vec2(62.0, 24.0), false).clicked() {
+                    settings.streetpass_endpoint_url.clear();
+                }
+            });
+        }
+        ui.add_space(12.0);
+    }
+
     plate(ui, if kiu_mode { "GAME DATA" } else { "GAMES" });
     egui::Grid::new("kiu_sys_rom")
         .num_columns(2)
@@ -7756,101 +7883,6 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
             ui.add_space(4.0);
             let color = if *is_err { RED } else { Color32::from_rgb(0x1E, 0x6B, 0x3A) };
             ui.label(RichText::new(msg).small().strong().color(color));
-        }
-
-        #[cfg(not(target_os = "horizon"))]
-        {
-            ui.add_space(12.0);
-            plate(ui, "STREETPASS WEAPON GEMS");
-            egui::Grid::new("kiu_system_streetpass_grid")
-                .num_columns(2)
-                .min_col_width(col_w)
-                .spacing([16.0, 8.0])
-                .show(ui, |ui| {
-                    row(
-                        ui,
-                        "Enable StreetPass Relay",
-                        "Opt-in anonymous exchange of validated Weapon Gems after chapters, PvP matches, and room joins.",
-                        |ui| ui.checkbox(&mut settings.streetpass_enabled, ""),
-                    );
-                    let sp = &mut menus.streetpass;
-                    let can_check = settings.streetpass_enabled && !sp.syncing && sp.cooldown_secs == 0;
-                    row(
-                        ui,
-                        "Relay Sync",
-                        "Only legal, validated Weapon Gems are exchanged (max 50 staged in 00.SAV).",
-                        |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                                let label = if sp.syncing {
-                                    "Checking..."
-                                } else if sp.cooldown_secs > 0 {
-                                    "Cooling Down"
-                                } else {
-                                    "Check StreetPass Now"
-                                };
-                                if ui
-                                    .add_enabled_ui(can_check, |ui| {
-                                        parchment_button(ui, label, vec2(170.0, 28.0), false)
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    actions.push(Action::CheckStreetPassNow);
-                                }
-                                if parchment_button(
-                                    ui,
-                                    if sp.endpoint_drawer_open {
-                                        "Hide Custom URL"
-                                    } else {
-                                        "Custom URL"
-                                    },
-                                    vec2(120.0, 28.0),
-                                    sp.endpoint_drawer_open,
-                                )
-                                .clicked()
-                                {
-                                    sp.endpoint_drawer_open = !sp.endpoint_drawer_open;
-                                }
-                            })
-                            .response
-                        },
-                    );
-                });
-            let sp = &mut menus.streetpass;
-            let box_text = if sp.box_ready { "Ready" } else { "Visit StreetPass in-game once" };
-            ui.label(
-                RichText::new(format!(
-                    "Status: {box_text} · Outbox: {} · Staged: {}/50 · Queued: {}",
-                    sp.outbox_summary, sp.staging_count, sp.pending_count
-                ))
-                .small()
-                .color(MUTED_INK),
-            );
-            ui.label(
-                RichText::new(if sp.cooldown_secs > 0 {
-                    format!("{} (next sync in {}s)", sp.last_status, sp.cooldown_secs)
-                } else {
-                    sp.last_status.clone()
-                })
-                .small()
-                .strong()
-                .color(Color32::from_rgb(0x1E, 0x6B, 0x3A)),
-            );
-            if sp.endpoint_drawer_open {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut settings.streetpass_endpoint_url)
-                            .desired_width(280.0)
-                            .hint_text(crate::ws_room::DEFAULT_PUBLIC_ROOM_URL)
-                            .font(egui::TextStyle::Monospace),
-                    );
-                    if parchment_button(ui, "Reset", vec2(62.0, 24.0), false).clicked() {
-                        settings.streetpass_endpoint_url.clear();
-                    }
-                });
-            }
         }
 
         ui.add_space(12.0);

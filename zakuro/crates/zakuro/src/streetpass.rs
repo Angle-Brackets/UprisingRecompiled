@@ -181,14 +181,16 @@ impl Default for PersistedState {
     }
 }
 
-/// UI snapshot rendered inside Parchment `Settings -> System`.
+/// UI snapshot rendered inside Parchment `Settings -> System` and the Pause menu.
 #[derive(Debug, Clone, Default)]
 pub struct StreetPassUiState {
+    pub enabled: bool,
     pub box_ready: bool,
     pub outbox_summary: String,
     pub staging_count: usize,
     pub pending_count: usize,
     pub cooldown_secs: u64,
+    #[cfg_attr(not(any(debug_assertions, feature = "dev-tools")), allow(dead_code))]
     pub syncing: bool,
     pub last_status: String,
     pub endpoint_drawer_open: bool,
@@ -297,9 +299,10 @@ impl StreetPassManager {
         }
     }
 
-    pub fn ui_state(&self, drawer_open: bool) -> StreetPassUiState {
+    pub fn ui_state(&self, drawer_open: bool, enabled: bool) -> StreetPassUiState {
         let now = now_unix();
         StreetPassUiState {
+            enabled,
             box_ready: self.last_box_ready,
             outbox_summary: self.last_outbox_summary.clone(),
             staging_count: self.last_staging_count,

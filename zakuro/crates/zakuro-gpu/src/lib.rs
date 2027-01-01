@@ -59,8 +59,9 @@ pub mod texture;
 pub use format::ColorFormat;
 pub use interpolation::Matches;
 pub use menu_board::{
-    fnv1a64, BoardRule, BoardScreen, ChromaKey, CommandTagSpan, CommandTagTable, DrawTag,
-    MenuBoardPresentParams, MenuBoardSpec, NodeAction, PivotKind, TagLookup,
+    fnv1a64, mii_resources_loaded, set_mii_resources_loaded, BoardRule, BoardScreen, ChromaKey,
+    CommandTagSpan, CommandTagTable, DrawTag, MenuBoardPresentParams, MenuBoardSpec, NodeAction,
+    PivotKind, TagLookup,
 };
 use registers::*;
 pub use backend::{layout, place, stereo_fuse_backdrops, stereo_stage_viewports, stereo_unmap_pointer, GpuProfile, GpuScreen, GpuTier, Overlay, OverlayMesh, OverlayTexture, OverlayVertex, PresentError, Presenter, ScreenFilter, ScreenImage, ScreenLayout, Shown, Stereo, StereoMode, Viewport, VulkanCompatInfo};

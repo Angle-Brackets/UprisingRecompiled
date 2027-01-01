@@ -85,6 +85,7 @@ pub fn mii_data(data_dir: Option<&std::path::Path>) -> Vec<u8> {
         .map(std::path::PathBuf::from)
         .chain(MII_RESOURCE_PATHS.iter().filter_map(|path| Some(data_dir?.join(path))))
         .find_map(|path| std::fs::read(path).ok().filter(|data| !data.is_empty()));
+    zakuro_gpu::set_mii_resources_loaded(dumped.is_some());
     match &dumped {
         Some(data) => log::info!("using the dumped Mii resources ({} KiB)", data.len() / 1024),
         None => log::info!("no Mii resource file found, Miis will have nothing to be drawn from"),
