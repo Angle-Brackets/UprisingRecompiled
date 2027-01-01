@@ -65,8 +65,6 @@ pub struct CecdState {
     #[serde(skip)]
     msg_id_seq: u64,
     #[serde(skip)]
-    outbox_dirty: bool,
-    #[serde(skip)]
     peer_gems: VecDeque<([u8; 6], Vec<u8>)>,
 }
 
@@ -76,7 +74,6 @@ impl Default for CecdState {
             state: IDLE,
             events: None,
             msg_id_seq: 0,
-            outbox_dirty: false,
             peer_gems: VecDeque::new(),
         }
     }
@@ -84,7 +81,6 @@ impl Default for CecdState {
 
 /// Drops transient runtime queues after loading a savestate (boxes stay on disk).
 pub fn end_after_load(system: &mut System) {
-    system.services.cecd.outbox_dirty = false;
     system.services.cecd.peer_gems.clear();
 }
 
@@ -235,7 +231,6 @@ pub fn handle(system: &mut System, buffer: &CommandBuffer, header: Header) -> bo
                     Ok(()) => {
                         system.write_from_service(id_ptr, &msg_id);
                         if is_outbox {
-                            system.services.cecd.outbox_dirty = true;
                             log::info!("cecd: WriteMessageWithHMAC wrote Outbox msg ({msg_size}B) for pid=0x{pid:08X}");
                         }
                         0
@@ -578,11 +573,6 @@ pub fn inject_inbox_message(
 pub fn signal_info_event(system: &mut System) {
     let info_event = events(system)[0];
     system.kernel.signal_event(info_event);
-}
-
-/// Returns and clears the flag set when KIU writes a new Outbox message.
-pub fn take_outbox_dirty(system: &mut System) -> bool {
-    std::mem::replace(&mut system.services.cecd.outbox_dirty, false)
 }
 
 /// Broadcasts a validated StreetPass CEC message over an active direct P2P / LAN room
@@ -1388,7 +1378,6 @@ mod tests {
         buffer.set(&mut system.memory, 10, id_ptr);
         handle_request(&mut system, Target::service("cecd:u".into(), 0));
         assert_eq!(buffer.get(&mut system.memory, 1), 0);
-        assert!(take_outbox_dirty(&mut system));
         let mut msg_id = [0u8; 8];
         system.memory.read_bytes(id_ptr, &mut msg_id);
         assert_ne!(msg_id, [0u8; 8]);

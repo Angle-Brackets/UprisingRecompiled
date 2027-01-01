@@ -9,13 +9,14 @@ import type { Env } from "./types.js";
 
 const MAX_POOL_ROWS = 5_000;
 const MAX_RATE_ROWS = 10_000;
-const MAX_IP_EXCHANGES_PER_WINDOW = 5;
+const MAX_IP_EXCHANGES_PER_WINDOW = 10;
 const GEM_TTL_MS = 30 * 24 * 3600 * 1000;
 const SALT_ROTATION_MS = 24 * 3600 * 1000;
 const PRUNE_ALARM_INTERVAL_MS = 6 * 3600 * 1000;
-const DEFAULT_COOLDOWN_SEC = 600;
+/** Two gems per install in any 15 minutes, one per exchange (a chapter clear or Together match). */
+const DEFAULT_GEM_WINDOW_SEC = 900;
 const MAX_EXCLUDE_HASHES = 64;
-const MAX_WANT = 3;
+const MAX_WANT = 1;
 const MAX_OUTBOX_B64_CHARS = 6_000;
 const HEX_64_REGEX = /^[0-9a-f]{64}$/;
 /** Gems seeded by hand to test the live pool. Handing one out is not a trade between players. */
@@ -43,7 +44,8 @@ interface GemRow extends Record<string, SqlStorageValue> {
 }
 
 interface RateRow extends Record<string, SqlStorageValue> {
-  last_exchange_at: number;
+  prev_gem_at: number;
+  last_gem_at: number;
 }
 
 interface IpRateRow extends Record<string, SqlStorageValue> {
@@ -107,6 +109,16 @@ export class StreetPassDO implements DurableObject {
         value TEXT NOT NULL
       );
     `);
+    // Pools created before the two-gem limit lack its columns.
+    const columns = this.ctx.storage.sql
+      .exec<{ name: string }>("PRAGMA table_info(sender_rate)")
+      .toArray();
+    if (!columns.some((c) => c.name === "last_gem_at")) {
+      this.ctx.storage.sql.exec(`
+        ALTER TABLE sender_rate ADD COLUMN prev_gem_at INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE sender_rate ADD COLUMN last_gem_at INTEGER NOT NULL DEFAULT 0;
+      `);
+    }
   }
 
   private getOrRotateIpSalt(now: number): string {
@@ -139,15 +151,22 @@ export class StreetPassDO implements DurableObject {
     return bytesToHex(await sha256Bytes(bytes));
   }
 
-  private getCooldownSec(giveToGet: boolean): number {
-    const raw = this.env.STREETPASS_COOLDOWN_SEC;
-    if (raw !== undefined) {
-      const parsed = Number(raw);
-      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 86_400) {
-        return giveToGet ? Math.floor(parsed) : Math.floor(parsed * 2);
-      }
-    }
-    return giveToGet ? DEFAULT_COOLDOWN_SEC : DEFAULT_COOLDOWN_SEC * 2;
+  /** Length of the window in which one install may receive at most two gems. */
+  private getGemWindowMs(): number {
+    const parsed = Number(this.env.STREETPASS_GEM_WINDOW_SEC ?? DEFAULT_GEM_WINDOW_SEC);
+    const valid = Number.isFinite(parsed) && parsed >= 1 && parsed <= 86_400;
+    return (valid ? parsed : DEFAULT_GEM_WINDOW_SEC) * 1000;
+  }
+
+  /** When an install's last two gems were handed out; 0 for none. */
+  private readGemTimes(senderToken: string): { previous: number; last: number } {
+    const row = this.ctx.storage.sql
+      .exec<RateRow>(
+        "SELECT prev_gem_at, last_gem_at FROM sender_rate WHERE sender_token = ?",
+        senderToken,
+      )
+      .toArray()[0];
+    return { previous: Number(row?.prev_gem_at ?? 0), last: Number(row?.last_gem_at ?? 0) };
   }
 
   private pruneExpired(now: number): void {
@@ -282,7 +301,7 @@ export class StreetPassDO implements DurableObject {
       rawWant > MAX_WANT
     ) {
       return jsonResp(
-        { error: hasOutbox ? "Invalid want count (0..3)." : "Invalid want count (1..3)." },
+        { error: hasOutbox ? "Invalid want count (0..1)." : "Invalid want count (1)." },
         400,
       );
     }
@@ -304,32 +323,11 @@ export class StreetPassDO implements DurableObject {
       }
     }
 
-    // Check per-token cooldown before writing.
-    const cooldownSec = this.getCooldownSec(hasOutbox);
-    const rateRows = this.ctx.storage.sql
-      .exec<RateRow>(
-        "SELECT last_exchange_at FROM sender_rate WHERE sender_token = ?",
-        senderToken,
-      )
-      .toArray();
-    if (rateRows.length > 0 && cooldownSec > 0) {
-      const elapsedSec = (now - Number(rateRows[0]!.last_exchange_at)) / 1000;
-      if (elapsedSec < cooldownSec) {
-        const retryAfter = Math.max(1, Math.ceil(cooldownSec - elapsedSec));
-        return jsonResp(
-          {
-            error: "StreetPass exchange is cooling down.",
-            next_allowed_sec: retryAfter,
-          },
-          429,
-        );
-      }
-    }
+    const windowMs = this.getGemWindowMs();
 
     // Durable per-IP(/64) Sybil quota inside SQLite (raw IPs never stored).
     const internalClientKey = request.headers.get("X-Internal-Client-Key");
     let ipHash: string | null = null;
-    const ipWindowMs = Math.max(cooldownSec, 1) * 1000;
     if (internalClientKey && HEX_64_REGEX.test(internalClientKey)) {
       ipHash = await this.hashInternalClientKey(internalClientKey, now);
       const ipRows = this.ctx.storage.sql
@@ -341,8 +339,8 @@ export class StreetPassDO implements DurableObject {
       if (ipRows.length > 0) {
         const ws = Number(ipRows[0]!.window_start);
         const cnt = Number(ipRows[0]!.count);
-        if (now - ws < ipWindowMs && cnt >= MAX_IP_EXCHANGES_PER_WINDOW) {
-          const retryAfter = Math.max(1, Math.ceil((ipWindowMs - (now - ws)) / 1000));
+        if (now - ws < windowMs && cnt >= MAX_IP_EXCHANGES_PER_WINDOW) {
+          const retryAfter = Math.max(1, Math.ceil((windowMs - (now - ws)) / 1000));
           return jsonResp(
             {
               error: "Too many StreetPass exchanges from this network.",
@@ -436,7 +434,10 @@ export class StreetPassDO implements DurableObject {
       sender_name: string;
       cec_b64: string;
     }> = [];
-    if (want > 0) {
+    // Read after the last `await`, so parallel requests can't each see an unused allowance.
+    // Over the limit, the upload above still counts; there is just no gem back.
+    let gemTimes = this.readGemTimes(senderToken);
+    if (want > 0 && now - gemTimes.previous >= windowMs) {
       const candidateKeys = this.ctx.storage.sql
         .exec<GemKeyRow>(
           "SELECT sender_token, gem_hash FROM gem_pool WHERE sender_token != ? ORDER BY RANDOM() LIMIT 64",
@@ -470,6 +471,10 @@ export class StreetPassDO implements DurableObject {
       }
     }
 
+    if (picked.length > 0) {
+      gemTimes = { previous: gemTimes.last, last: now };
+    }
+
     // Enforce bounded sender_rate and ip_rate table sizes.
     const rateExists = this.ctx.storage.sql
       .exec<{ cnt: number }>(
@@ -483,11 +488,16 @@ export class StreetPassDO implements DurableObject {
       );
     }
     this.ctx.storage.sql.exec(
-      `INSERT INTO sender_rate (sender_token, last_exchange_at)
-       VALUES (?, ?)
-       ON CONFLICT(sender_token) DO UPDATE SET last_exchange_at = excluded.last_exchange_at`,
+      `INSERT INTO sender_rate (sender_token, last_exchange_at, prev_gem_at, last_gem_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(sender_token) DO UPDATE SET
+         last_exchange_at = excluded.last_exchange_at,
+         prev_gem_at = excluded.prev_gem_at,
+         last_gem_at = excluded.last_gem_at`,
       senderToken,
       now,
+      gemTimes.previous,
+      gemTimes.last,
     );
 
     if (ipHash !== null) {
@@ -497,7 +507,7 @@ export class StreetPassDO implements DurableObject {
           ipHash,
         )
         .toArray();
-      if (ipRows.length > 0 && now - Number(ipRows[0]!.window_start) < ipWindowMs) {
+      if (ipRows.length > 0 && now - Number(ipRows[0]!.window_start) < windowMs) {
         this.ctx.storage.sql.exec(
           "UPDATE ip_rate SET count = count + 1 WHERE ip_hash = ?",
           ipHash,
@@ -536,7 +546,7 @@ export class StreetPassDO implements DurableObject {
       gems: picked,
       pool_size: poolSize,
       gems_traded: this.readTotal("total_gems_traded"),
-      next_allowed_sec: cooldownSec,
+      next_allowed_sec: Math.max(0, Math.ceil((gemTimes.previous + windowMs - now) / 1000)),
     });
   }
 }

@@ -43,6 +43,8 @@ mod settings;
 mod storage;
 #[cfg(not(target_os = "horizon"))]
 mod streetpass;
+#[cfg(not(target_os = "horizon"))]
+mod streetpass_info;
 mod touch_overlay;
 pub mod ui_sfx;
 mod updater;
@@ -727,8 +729,6 @@ fn init_app(
         p2p_client_key: p2p::generate_client_key(),
         room_connecting: None,
         room_has_password: false,
-        #[cfg(not(target_os = "horizon"))]
-        pending_room_join_gem_broadcast: false,
         ws_public_rooms_rx: None,
         public_rooms_rx: None,
         lan_browser: None,
@@ -1068,9 +1068,6 @@ struct Running {
     /// Host-side StreetPass Weapon Gem manager (exchange queue + safe Inbox injector).
     #[cfg(not(target_os = "horizon"))]
     streetpass: streetpass::StreetPassManager,
-    /// Previous screen layout for detecting `FileSelect -> ModeSelect` save-load trigger.
-    #[cfg(not(target_os = "horizon"))]
-    prev_kiu_layout: zakuro_gpu::ScreenLayout,
 }
 
 impl Running {
@@ -1147,8 +1144,6 @@ impl Running {
             kiu_audio_save_at: None,
             #[cfg(not(target_os = "horizon"))]
             streetpass,
-            #[cfg(not(target_os = "horizon"))]
-            prev_kiu_layout: zakuro_gpu::ScreenLayout::TopOnly,
         }
     }
 
@@ -2245,8 +2240,6 @@ struct App {
     /// Pending background room host/join worker so connecting never stalls UI/audio.
     room_connecting: Option<std::sync::mpsc::Receiver<Result<ActiveRoom, String>>>,
     room_has_password: bool,
-    #[cfg(not(target_os = "horizon"))]
-    pending_room_join_gem_broadcast: bool,
     /// Pending background fetch of IP-protected Cloudflare Durable Object public rooms.
     ws_public_rooms_rx:
         Option<std::sync::mpsc::Receiver<Result<Vec<ws_room::WsPublicRoom>, String>>>,
@@ -5886,9 +5879,10 @@ impl App {
                 // Escape answers the HUD "replace your Custom HUD?" question (in the settings UI)
                 // and closes nothing.
                 KeyCode::Escape if no_cmd_mods && self.menus.hud_replace_prompt.is_some() => return,
-                // Escape inside the Changelog modal closes it first (returning to Title Screen or System tab).
-                KeyCode::Escape if no_cmd_mods && self.menus.changelog_open => {
+                // Escape inside the Changelog or StreetPass popup closes it first (returning to Title Screen or System tab).
+                KeyCode::Escape if no_cmd_mods && (self.menus.changelog_open || self.menus.streetpass_info_open) => {
                     self.menus.changelog_open = false;
+                    self.menus.streetpass_info_open = false;
                     self.play_ui_sfx(ui_sfx::UiSfxKind::Back);
                     return;
                 }
@@ -6308,6 +6302,7 @@ impl App {
             settings_open: self.menus.settings_open,
             options_open: self.menus.options_open,
             subwindow_open: self.menus.changelog_open
+                || self.menus.streetpass_info_open
                 || self.menus.hud_editor_open
                 || self.menus.cheats_open
                 || self.menus.multiplayer_open
@@ -6356,6 +6351,7 @@ impl App {
                     self.menus.settings_open = false;
                     self.menus.hud_editor_open = false;
                     self.menus.changelog_open = false;
+                    self.menus.streetpass_info_open = false;
                     self.menus.cheats_open = false;
                     self.menus.multiplayer_open = false;
                     self.menus.message = None;
@@ -6383,6 +6379,7 @@ impl App {
                     self.menus.settings_open = false;
                     self.menus.hud_editor_open = false;
                     self.menus.changelog_open = false;
+                    self.menus.streetpass_info_open = false;
                     self.menus.rebinding = None;
                     self.menus.rebind_capture.clear();
                     self.menus.rebinding_pad = None;
@@ -6391,6 +6388,8 @@ impl App {
                 pad_nav::PadNavCommand::CloseSubwindow => {
                     if self.menus.changelog_open {
                         self.menus.changelog_open = false;
+                    } else if self.menus.streetpass_info_open {
+                        self.menus.streetpass_info_open = false;
                     } else if self.menus.hud_editor_open {
                         self.menus.hud_editor_open = false;
                     } else {
@@ -6475,6 +6474,7 @@ impl App {
             || self.menus.options_open
             || self.menus.hud_editor_open
             || self.menus.changelog_open
+            || self.menus.streetpass_info_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
             || self.menus.message.is_some()
@@ -6542,6 +6542,7 @@ impl App {
             || self.menus.options_open
             || self.menus.hud_editor_open
             || self.menus.changelog_open
+            || self.menus.streetpass_info_open
             || self.menus.cheats_open
             || self.menus.multiplayer_open
             || self.menus.backend_trial.is_some()
@@ -8146,26 +8147,6 @@ impl App {
                 self.updater.start_check(self.settings.update_prereleases, self.data_dir.as_deref());
                 self.menus.update_state = self.updater.state().clone();
             }
-            #[cfg(all(not(target_os = "horizon"), any(debug_assertions, feature = "dev-tools")))]
-            Action::CheckStreetPassNow => {
-                if let Some(game) = &mut self.game {
-                    if let Some(t) = game.streetpass.trigger_exchange(
-                        self.settings.streetpass_enabled,
-                        &self.settings.streetpass_endpoint_url,
-                        &self.settings.public_room_server_url,
-                        true,
-                    ) {
-                        self.menus.toast = Some((t, Instant::now()));
-                    }
-                    let drawer = self.menus.streetpass.endpoint_drawer_open;
-                    self.menus.streetpass = game.streetpass.ui_state(drawer, self.settings.streetpass_enabled);
-                } else {
-                    self.menus.toast = Some((
-                        format!("{}Load the game first to sync.", streetpass::STREETPASS_TOAST_PREFIX),
-                        Instant::now(),
-                    ));
-                }
-            }
             Action::InstallUpdate => {
                 self.updater.start_install(self.data_dir.as_deref());
                 self.menus.update_state = self.updater.state().clone();
@@ -9577,11 +9558,9 @@ impl App {
                                 );
                             }
                             if self.settings.streetpass_enabled {
-                                let _ = game.streetpass.trigger_exchange(
-                                    true,
+                                game.streetpass.trigger_exchange(
                                     &self.settings.streetpass_endpoint_url,
                                     &self.settings.public_room_server_url,
-                                    false,
                                 );
                             }
                         }
@@ -9638,6 +9617,7 @@ impl App {
                 || self.menus.options_open
                 || self.menus.hud_editor_open
                 || self.menus.changelog_open
+                || self.menus.streetpass_info_open
                 || self.menus.cheats_open
                 || self.menus.multiplayer_open
                 || self.menus.backend_trial.is_some())
@@ -10317,35 +10297,12 @@ impl App {
                         backend.set_layout(target_layout);
                     }
                 }
-                if post.layout_changed {
-                    #[cfg(not(target_os = "horizon"))]
-                    if self.settings.streetpass_enabled
-                        && game.prev_kiu_layout == zakuro_gpu::ScreenLayout::FileSelect
-                        && post.layout == zakuro_gpu::ScreenLayout::ModeSelect
-                        && game.streetpass.take_save_load_trigger()
-                    {
-                        let _ = game.streetpass.trigger_exchange(
-                            true,
-                            &self.settings.streetpass_endpoint_url,
-                            &self.settings.public_room_server_url,
-                            false,
-                        );
-                    }
-                }
                 #[cfg(not(target_os = "horizon"))]
                 {
-                    game.prev_kiu_layout = post.layout;
                     if game.is_kiu {
                         let together_sub = post.together_state.map(|(s, _)| s);
                         let match_ended = game.streetpass.observe_together_sub(together_sub);
-                        let join_broadcast =
-                            std::mem::replace(&mut self.pending_room_join_gem_broadcast, false);
-                        let outbox_dirty = if self.settings.streetpass_enabled && self.room.is_some() {
-                            zakuro_core::services::cecd::take_outbox_dirty(&mut game.system)
-                        } else {
-                            false
-                        };
-                        if self.settings.streetpass_enabled && (match_ended || outbox_dirty || join_broadcast) {
+                        if self.settings.streetpass_enabled && match_ended {
                             if let Some(room) = &self.room {
                                 if let Some(raw_outbox) = zakuro_core::services::cecd::read_outbox_message(
                                     &game.system.services.fs.user_dir,
@@ -10357,47 +10314,30 @@ impl App {
                                     }
                                 }
                             }
-                            if match_ended {
-                                let _ = game.streetpass.trigger_exchange(
-                                    true,
-                                    &self.settings.streetpass_endpoint_url,
-                                    &self.settings.public_room_server_url,
-                                    false,
-                                );
-                            }
+                            game.streetpass.begin_match_gem(self.room.is_some());
                         }
+                        // Drained even with the relay off. Public WS rooms only count the validated
+                        // JSON `streetpass_gem`, never raw binary 0x81 sideband frames.
+                        let is_public_ws = matches!(self.room, Some(ActiveRoom::PublicWs(_)));
+                        let direct = zakuro_core::services::cecd::take_received_peer_gems(&mut game.system);
+                        let relayed = self.room.as_ref().map(|r| r.take_ws_streetpass_gems()).unwrap_or_default();
                         if self.settings.streetpass_enabled {
-                            let mut accepted_any = false;
-                            if let Some(room) = &self.room {
-                                for pg in room.take_ws_streetpass_gems() {
-                                    if let Ok(raw) = kiu_common::streetpass::base64_decode(&pg.gem_b64) {
-                                        if let Some(entry) = game.streetpass.enqueue_peer_gem(&raw, &pg.from_nick) {
-                                            self.menus.streetpass_toasts.enqueue(entry);
-                                            accepted_any = true;
-                                        }
-                                    }
+                            for pg in relayed {
+                                if let Ok(raw) = kiu_common::streetpass::base64_decode(&pg.gem_b64) {
+                                    game.streetpass.stash_room_gem(pg.from_nick.clone(), pg.from_nick, raw);
                                 }
                             }
-                            // Public WS rooms MUST use validated JSON `streetpass_gem` only;
-                            // drain raw binary 0x81 sideband frames without enqueuing.
-                            let is_public_ws = matches!(self.room, Some(ActiveRoom::PublicWs(_)));
-                            for (mac, raw) in zakuro_core::services::cecd::take_received_peer_gems(&mut game.system) {
-                                if is_public_ws {
-                                    continue;
-                                }
-                                if let Some(entry) = game.streetpass.enqueue_peer_gem_from_mac(mac, &raw, "Together Peer") {
-                                    self.menus.streetpass_toasts.enqueue(entry);
-                                    accepted_any = true;
+                            if !is_public_ws {
+                                for (mac, raw) in direct {
+                                    let sender = mac.map(|b| format!("{b:02x}")).concat();
+                                    game.streetpass.stash_room_gem(sender, "Together Peer".to_owned(), raw);
                                 }
                             }
-                            if accepted_any {
-                                game.streetpass.flush_state();
-                            }
-                        } else {
-                            // Drain peer queues silently when relay is opted out.
-                            let _ = zakuro_core::services::cecd::take_received_peer_gems(&mut game.system);
-                            if let Some(room) = &self.room {
-                                let _ = room.take_ws_streetpass_gems();
+                            if let Some(entry) = game.streetpass.poll_match_gem(
+                                &self.settings.streetpass_endpoint_url,
+                                &self.settings.public_room_server_url,
+                            ) {
+                                self.menus.streetpass_toasts.enqueue(entry);
                             }
                         }
                         let sp_out = game.streetpass.tick(
@@ -10871,10 +10811,6 @@ impl App {
                 self.room_connecting = None;
                 let nonce = room.lan_nonce();
                 self.room = Some(room);
-                #[cfg(not(target_os = "horizon"))]
-                {
-                    self.pending_room_join_gem_broadcast = true;
-                }
                 kiu_common::set_multiplayer_active(true);
                 if let Some(browser) = &self.lan_browser {
                     browser.update_local_nonce(nonce);
@@ -10904,10 +10840,6 @@ impl App {
         }
         self.room_connecting = None;
         self.room_has_password = false;
-        #[cfg(not(target_os = "horizon"))]
-        {
-            self.pending_room_join_gem_broadcast = false;
-        }
         self.dlp_guest = None;
         self.room = None;
         kiu_common::set_multiplayer_active(false);
@@ -11290,6 +11222,7 @@ impl App {
             && !self.menus.options_open
             && !self.menus.hud_editor_open
             && !self.menus.changelog_open
+            && !self.menus.streetpass_info_open
             && !self.menus.cheats_open
             && !self.menus.multiplayer_open
             && !{
@@ -11972,6 +11905,8 @@ impl App {
             #[cfg(not(target_os = "horizon"))]
             actions.extend(menus.achievements_modal(ui.ctx(), settings));
             menus.changelog_modal(ui.ctx());
+            #[cfg(not(target_os = "horizon"))]
+            menus.streetpass_info_modal(ui.ctx());
             if menus.multiplayer_open {
                 actions.extend(menus.multiplayer(
                     ui.ctx(),

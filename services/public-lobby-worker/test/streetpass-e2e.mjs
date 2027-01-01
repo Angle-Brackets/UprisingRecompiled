@@ -10,6 +10,7 @@ import WebSocket from "ws";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_DIR = path.resolve(__dirname, "..");
 const PORT = 8788;
+const WINDOW_SEC = 3;
 const BASE_HTTP = `http://127.0.0.1:${PORT}`;
 const BASE_WS = `ws://127.0.0.1:${PORT}`;
 const HMAC_KEY = Buffer.from("12345678901234567890123456789012");
@@ -94,7 +95,7 @@ async function main() {
       "--persist-to",
       persistDir,
       "--var",
-      "STREETPASS_COOLDOWN_SEC:1",
+      `STREETPASS_GEM_WINDOW_SEC:${WINDOW_SEC}`,
     ],
     { cwd: WORKER_DIR, stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -115,7 +116,6 @@ async function main() {
     assert.equal(rA.json.gems_traded, 0);
 
     // Replace same token -> still 1 row (no flooding!). Also test want: 0 upload-only!
-    await sleep(1100);
     const rA2 = await postExchange({ v: 1, sender_token: tok("a"), outbox_b64: gemA.toString("base64"), want: 0 });
     assert.equal(rA2.status, 200);
     assert.equal(rA2.json.pool_size, 1);
@@ -129,9 +129,13 @@ async function main() {
     assert.equal(rADup.status, 200, `rADup failed: ${rADup.text}`);
     assert.equal(rADup.json.pool_size, 1, "duplicate gem_hash must not insert second pool row");
 
-    // Player B deposits gemB and receives gemA!
+    // One gem per exchange at most.
+    const rGreedy = await postExchange({ v: 1, sender_token: tok("b"), want: 2 }, "198.51.100.3");
+    assert.equal(rGreedy.status, 400);
+
+    // Player B deposits gemB and receives gemA; one more is still allowed right away.
     const rB = await postExchange(
-      { v: 1, sender_token: tok("b"), outbox_b64: gemB.toString("base64"), want: 2 },
+      { v: 1, sender_token: tok("b"), outbox_b64: gemB.toString("base64"), want: 1 },
       "198.51.100.3",
     );
     assert.equal(rB.status, 200, `rB failed: ${rB.text}`);
@@ -139,32 +143,17 @@ async function main() {
     assert.equal(rB.json.gems.length, 1);
     assert.equal(rB.json.gems[0].sender_name, "Pit");
     assert.equal(rB.json.gems_traded, 1);
+    assert.equal(rB.json.next_allowed_sec, 0);
 
-    // Exclude hash -> receive-only cooldown is 2x (2s), so 1.1s returns 429 and 2.1s succeeds with 0 gems.
-    await sleep(1100);
-    const rB2Early = await postExchange(
-      {
-        v: 1,
-        sender_token: tok("b"),
-        want: 2,
-        exclude_hashes: [rB.json.gems[0].gem_hash],
-      },
-      "198.51.100.3",
-    );
-    assert.equal(rB2Early.status, 429, `expected 2x cooldown 429, got ${rB2Early.status}`);
-    await sleep(1050);
+    // An already received gem is excluded, and getting nothing uses up none of the allowance.
     const rB2 = await postExchange(
-      {
-        v: 1,
-        sender_token: tok("b"),
-        want: 2,
-        exclude_hashes: [rB.json.gems[0].gem_hash],
-      },
+      { v: 1, sender_token: tok("b"), want: 1, exclude_hashes: [rB.json.gems[0].gem_hash] },
       "198.51.100.3",
     );
     assert.equal(rB2.status, 200, `rB2 failed: ${rB2.text}`);
     assert.equal(rB2.json.gems.length, 0);
     assert.equal(rB2.json.gems_traded, 1, "an exchange that returns no gem must not count");
+    assert.equal(rB2.json.next_allowed_sec, 0);
 
     // Totals: the repeated and duplicate uploads of gemA count once; 429s count for nothing.
     const totals = await (await fetch(`${BASE_HTTP}/v1/streetpass/stats`)).json();
@@ -177,9 +166,20 @@ async function main() {
       active_installs_30d: 3,
     });
 
-    // Sybil token-rotation from one IPv6 /64 prefix hits per-IP quota (5/window -> 6th 429).
+    // Two gems per window, even when asked for in parallel, then again once it has passed.
+    const ask = () => postExchange({ v: 1, sender_token: tok("c"), want: 1 }, "198.51.100.4");
+    const burst = await Promise.all([ask(), ask(), ask(), ask()]);
+    assert.equal(burst.reduce((n, r) => n + r.json.gems.length, 0), 2, "limit is two gems per window");
+    const over = await ask();
+    assert.equal(over.status, 200);
+    assert.equal(over.json.gems.length, 0);
+    assert.ok(over.json.next_allowed_sec >= 1 && over.json.next_allowed_sec <= WINDOW_SEC);
+    await sleep(WINDOW_SEC * 1000 + 100);
+    assert.equal((await ask()).json.gems.length, 1);
+
+    // Sybil token-rotation from one IPv6 /64 prefix hits per-IP quota (10/window -> 11th 429).
     let sybil429 = false;
-    for (let i = 0; i < 7; i++) {
+    for (let i = 0; i < 11; i++) {
       const tokHex = (i + 0x10).toString(16).padStart(2, "0").repeat(32);
       const rs = await postExchange(
         { v: 1, sender_token: tokHex, want: 1 },

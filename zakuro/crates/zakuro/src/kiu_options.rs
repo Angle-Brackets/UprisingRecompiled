@@ -7631,59 +7631,31 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 row(
                     ui,
                     "Enable StreetPass Relay",
-                    "Opt-in anonymous exchange of validated Weapon Gems after chapters, PvP matches, and room joins.",
+                    "Opt-in exchange of Weapon Gems with other players after chapters and Together matches: one gem each time, up to 2 every 15 minutes.",
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let resp = ui.checkbox(&mut settings.streetpass_enabled, "");
                             menus.streetpass.enabled = settings.streetpass_enabled;
-                            let total = menus.streetpass.gems_traded_text();
-                            crate::menus::streetpass_status(ui, settings.streetpass_enabled, total.as_deref());
+                            if parchment_button(ui, "How It Works", vec2(120.0, 28.0), false).clicked() {
+                                menus.streetpass_info_open = true;
+                            }
+                            if let Some(total) = menus.streetpass.gems_traded_text() {
+                                crate::menus::streetpass_total_pill(ui, settings.streetpass_enabled, &total);
+                            }
                             resp
                         })
                         .inner
                     },
                 );
                 let sp = &mut menus.streetpass;
-                let sync_title = if cfg!(any(debug_assertions, feature = "dev-tools")) {
-                    "Relay Sync"
-                } else {
-                    "Relay Server"
-                };
-                let sync_desc = if cfg!(any(debug_assertions, feature = "dev-tools")) {
-                    "Only legal, validated Weapon Gems are exchanged (max 50 staged in 00.SAV)."
-                } else {
-                    "Optional custom StreetPass relay server. Only change this if you know what you're doing."
-                };
                 row(
                     ui,
-                    sync_title,
-                    sync_desc,
+                    "Relay Server",
+                    "Optional custom StreetPass relay server. Only change this if you know what you're doing.",
                     |ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
-                            #[cfg(any(debug_assertions, feature = "dev-tools"))]
-                            {
-                                let can_check = settings.streetpass_enabled
-                                    && !sp.syncing
-                                    && sp.cooldown_secs == 0;
-                                let label = if sp.syncing {
-                                    "Checking..."
-                                } else if sp.cooldown_secs > 0 {
-                                    "Cooling Down"
-                                } else {
-                                    "Check StreetPass Now"
-                                };
-                                if ui
-                                    .add_enabled_ui(can_check, |ui| {
-                                        parchment_button(ui, label, vec2(170.0, 28.0), false)
-                                    })
-                                    .inner
-                                    .clicked()
-                                {
-                                    actions.push(Action::CheckStreetPassNow);
-                                }
-                            }
                             if parchment_button(
                                 ui,
                                 if sp.endpoint_drawer_open {
@@ -7713,16 +7685,18 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
             .small()
             .color(MUTED_INK),
         );
-        ui.label(
-            RichText::new(if sp.cooldown_secs > 0 {
-                format!("{} (next sync in {}s)", sp.last_status, sp.cooldown_secs)
-            } else {
-                sp.last_status.clone()
-            })
-            .small()
-            .strong()
-            .color(Color32::from_rgb(0x1E, 0x6B, 0x3A)),
-        );
+        if !sp.last_status.is_empty() {
+            ui.label(
+                RichText::new(if sp.cooldown_secs > 0 {
+                    format!("{} (next gem in {} min)", sp.last_status, sp.cooldown_secs.div_ceil(60))
+                } else {
+                    sp.last_status.clone()
+                })
+                .small()
+                .strong()
+                .color(Color32::from_rgb(0x1E, 0x6B, 0x3A)),
+            );
+        }
         if sp.endpoint_drawer_open {
             ui.add_space(4.0);
             ui.label(

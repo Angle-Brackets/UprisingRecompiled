@@ -1,0 +1,257 @@
+//! "How StreetPass works" popup, opened from Settings -> System.
+
+use egui::{pos2, vec2, Align2, Color32, CornerRadius, FontId, Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
+
+use crate::menus::{
+    heavy_title, paint_gem, parchment_button, parchment_frame, setup_parchment_visuals, Menus, GEM_BLUE, GEM_GREEN,
+    GEM_RED, GEM_YELLOW, INK, PAPER, PAPER_LINE, PAPER_SHADOW,
+};
+
+pub(crate) const WINDOW_ID: &str = "kiu streetpass info";
+const MUTED: Color32 = Color32::from_rgb(84, 74, 66);
+
+const STEPS: [(&str, &str); 3] = [
+    ("Make a gem", "On the main menu, open StreetPass and choose Create Gem. That gem is the one other players can get."),
+    ("Play", "Clear a Solo chapter or finish a Together match. Your gem goes into a shared pool and you get one back from another player."),
+    ("Collect it", "Your new gem is in StreetPass, under View Gems. Turning it into a weapon costs hearts, as usual."),
+];
+
+const NOTES: [&str; 5] = [
+    "You get one gem each time, up to 2 every 15 minutes.",
+    "Nobody else has to be online. Your gem stays in the pool for 30 days after you last sent it.",
+    "After a Together match with others, your gem can come straight from someone you played with.",
+    "Other players see what your gem shows: the weapon, your in-game name and your StreetPass stats.",
+    "No internet? You just won't get a gem that time. The game never waits for it.",
+];
+
+impl Menus {
+    pub fn streetpass_info_modal(&mut self, ctx: &egui::Context) {
+        if !self.streetpass_info_open {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let mut close = false;
+        egui::Area::new(egui::Id::new("kiu streetpass info scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(screen, 0.0, Color32::from_rgba_unmultiplied(12, 9, 7, 150));
+                close |= resp.clicked();
+            });
+
+        let margin = 18_i8;
+        let width = (screen.width() - 36.0).clamp(300.0, 620.0);
+        let max_height = (screen.height() - 36.0).clamp(240.0, 600.0);
+        let window = egui::Window::new(WINDOW_ID)
+            .id(egui::Id::new(WINDOW_ID))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(parchment_frame(margin, 1.0))
+            .min_width(width)
+            .max_width(width)
+            .max_height(max_height)
+            .show(ctx, |ui| {
+                setup_parchment_visuals(ui.visuals_mut());
+                ui.set_width(width - 2.0 * f32::from(margin));
+                let (title, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                heavy_title(ui.painter(), "HOW STREETPASS WORKS", title.center().x, title.min.y, 1.0);
+
+                let scroll = egui::ScrollArea::vertical()
+                    .id_salt("kiu_streetpass_info_scroll")
+                    .max_height((max_height - 150.0).max(110.0))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 8.0).max(220.0));
+                        trade_animation(ui);
+                        ui.add_space(10.0);
+                        for (i, (name, text)) in STEPS.iter().enumerate() {
+                            step(ui, i + 1, name, text);
+                            ui.add_space(6.0);
+                        }
+                        ui.add_space(4.0);
+                        for note in NOTES {
+                            ui.horizontal_top(|ui| {
+                                let (dot, _) = ui.allocate_exact_size(vec2(24.0, 16.0), Sense::hover());
+                                ui.painter().circle_filled(dot.center(), 2.0, MUTED);
+                                ui.add(egui::Label::new(RichText::new(note).size(13.0).color(MUTED)).wrap());
+                            });
+                        }
+                    });
+                crate::pad_nav::record_active_scroll(
+                    ui.ctx(),
+                    ui.layer_id(),
+                    scroll.id,
+                    scroll.inner_rect,
+                    scroll.content_size,
+                );
+
+                ui.add_space(12.0);
+                ui.vertical_centered(|ui| {
+                    close |= parchment_button(ui, "Close", vec2(148.0, 34.0), false).clicked();
+                });
+            });
+        if let Some(window) = window {
+            ctx.move_to_top(window.response.layer_id);
+        }
+        if close {
+            self.streetpass_info_open = false;
+        }
+        ctx.request_repaint();
+    }
+}
+
+fn step(ui: &mut Ui, number: usize, name: &str, text: &str) {
+    ui.horizontal_top(|ui| {
+        let (badge, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+        ui.painter().circle_filled(badge.center(), 11.0, INK);
+        ui.painter().text(badge.center(), Align2::CENTER_CENTER, number, FontId::proportional(13.0), Color32::WHITE);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            ui.label(RichText::new(name).size(15.0).strong().color(INK));
+            ui.add(egui::Label::new(RichText::new(text).size(13.5).color(INK)).wrap());
+        });
+    });
+}
+
+/// A gem's place along one trip of the loop: where it leaves, where it lands, and when.
+struct Trip {
+    from: Pos2,
+    to: Pos2,
+    start: f32,
+    colors: [Color32; 3],
+    scale: f32,
+}
+
+const LOOP_SECS: f32 = 6.0;
+const TRIP_SECS: f32 = 1.5;
+
+/// You on the left, the shared pool in the middle, other players on the right. Your gem goes in,
+/// theirs go in, and a different one comes back to you.
+fn trade_animation(ui: &mut Ui) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 132.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    painter.rect_filled(rect, CornerRadius::same(8), PAPER_LINE);
+    painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.2, PAPER_SHADOW), StrokeKind::Inside);
+    let time = ui.input(|i| i.time);
+    let t = (time % f64::from(LOOP_SECS)) as f32;
+    let clock = (time % 3600.0) as f32;
+
+    let y = rect.center().y - 4.0;
+    let you = pos2(rect.left() + rect.width() * 0.14, y);
+    let pool = pos2(rect.center().x, y);
+    let others = [-32.0, 0.0, 32.0].map(|dy| pos2(rect.left() + rect.width() * 0.86, y + dy));
+
+    for ring in 0..2 {
+        let phase = (clock * 0.35 + ring as f32 * 0.5).fract();
+        painter.circle_stroke(pool, 30.0 + phase * 20.0, Stroke::new(1.5, GEM_GREEN[0].gamma_multiply(0.45 * (1.0 - phase))));
+    }
+    painter.circle_filled(pool, 31.0, PAPER);
+    painter.circle_stroke(pool, 31.0, Stroke::new(1.6, INK));
+    for (i, colors) in [GEM_GREEN, GEM_BLUE, GEM_YELLOW, GEM_RED, GEM_BLUE].into_iter().enumerate() {
+        let angle = clock * 0.5 + i as f32 * std::f32::consts::TAU / 5.0;
+        spinning_gem(&painter, pool + vec2(angle.cos(), angle.sin()) * 17.0, 0.85, clock + i as f32, colors, 1.0);
+    }
+    handheld(&painter, you, 1.25);
+    for at in others {
+        handheld(&painter, at, 0.72);
+    }
+
+    let trip = |from, to, start, colors, scale| Trip { from, to, start, colors, scale };
+    let arrival = 3.4;
+    for trip in [
+        trip(you, pool, 0.3, GEM_GREEN, 1.6),
+        trip(others[0], pool, 0.9, GEM_YELLOW, 1.1),
+        trip(others[2], pool, 1.5, GEM_RED, 1.1),
+        trip(pool, you, arrival - TRIP_SECS, GEM_BLUE, 1.6),
+        trip(pool, others[1], 2.9, GEM_GREEN, 1.1),
+    ] {
+        let p = (t - trip.start) / TRIP_SECS;
+        if !(0.0..=1.0).contains(&p) {
+            continue;
+        }
+        let eased = p * p * (3.0 - 2.0 * p);
+        let lift = (p * std::f32::consts::PI).sin().max(0.0);
+        let at = trip.from.lerp(trip.to, eased) - vec2(0.0, lift * 30.0);
+        // Grow out of one end and shrink into the other.
+        spinning_gem(&painter, at, trip.scale * (0.45 + 0.55 * lift.sqrt()), clock * 1.6, trip.colors, (lift * 4.0).min(1.0));
+    }
+
+    // Your new gem pops and stays above your console until the loop restarts.
+    if t >= arrival {
+        let since = t - arrival;
+        let fade = ((LOOP_SECS - t) * 2.5).min(1.0);
+        let pop = 1.0 + 0.5 * (-since * 6.0).exp();
+        let at = you - vec2(0.0, 36.0 + (clock * 2.5).sin() * 2.0);
+        let burst = (since / 0.6).min(1.0);
+        for ray in 0..8 {
+            let angle = ray as f32 * std::f32::consts::TAU / 8.0;
+            let dir = vec2(angle.cos(), angle.sin());
+            painter.line_segment(
+                [at + dir * (11.0 + 9.0 * burst), at + dir * (14.0 + 13.0 * burst)],
+                Stroke::new(1.8, GEM_BLUE[0].gamma_multiply(1.0 - burst)),
+            );
+        }
+        spinning_gem(&painter, at, 1.6 * pop, clock * 0.6, GEM_BLUE, fade);
+    }
+
+    for (x, label) in [(you.x, "You"), (pool.x, "Shared pool"), (others[0].x, "Other players")] {
+        painter.text(pos2(x, rect.bottom() - 6.0), Align2::CENTER_BOTTOM, label, FontId::proportional(12.0), INK);
+    }
+}
+
+fn spinning_gem(painter: &Painter, at: Pos2, scale: f32, turn: f32, colors: [Color32; 3], alpha: f32) {
+    let squash = 0.35 + 0.65 * (turn * 1.8).cos().abs();
+    paint_gem(painter, at, vec2(scale * squash, scale), colors, alpha);
+}
+
+/// A small open handheld console.
+fn handheld(painter: &Painter, at: Pos2, scale: f32) {
+    let line = Stroke::new(1.4, INK);
+    let size = vec2(34.0, 16.0) * scale;
+    for (dy, screen_w) in [(-size.y * 0.5 - 0.5, 0.66), (size.y * 0.5 + 0.5, 0.46)] {
+        let half = Rect::from_center_size(at + vec2(0.0, dy), size);
+        painter.rect_filled(half, CornerRadius::same(3), PAPER);
+        painter.rect_stroke(half, CornerRadius::same(3), line, StrokeKind::Inside);
+        let screen = Rect::from_center_size(half.center(), vec2(size.x * screen_w, size.y * 0.6));
+        painter.rect_filled(screen, CornerRadius::same(1), GEM_GREEN[2]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fits_the_window_and_closes() {
+        for size in [vec2(1280.0, 720.0), vec2(640.0, 360.0), vec2(360.0, 640.0)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let ctx = egui::Context::default();
+            let mut menus = Menus::default();
+            menus.streetpass_info_open = true;
+            // Walk through the whole animation.
+            for i in 0..14 {
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(f64::from(i) * 0.5), ..Default::default() };
+                ctx.run_ui(input, |ui| menus.streetpass_info_modal(ui.ctx())).drop_without_applying_deltas();
+            }
+            let rect = ctx.memory(|m| m.area_rect(egui::Id::new(WINDOW_ID))).expect("popup should render");
+            assert!(screen.contains_rect(rect), "{rect:?} overflowed {screen:?}");
+
+            // A click outside it closes it.
+            let outside = pos2(4.0, 4.0);
+            let press = |pressed| egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            for (i, events) in [vec![egui::Event::PointerMoved(outside)], vec![press(true)], vec![press(false)]].into_iter().enumerate() {
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(8.0 + i as f64 * 0.05), events, ..Default::default() };
+                ctx.run_ui(input, |ui| menus.streetpass_info_modal(ui.ctx())).drop_without_applying_deltas();
+            }
+            assert!(!menus.streetpass_info_open);
+        }
+    }
+}

@@ -17,7 +17,7 @@ export interface Env {
   ANALYTICS?: AnalyticsEngineDataset;
   MAX_ROOMS?: string;
   MAX_PLAYERS_PER_ROOM?: string;
-  STREETPASS_COOLDOWN_SEC?: string;
+  STREETPASS_GEM_WINDOW_SEC?: string;
 }
 
 export type MacAddress = [number, number, number, number, number, number];

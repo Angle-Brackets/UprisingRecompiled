@@ -10,7 +10,7 @@
 //! - Safe `00.SAV` staging-cap check (50 max) + `cecCecSystem` readiness-gated
 //!   injection into `cecd:u` Inbox + `InfoEvent` wakeup.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -35,11 +35,19 @@ const MAX_PENDING_GEMS: usize = 32;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const EXCHANGE_TIMEOUT_SECS: u64 = 12;
 const RESIGNAL_COOLDOWN_SECS: u64 = 15;
-const PEER_MAC_COOLDOWN: Duration = Duration::from_secs(30);
-const MAX_PEER_MAC_ENTRIES: usize = 64;
+/// At most this many gems per window, one for each chapter clear or Together match.
+/// The relay enforces the same limit on the gems it hands out.
+const GEM_LIMIT: usize = 2;
+const GEM_WINDOW_SECS: u64 = 15 * 60;
+/// How long a finished match waits for a room player's gem before asking the relay.
+const ROOM_GEM_WAIT: Duration = Duration::from_secs(5);
+const ROOM_GEM_MAX_AGE: Duration = Duration::from_secs(60);
+const MAX_ROOM_GEMS: usize = 8;
 const MAX_TOAST_QUEUE: usize = 16;
 /// How often an open menu may ask the relay for the global total again.
 const TOTAL_REFRESH: Duration = Duration::from_secs(600);
+/// The same, while the relay can't be reached.
+const TOTAL_RETRY: Duration = Duration::from_secs(30);
 
 /// The only release that hands out the thank-you gem. Later releases no longer grant it,
 /// but still deliver one that was granted here and not collected yet.
@@ -188,7 +196,7 @@ struct PersistedState {
     next_allowed_unix: u64,
     #[serde(default)]
     last_sync_unix: u64,
-    #[serde(default)]
+    #[serde(skip)]
     last_status: String,
     /// Set once the [`GIFT_RELEASE`] gem has been queued, so it is never granted twice.
     #[serde(default)]
@@ -197,9 +205,9 @@ struct PersistedState {
     /// Quitting before then loses it, so the next launch delivers it again.
     #[serde(default)]
     unsaved_gift: Option<PendingGem>,
-    /// All-time gems traded, as last reported by the relay.
+    /// When the last [`GEM_LIMIT`] gems were received, oldest first.
     #[serde(default)]
-    gems_traded: Option<u64>,
+    recent_gems_unix: VecDeque<u64>,
 }
 
 impl Default for PersistedState {
@@ -210,10 +218,10 @@ impl Default for PersistedState {
             pending_gems: VecDeque::new(),
             next_allowed_unix: 0,
             last_sync_unix: 0,
-            last_status: "Ready (opt-in)".to_owned(),
+            last_status: String::new(),
             release_gift_granted: false,
             unsaved_gift: None,
-            gems_traded: None,
+            recent_gems_unix: VecDeque::new(),
         }
     }
 }
@@ -227,11 +235,9 @@ pub struct StreetPassUiState {
     pub staging_count: usize,
     pub pending_count: usize,
     pub cooldown_secs: u64,
-    #[cfg_attr(not(any(debug_assertions, feature = "dev-tools")), allow(dead_code))]
-    pub syncing: bool,
     pub last_status: String,
     pub endpoint_drawer_open: bool,
-    /// All-time gems traded by everyone on the relay. `None` until it has reported a total.
+    /// All-time gems traded by everyone on the relay. `None` while the relay is unreachable.
     pub gems_traded: Option<u64>,
 }
 
@@ -309,15 +315,25 @@ enum ExchangeOutcome {
     Err(String),
 }
 
+struct RoomGem {
+    /// Tells players apart; `source` is the name to show if the gem has none.
+    sender: String,
+    source: String,
+    raw: Vec<u8>,
+    at: Instant,
+}
+
 pub struct StreetPassManager {
     user_dir: PathBuf,
     program_id: u64,
     state: PersistedState,
     result_slot: Arc<Mutex<Option<ExchangeOutcome>>>,
-    total_slot: Arc<Mutex<Option<u64>>>,
-    total_checked: Option<Instant>,
+    /// The finished total request; the inner `None` means it failed.
+    total_slot: Arc<Mutex<Option<Option<u64>>>>,
+    /// Not before this may the total be requested again.
+    total_next: Option<Instant>,
+    gems_traded: Option<u64>,
     syncing: bool,
-    save_load_synced: bool,
     full_toast_shown: bool,
     last_outbox_summary: String,
     last_staging_count: usize,
@@ -325,7 +341,8 @@ pub struct StreetPassManager {
     last_meta_refresh: u64,
     prev_together_sub: Option<u8>,
     together_match_synced: bool,
-    peer_last_recv: HashMap<[u8; 6], Instant>,
+    room_gems: VecDeque<RoomGem>,
+    match_gem_deadline: Option<Instant>,
 }
 
 impl StreetPassManager {
@@ -350,9 +367,9 @@ impl StreetPassManager {
             state,
             result_slot: Arc::new(Mutex::new(None)),
             total_slot: Arc::new(Mutex::new(None)),
-            total_checked: None,
+            total_next: None,
+            gems_traded: None,
             syncing: false,
-            save_load_synced: false,
             full_toast_shown: false,
             last_outbox_summary: "None".to_owned(),
             last_staging_count: 0,
@@ -360,7 +377,8 @@ impl StreetPassManager {
             last_meta_refresh: 0,
             prev_together_sub: None,
             together_match_synced: false,
-            peer_last_recv: HashMap::new(),
+            room_gems: VecDeque::new(),
+            match_gem_deadline: None,
         }
     }
 
@@ -384,11 +402,10 @@ impl StreetPassManager {
             outbox_summary: self.last_outbox_summary.clone(),
             staging_count: self.last_staging_count,
             pending_count: self.state.pending_gems.len(),
-            cooldown_secs: self.state.next_allowed_unix.saturating_sub(now),
-            syncing: self.syncing,
+            cooldown_secs: self.state.next_allowed_unix.saturating_sub(now).max(self.gem_wait_secs(now)),
             last_status: self.state.last_status.clone(),
             endpoint_drawer_open: drawer_open,
-            gems_traded: self.state.gems_traded,
+            gems_traded: self.gems_traded,
         }
     }
 
@@ -414,48 +431,64 @@ impl StreetPassManager {
         false
     }
 
-    /// Marks the one-shot per-session save-load trigger ready/consumed.
-    pub fn take_save_load_trigger(&mut self) -> bool {
-        if self.save_load_synced {
-            false
-        } else {
-            self.save_load_synced = true;
-            true
+    /// Seconds until another gem may be received: [`GEM_LIMIT`] per [`GEM_WINDOW_SECS`], from
+    /// the relay and room players together.
+    fn gem_wait_secs(&self, now: u64) -> u64 {
+        match self.state.recent_gems_unix.front() {
+            // A time in the future means the system clock was changed; don't wait on it.
+            Some(&at) if self.state.recent_gems_unix.len() >= GEM_LIMIT && at <= now => {
+                (at + GEM_WINDOW_SECS).saturating_sub(now)
+            }
+            _ => 0,
         }
     }
 
-    /// Validates and enqueues a gem received from a Together room peer (WS or P2P/LAN).
-    /// Returns a structured toast entry when a new valid gem was accepted.
-    pub fn enqueue_peer_gem(&mut self, raw: &[u8], source: &str) -> Option<StreetPassToastEntry> {
-        let entry = self.enqueue_peer_gem_deferred(raw, source);
-        if entry.is_some() {
-            save_state(&self.user_dir, &self.state);
+    fn note_gem_received(&mut self, now: u64) {
+        self.state.recent_gems_unix.push_back(now);
+        while self.state.recent_gems_unix.len() > GEM_LIMIT {
+            self.state.recent_gems_unix.pop_front();
         }
-        entry
     }
 
-    /// Enqueues a P2P/LAN peer gem with per-sender-MAC 30s cooldown protection.
-    pub fn enqueue_peer_gem_from_mac(
+    /// Holds the newest gem each room player sent, for [`Self::poll_match_gem`] to choose from.
+    pub fn stash_room_gem(&mut self, sender: String, source: String, raw: Vec<u8>) {
+        self.room_gems.retain(|g| g.sender != sender);
+        if self.room_gems.len() >= MAX_ROOM_GEMS {
+            self.room_gems.pop_front();
+        }
+        self.room_gems.push_back(RoomGem { sender, source, raw, at: Instant::now() });
+    }
+
+    /// A Together match ended: one gem is due, unless the limit has been reached.
+    pub fn begin_match_gem(&mut self, in_room: bool) {
+        if self.gem_wait_secs(now_unix()) == 0 {
+            let wait = if in_room { ROOM_GEM_WAIT } else { Duration::ZERO };
+            self.match_gem_deadline = Some(Instant::now() + wait);
+        }
+    }
+
+    /// Settles the gem due for the last match: one from a player in the room if they have a new
+    /// one, otherwise one from the relay. Called every frame and never waits.
+    pub fn poll_match_gem(
         &mut self,
-        mac: [u8; 6],
-        raw: &[u8],
-        source: &str,
+        endpoint_override: &str,
+        default_lobby_url: &str,
     ) -> Option<StreetPassToastEntry> {
-        let now = Instant::now();
-        if let Some(prev) = self.peer_last_recv.get(&mac) {
-            if now.duration_since(*prev) < PEER_MAC_COOLDOWN {
-                return None;
+        let deadline = self.match_gem_deadline?;
+        // Players reach the results a few seconds apart, so some gems arrive before ours is due.
+        self.room_gems.retain(|g| g.at.elapsed() < ROOM_GEM_MAX_AGE);
+        while let Some(gem) = self.room_gems.pop_front() {
+            if let Some(entry) = self.enqueue_peer_gem(&gem.raw, &gem.source) {
+                self.match_gem_deadline = None;
+                self.room_gems.clear();
+                return Some(entry);
             }
         }
-        let entry = self.enqueue_peer_gem_deferred(raw, source)?;
-        if self.peer_last_recv.len() >= MAX_PEER_MAC_ENTRIES {
-            self.peer_last_recv.retain(|_, ts| now.duration_since(*ts) < PEER_MAC_COOLDOWN);
-            if self.peer_last_recv.len() >= MAX_PEER_MAC_ENTRIES {
-                self.peer_last_recv.clear();
-            }
+        if Instant::now() >= deadline {
+            self.match_gem_deadline = None;
+            self.trigger_exchange(endpoint_override, default_lobby_url);
         }
-        self.peer_last_recv.insert(mac, now);
-        Some(entry)
+        None
     }
 
     /// Queues the built-in thank-you gem once per install, only on [`GIFT_RELEASE`].
@@ -513,12 +546,13 @@ impl StreetPassManager {
         true
     }
 
-    /// Flushes persisted state once after batching multiple peer gems in a frame.
-    pub fn flush_state(&self) {
+    #[cfg(test)]
+    fn flush_state(&self) {
         save_state(&self.user_dir, &self.state);
     }
 
-    fn enqueue_peer_gem_deferred(&mut self, raw: &[u8], source: &str) -> Option<StreetPassToastEntry> {
+    /// Validates and enqueues a gem from a Together room player (WS or P2P/LAN).
+    fn enqueue_peer_gem(&mut self, raw: &[u8], source: &str) -> Option<StreetPassToastEntry> {
         let checked = match validate_and_canonicalize_cec_gem(raw) {
             Ok(v) => v,
             Err(reason) => {
@@ -554,6 +588,8 @@ impl StreetPassManager {
         }
         let body_desc = format!("{weapon_name} ({weapon_value} Val) from {from_label}");
         self.state.last_status = format!("Received {body_desc}");
+        self.note_gem_received(now_unix());
+        save_state(&self.user_dir, &self.state);
         Some(StreetPassToastEntry {
             weapon_name,
             weapon_value,
@@ -571,59 +607,45 @@ impl StreetPassManager {
     ) -> Option<u64> {
         let fetched = self.total_slot.lock().ok().and_then(|mut slot| slot.take());
         if let Some(total) = fetched {
-            self.state.gems_traded = Some(total);
-            save_state(&self.user_dir, &self.state);
+            self.gems_traded = total;
+            self.total_next = Some(Instant::now() + if total.is_some() { TOTAL_REFRESH } else { TOTAL_RETRY });
         }
-        if self.total_checked.is_none_or(|at| at.elapsed() >= TOTAL_REFRESH) {
-            self.total_checked = Some(Instant::now());
+        if self.total_next.is_none_or(|at| Instant::now() >= at) {
+            self.total_next = Some(Instant::now() + TOTAL_RETRY);
             if let Ok(base_url) = relay_base_url(endpoint_override, default_lobby_url) {
                 let url = format!("{base_url}/v1/streetpass/stats");
                 let slot = self.total_slot.clone();
                 crate::p2p::spawn_p2p(async move {
-                    // The last known total stays on screen if this fails.
                     let total = fetch_gems_traded(&url).await;
                     if let Ok(mut guard) = slot.lock() {
-                        *guard = total;
+                        *guard = Some(total);
                     }
                 });
             }
         }
-        self.state.gems_traded
+        self.gems_traded
     }
 
-    /// Starts an asynchronous HTTP exchange against the configured Cloudflare Worker URL.
+    /// Starts a background exchange with the relay, unless one is running or the gem limit has
+    /// been reached. The caller checks that the relay is enabled.
     pub fn trigger_exchange(
         &mut self,
-        enabled: bool,
         endpoint_override: &str,
         default_lobby_url: &str,
-        manual: bool,
-    ) -> Option<String> {
-        if !enabled {
-            if manual {
-                self.state.last_status = "Enable StreetPass Relay first.".to_owned();
-                return Some(format!("{STREETPASS_TOAST_PREFIX}Enable relay in Settings first."));
-            }
-            return None;
-        }
+    ) {
         if self.syncing {
-            return None;
+            return;
         }
         let now = now_unix();
-        if !manual && now < self.state.next_allowed_unix {
-            return None;
-        }
-        if manual && now < self.state.next_allowed_unix {
-            let rem = self.state.next_allowed_unix - now;
-            self.state.last_status = format!("Cooling down ({rem}s remaining).");
-            return None;
+        if self.gem_wait_secs(now) > 0 || now < self.state.next_allowed_unix {
+            return;
         }
 
         let base_url = match relay_base_url(endpoint_override, default_lobby_url) {
             Ok(u) => u,
             Err(e) => {
-                self.state.last_status = format!("Invalid endpoint: {e}");
-                return manual.then(|| format!("{STREETPASS_TOAST_PREFIX}Invalid endpoint URL."));
+                log::warn!("streetpass: invalid relay URL: {e}");
+                return;
             }
         };
 
@@ -646,12 +668,10 @@ impl StreetPassManager {
                 0
             } else {
                 self.state.last_status = "Gem box full (50/50). Unbox gems to receive more.".to_owned();
-                return manual.then(|| {
-                    format!("{STREETPASS_TOAST_PREFIX}Gem box full (50/50). Unbox gems first.")
-                });
+                return;
             }
         } else {
-            2
+            1
         };
 
         let req = ExchangeRequest {
@@ -664,14 +684,13 @@ impl StreetPassManager {
         let body = match serde_json::to_string(&req) {
             Ok(s) => s,
             Err(e) => {
-                self.state.last_status = format!("Encode error: {e}");
-                return None;
+                log::warn!("streetpass: could not encode exchange: {e}");
+                return;
             }
         };
         let url = format!("{base_url}/v1/streetpass/exchange");
         let slot = self.result_slot.clone();
         self.syncing = true;
-        self.state.last_status = "Checking StreetPass relay...".to_owned();
 
         crate::p2p::spawn_p2p(async move {
             let outcome = run_exchange_http(&url, body).await;
@@ -679,7 +698,6 @@ impl StreetPassManager {
                 *guard = Some(outcome);
             }
         });
-        None
     }
 
     /// Polls finished HTTP exchanges, refreshes metadata, reconciles `00.SAV` staging,
@@ -710,8 +728,8 @@ impl StreetPassManager {
                     gems_traded,
                     next_allowed_sec,
                 } => {
-                    self.state.gems_traded = gems_traded;
-                    self.total_checked = Some(Instant::now());
+                    self.gems_traded = gems_traded;
+                    self.total_next = Some(Instant::now() + TOTAL_REFRESH);
                     self.state.next_allowed_unix = now.saturating_add(next_allowed_sec);
                     let mut added = 0usize;
                     for (hash, canonical_cec, weapon_name, weapon_value, sender_name) in gems {
@@ -743,6 +761,7 @@ impl StreetPassManager {
                         added += 1;
                     }
                     if added > 0 {
+                        self.note_gem_received(now);
                         self.state.last_status = format!("Received {added} gem(s) (pool: {pool_size}).");
                     } else {
                         self.state.last_status = format!("No new gems (pool: {pool_size}).");
@@ -750,13 +769,17 @@ impl StreetPassManager {
                 }
                 ExchangeOutcome::Cooldown { retry_after_sec } => {
                     self.state.next_allowed_unix = now.saturating_add(retry_after_sec);
-                    self.state.last_status = format!("Cooling down ({retry_after_sec}s remaining).");
+                    self.state.last_status.clear();
                 }
                 ExchangeOutcome::Err(err) => {
-                    // Brief backoff when offline, never shortening an existing longer cooldown.
+                    // Being offline is not worth telling the player about: log it, show nothing,
+                    // and back off briefly without shortening an existing longer cooldown.
+                    log::info!("streetpass: exchange failed: {err}");
+                    self.state.last_status.clear();
+                    self.gems_traded = None;
+                    self.total_next = None;
                     self.state.next_allowed_unix =
                         self.state.next_allowed_unix.max(now.saturating_add(30));
-                    self.state.last_status = format!("Offline / {err}");
                 }
             }
             save_state(&self.user_dir, &self.state);
@@ -1081,7 +1104,7 @@ async fn run_exchange_http(url: &str, json_body: String) -> ExchangeOutcome {
         gems: validated,
         pool_size: parsed.pool_size,
         gems_traded: parsed.gems_traded,
-        next_allowed_sec: parsed.next_allowed_sec.clamp(1, 86_400),
+        next_allowed_sec: parsed.next_allowed_sec.min(86_400),
     }
 }
 
@@ -1263,18 +1286,14 @@ mod tests {
     }
 
     #[test]
-    fn peer_mac_cooldown_and_queue_overflow_and_corrupt_head_eviction() {
+    fn full_queue_keeps_undelivered_gems() {
         let dir = std::env::temp_dir().join(format!("unx_sp_hard_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
-        let mac = [1, 2, 3, 4, 5, 6];
-        let g1 = build_synthetic_cec_gem("Alice", 0, &[6, 20], &[4, 86, 130], 75.0);
-        let g2 = build_synthetic_cec_gem("Bob", 12, &[5, 19], &[2, 84], 50.0);
-        assert!(mgr.enqueue_peer_gem_from_mac(mac, &g1, "Alice").is_some());
-        // Second distinct gem from same MAC within 30s is dropped.
-        assert!(mgr.enqueue_peer_gem_from_mac(mac, &g2, "Alice").is_none());
-        // Different MAC succeeds.
-        assert!(mgr.enqueue_peer_gem_from_mac([9, 8, 7, 6, 5, 4], &g2, "Bob").is_some());
+        for (name, weapon) in [("Alice", 0), ("Bob", 12)] {
+            let gem = build_synthetic_cec_gem(name, weapon, &[6, 20], &[4, 86, 130], 75.0);
+            assert!(mgr.enqueue_peer_gem(&gem, name).is_some());
+        }
         // Sender token is valid 64 lowercase hex.
         assert!(is_hex_64(&mgr.state.sender_token));
         // Pending queue refuses to silently evict undelivered gems when full.
@@ -1292,6 +1311,95 @@ mod tests {
             }
         }
         assert_eq!(mgr.state.pending_gems.len(), MAX_PENDING_GEMS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_gems_per_fifteen_minutes() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_limit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+        let t = 1_000_000;
+        mgr.note_gem_received(t);
+        assert_eq!(mgr.gem_wait_secs(t), 0);
+        mgr.note_gem_received(t + 300);
+        assert_eq!(mgr.gem_wait_secs(t + 300), 600);
+        assert_eq!(mgr.gem_wait_secs(t + 900), 0);
+        // Rolling: the third gem now waits on the second, not on the first.
+        mgr.note_gem_received(t + 900);
+        assert_eq!(mgr.gem_wait_secs(t + 900), 300);
+        // A clock set back must not lock the player out.
+        assert_eq!(mgr.gem_wait_secs(t - 5_000), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_match_gives_one_gem_from_the_room() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_match_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+        let stash_all = |mgr: &mut StreetPassManager| {
+            for (name, weapon) in [("Ana", 0), ("Ben", 12), ("Cat", 24)] {
+                let gem = build_synthetic_cec_gem(name, weapon, &[6, 20], &[4, 86, 130], 75.0);
+                mgr.stash_room_gem(name.to_owned(), name.to_owned(), gem);
+            }
+        };
+        let poll = |mgr: &mut StreetPassManager| mgr.poll_match_gem("http://127.0.0.1:9", "").map(|e| e.sender_name);
+
+        // Gems alone give nothing; a finished match gives exactly one of them.
+        stash_all(&mut mgr);
+        assert_eq!(poll(&mut mgr), None);
+        mgr.begin_match_gem(true);
+        assert_eq!(poll(&mut mgr).as_deref(), Some("Ana"));
+        assert_eq!(poll(&mut mgr), None);
+
+        // The next match skips the gem already received, and then the limit is reached.
+        stash_all(&mut mgr);
+        mgr.begin_match_gem(true);
+        assert_eq!(poll(&mut mgr).as_deref(), Some("Ben"));
+        stash_all(&mut mgr);
+        mgr.begin_match_gem(true);
+        assert_eq!(poll(&mut mgr), None);
+        assert_eq!(mgr.state.pending_gems.len(), 2);
+        assert!(!mgr.syncing);
+
+        // With nothing new in the room, the relay is asked once the short wait is over.
+        mgr.state.recent_gems_unix.clear();
+        mgr.room_gems.clear();
+        mgr.begin_match_gem(true);
+        assert_eq!(poll(&mut mgr), None);
+        assert!(!mgr.syncing);
+        mgr.match_gem_deadline = Some(Instant::now());
+        assert_eq!(poll(&mut mgr), None);
+        assert!(mgr.syncing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A relay that accepts the connection and then says nothing is the slowest way to fail.
+    #[test]
+    fn unresponsive_relay_never_blocks_and_hides_the_total() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_dead_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+        mgr.gems_traded = Some(5);
+
+        let started = Instant::now();
+        mgr.trigger_exchange(&url, "");
+        assert!(mgr.syncing);
+        for _ in 0..100 {
+            mgr.refresh_gems_traded(&url, "");
+        }
+        assert!(started.elapsed() < Duration::from_millis(500), "blocked for {:?}", started.elapsed());
+
+        // Closing the relay fails the request; the total then disappears.
+        drop(listener);
+        while mgr.gems_traded.is_some() && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(20));
+            mgr.refresh_gems_traded(&url, "");
+        }
+        assert_eq!(mgr.gems_traded, None);
         let _ = fs::remove_dir_all(&dir);
     }
 
