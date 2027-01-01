@@ -123,6 +123,8 @@ struct Trip {
     start: f32,
     colors: [Color32; 2],
     scale: f32,
+    /// How high the trip arcs; negative dips below.
+    arc: f32,
 }
 
 const LOOP_SECS: f32 = 6.0;
@@ -142,7 +144,8 @@ fn trade_animation(ui: &mut Ui) {
     let y = rect.center().y - 4.0;
     let you = pos2(rect.left() + rect.width() * 0.14, y);
     let pool = pos2(rect.center().x, y);
-    let others = [-32.0, 0.0, 32.0].map(|dy| pos2(rect.left() + rect.width() * 0.86, y + dy));
+    let others_x = rect.left() + rect.width() * 0.84;
+    let (mac, phone, linux) = (pos2(others_x + 15.0, y - 27.0), pos2(others_x - 24.0, y), pos2(others_x + 15.0, y + 25.0));
 
     for ring in 0..2 {
         let phase = (clock * 0.35 + ring as f32 * 0.5).fract();
@@ -154,17 +157,18 @@ fn trade_animation(ui: &mut Ui) {
         let angle = clock * 0.5 + i as f32 * std::f32::consts::TAU / 5.0;
         spinning_gem(&painter, pool + vec2(angle.cos(), angle.sin()) * 17.0, 0.85, clock + i as f32, colors, 1.0);
     }
-    handheld(&painter, you, 1.25);
-    for at in others {
-        handheld(&painter, at, 0.72);
-    }
+    draw_pc(&painter, you);
+    draw_mac(&painter, mac);
+    draw_phone(&painter, phone);
+    draw_linux(&painter, linux);
 
-    let trip = |from, to, start, colors, scale| Trip { from, to, start, colors, scale };
+    let trip = |from, to, start, colors, scale, arc| Trip { from, to, start, colors, scale, arc };
     for trip in [
-        trip(you, pool, 0.3, GEM_GREEN, 1.6),
-        trip(others[0], pool, 0.9, GEM_YELLOW, 1.1),
-        trip(others[2], pool, 1.5, GEM_RED, 1.1),
-        trip(pool, others[1], 2.9, GEM_GREEN, 1.1),
+        trip(you, pool, 0.3, GEM_GREEN, 1.6, 30.0),
+        trip(mac, pool, 0.9, GEM_YELLOW, 1.1, 30.0),
+        // Under the phone, not across it.
+        trip(linux, pool, 1.5, GEM_RED, 1.1, -20.0),
+        trip(pool, phone, 2.9, GEM_GREEN, 1.1, 30.0),
     ] {
         let p = (t - trip.start) / TRIP_SECS;
         if !(0.0..=1.0).contains(&p) {
@@ -172,7 +176,7 @@ fn trade_animation(ui: &mut Ui) {
         }
         let eased = p * p * (3.0 - 2.0 * p);
         let lift = (p * std::f32::consts::PI).sin().max(0.0);
-        let at = trip.from.lerp(trip.to, eased) - vec2(0.0, lift * 30.0);
+        let at = trip.from.lerp(trip.to, eased) - vec2(0.0, lift * trip.arc);
         // Grow out of one end and shrink into the other.
         spinning_gem(&painter, at, trip.scale * (0.45 + 0.55 * lift.sqrt()), clock * 1.6, trip.colors, (lift * 4.0).min(1.0));
     }
@@ -204,7 +208,7 @@ fn trade_animation(ui: &mut Ui) {
         spinning_gem(&painter, at, 1.6 * grow * bounce, clock, GEM_BLUE, fade);
     }
 
-    for (x, label) in [(you.x, "You"), (pool.x, "Shared pool"), (others[0].x, "Other players")] {
+    for (x, label) in [(you.x, "You"), (pool.x, "Shared pool"), (others_x, "Other players")] {
         painter.text(pos2(x, rect.bottom() - 6.0), Align2::CENTER_BOTTOM, label, FontId::proportional(12.0), INK);
     }
 }
@@ -214,17 +218,106 @@ fn spinning_gem(painter: &Painter, at: Pos2, scale: f32, turn: f32, colors: [Col
     paint_gem(painter, at, vec2(scale * squash, scale), colors, alpha);
 }
 
-/// A small open handheld console.
-fn handheld(painter: &Painter, at: Pos2, scale: f32) {
-    let line = Stroke::new(1.4, INK);
-    let size = vec2(34.0, 16.0) * scale;
-    for (dy, screen_w) in [(-size.y * 0.5 - 0.5, 0.66), (size.y * 0.5 + 0.5, 0.46)] {
-        let half = Rect::from_center_size(at + vec2(0.0, dy), size);
-        painter.rect_filled(half, CornerRadius::same(3), PAPER);
-        painter.rect_stroke(half, CornerRadius::same(3), line, StrokeKind::Inside);
-        let screen = Rect::from_center_size(half.center(), vec2(size.x * screen_w, size.y * 0.6));
-        painter.rect_filled(screen, CornerRadius::same(1), Color32::from_rgb(0x98, 0xF0, 0xB4));
+const LINE: Stroke = Stroke { width: 1.3, color: INK };
+const SCREEN: Color32 = Color32::from_rgb(0x8F, 0xD3, 0xF5);
+const DARK: Color32 = Color32::from_rgb(0x3A, 0x36, 0x3C);
+const SILVER: Color32 = Color32::from_rgb(0xD5, 0xD7, 0xDB);
+
+fn block(painter: &Painter, rect: Rect, round: u8, fill: Color32) {
+    painter.rect(rect, CornerRadius::same(round), fill, LINE, StrokeKind::Inside);
+}
+
+/// A monitor on its stand, `size` being the monitor alone. Returns the screen inside the bezel.
+fn monitor(painter: &Painter, at: Pos2, size: egui::Vec2, screen: Color32) -> Rect {
+    let body = Rect::from_center_size(at, size);
+    let foot = body.center_bottom() + vec2(0.0, 5.0);
+    painter.rect_filled(Rect::from_center_size(foot - vec2(0.0, 3.0), vec2(5.0, 7.0)), CornerRadius::ZERO, INK);
+    painter.rect_filled(Rect::from_center_size(foot, vec2(size.x * 0.48, 2.6)), CornerRadius::same(1), INK);
+    block(painter, body, 3, DARK);
+    let inside = body.shrink(3.0);
+    painter.rect_filled(inside, CornerRadius::same(1), screen);
+    inside
+}
+
+/// A desktop: monitor and tower.
+fn draw_pc(painter: &Painter, at: Pos2) {
+    let screen = monitor(painter, at + vec2(-8.0, -3.0), vec2(38.0, 27.0), SCREEN);
+    let glare = vec![
+        screen.left_top() + vec2(4.0, 0.0),
+        screen.left_top() + vec2(13.0, 0.0),
+        screen.left_bottom() + vec2(5.0, 0.0),
+        screen.left_bottom(),
+        screen.left_top() + vec2(0.0, 9.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(glare, Color32::from_white_alpha(110), Stroke::NONE));
+    let tower = Rect::from_center_size(at + vec2(20.0, 0.0), vec2(14.0, 34.0));
+    block(painter, tower, 2, DARK);
+    for dy in [5.0, 8.5] {
+        let slot = Rect::from_center_size(tower.center_top() + vec2(0.0, dy), vec2(7.0, 1.5));
+        painter.rect_filled(slot, CornerRadius::ZERO, SILVER);
     }
+    painter.circle_filled(tower.center_bottom() - vec2(0.0, 7.0), 2.0, GEM_GREEN[1]);
+}
+
+/// A phone, held upright.
+fn draw_phone(painter: &Painter, at: Pos2) {
+    let body = Rect::from_center_size(at, vec2(18.0, 33.0));
+    block(painter, body, 4, DARK);
+    let screen = body.shrink(2.6);
+    painter.rect_filled(screen, CornerRadius::same(2), SCREEN);
+    painter.circle_filled(screen.center_top() + vec2(0.0, 2.6), 1.3, INK);
+    let bar = Rect::from_center_size(screen.center_bottom() - vec2(0.0, 2.4), vec2(6.0, 1.3));
+    painter.rect_filled(bar, CornerRadius::same(1), INK);
+}
+
+/// A silver laptop with a notch and a window with three round buttons.
+fn draw_mac(painter: &Painter, at: Pos2) {
+    let lid = Rect::from_center_size(at - vec2(0.0, 2.0), vec2(36.0, 25.0));
+    block(painter, lid, 3, SILVER);
+    let screen = lid.shrink(2.6);
+    painter.rect_filled(screen, CornerRadius::same(1), Color32::from_rgb(0xB9, 0x9C, 0xEB));
+    let notch = Rect::from_center_size(screen.center_top() + vec2(0.0, 1.0), vec2(8.0, 2.4));
+    painter.rect_filled(notch, CornerRadius::same(1), INK);
+    let window = Rect::from_min_max(screen.min + vec2(4.0, 5.0), screen.max - vec2(4.0, 2.5));
+    painter.rect_filled(window, CornerRadius::same(2), Color32::WHITE);
+    for (i, color) in [(0xFF, 0x5F, 0x57), (0xFE, 0xBC, 0x2E), (0x28, 0xC8, 0x40)].into_iter().enumerate() {
+        let (r, g, b) = color;
+        painter.circle_filled(window.min + vec2(4.0 + i as f32 * 4.2, 3.6), 1.6, Color32::from_rgb(r, g, b));
+    }
+    let base = Rect::from_center_size(lid.center_bottom() + vec2(0.0, 1.4), vec2(44.0, 4.0));
+    block(painter, base, 2, SILVER);
+}
+
+/// A monitor showing a terminal, with a penguin in front of it.
+fn draw_linux(painter: &Painter, at: Pos2) {
+    let screen = monitor(painter, at - vec2(4.0, 4.0), vec2(36.0, 25.0), Color32::from_rgb(0x1E, 0x1B, 0x22));
+    painter.text(
+        screen.left_top() + vec2(2.5, 1.0),
+        Align2::LEFT_TOP,
+        ">_",
+        FontId::monospace(9.5),
+        Color32::from_rgb(0x7C, 0xE8, 0x9A),
+    );
+
+    let p = at + vec2(13.0, 2.0);
+    let oval = |dx: f32, dy: f32, w: f32, h: f32, color: Color32| {
+        painter.add(egui::Shape::ellipse_filled(p + vec2(dx, dy), vec2(w, h), color));
+    };
+    let orange = Color32::from_rgb(0xF5, 0xA6, 0x23);
+    // A paper outline keeps the black body clear of the monitor.
+    oval(0.0, 2.5, 8.8, 10.3, PAPER_LINE);
+    oval(0.0, -5.5, 6.6, 6.8, PAPER_LINE);
+    oval(-3.6, 11.0, 3.8, 1.9, orange);
+    oval(3.6, 11.0, 3.8, 1.9, orange);
+    oval(0.0, 2.5, 7.5, 9.0, INK);
+    oval(0.0, -5.5, 5.3, 5.5, INK);
+    oval(0.0, 4.0, 4.9, 6.7, Color32::WHITE);
+    for dx in [-2.0, 2.0] {
+        oval(dx, -6.4, 1.7, 2.1, Color32::WHITE);
+        oval(dx * 0.75, -6.0, 0.8, 1.0, INK);
+    }
+    let beak = vec![p + vec2(-2.7, -3.7), p + vec2(2.7, -3.7), p + vec2(0.0, -0.9)];
+    painter.add(egui::Shape::convex_polygon(beak, orange, Stroke::NONE));
 }
 
 #[cfg(test)]
