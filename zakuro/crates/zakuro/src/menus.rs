@@ -748,12 +748,13 @@ pub(crate) fn streetpass_status_pill(ui: &mut egui::Ui, enabled: bool) {
 }
 
 /// Draws a full-width parchment Pause button advertising StreetPass Relay with a faceted
-/// crystal gem icon and a right-aligned `"Enabled"` / `"Disabled"` status pill.
+/// crystal gem icon, an optional second line and a right-aligned `"Enabled"` / `"Disabled"` status pill.
 #[cfg(not(target_os = "horizon"))]
 fn parchment_streetpass_status_button(
     ui: &mut egui::Ui,
     size: Vec2,
     enabled: bool,
+    subtitle: Option<String>,
     alpha: f32,
 ) -> egui::Response {
     let a = alpha.clamp(0.0, 1.0);
@@ -830,11 +831,16 @@ fn parchment_streetpass_status_button(
             INK.gamma_multiply(a),
         );
         let label_x = btn_rect.left() + ICON_INSET + 15.0 + ICON_GAP;
-        painter.galley(
-            egui::pos2(label_x, btn_rect.center().y - label_galley.size().y * 0.5),
-            label_galley,
-            INK.gamma_multiply(a),
-        );
+        let subtitle_galley = subtitle.map(|text| {
+            painter.layout_no_wrap(text, egui::FontId::proportional(12.0), INK.gamma_multiply(a))
+        });
+        let text_h = label_galley.size().y + subtitle_galley.as_ref().map_or(0.0, |g| g.size().y);
+        let label_pos = egui::pos2(label_x, btn_rect.center().y - text_h * 0.5);
+        let subtitle_pos = label_pos + Vec2::new(0.0, label_galley.size().y);
+        painter.galley(label_pos, label_galley, INK.gamma_multiply(a));
+        if let Some(galley) = subtitle_galley {
+            painter.galley(subtitle_pos, galley, INK.gamma_multiply(a));
+        }
 
         let pill_text = if enabled { "Enabled" } else { "Disabled" };
         let pill_galley = painter.layout_no_wrap(pill_text.to_owned(), egui::FontId::proportional(11.0), INK);
@@ -1892,10 +1898,12 @@ impl Menus {
                                 } else {
                                     "StreetPass Relay is off — enable it in Settings → System to exchange Weapon Gems with other players."
                                 };
+                                let sp_total = self.streetpass.gems_traded_text();
                                 let sp_resp = parchment_streetpass_status_button(
                                     ui,
-                                    Vec2::new(content_w, 30.0),
+                                    Vec2::new(content_w, if sp_total.is_some() { 42.0 } else { 30.0 }),
                                     sp_enabled,
+                                    sp_total,
                                     pause_vis,
                                 )
                                 .on_hover_text(sp_tip);

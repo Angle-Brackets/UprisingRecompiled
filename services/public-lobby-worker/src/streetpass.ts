@@ -4,6 +4,7 @@ import {
   sha256Bytes,
   validateAndCanonicalizeGem,
 } from "./streetpass_validate.js";
+import { emitStreetPassExchangeMetric } from "./telemetry.js";
 import type { Env } from "./types.js";
 
 const MAX_POOL_ROWS = 5_000;
@@ -17,6 +18,14 @@ const MAX_EXCLUDE_HASHES = 64;
 const MAX_WANT = 3;
 const MAX_OUTBOX_B64_CHARS = 6_000;
 const HEX_64_REGEX = /^[0-9a-f]{64}$/;
+/** Gems seeded by hand to test the live pool. Handing one out is not a trade between players. */
+const SEEDED_GEM_HASHES: ReadonlySet<string> = new Set([
+  "feccdb5e2a782165623687eedd6ed8deb79409f7de08ea6f402feab22d01451d", // Palutena
+  "ac8c18fcd20158140126683d2bb04db46a72a19c4b0b0ed423b576f8d9674f25", // Viridi
+]);
+
+/** All-time totals kept in `meta`. Plain counts, never tied to a player. */
+type TotalKey = "total_exchanges" | "total_gems_uploaded" | "total_gems_traded";
 
 interface GemKeyRow extends Record<string, SqlStorageValue> {
   sender_token: string;
@@ -157,6 +166,24 @@ export class StreetPassDO implements DurableObject {
     );
   }
 
+  private readTotal(key: TotalKey): number {
+    const rows = this.ctx.storage.sql
+      .exec<{ value: string }>("SELECT value FROM meta WHERE key = ?", key)
+      .toArray();
+    return rows.length > 0 ? Number(rows[0]!.value) : 0;
+  }
+
+  private addToTotal(key: TotalKey, amount: number): void {
+    if (amount <= 0) {
+      return;
+    }
+    this.ctx.storage.sql.exec(
+      "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      key,
+      String(this.readTotal(key) + amount),
+    );
+  }
+
   private countPool(): number {
     const row = this.ctx.storage.sql
       .exec<{ cnt: number }>("SELECT COUNT(*) AS cnt FROM gem_pool")
@@ -201,7 +228,15 @@ export class StreetPassDO implements DurableObject {
 
     if (request.method === "GET" && url.pathname === "/stats") {
       // Strictly read-only: pruning runs on the 6h alarm and on POST /exchange.
-      return jsonResp({ ok: true, pool_size: this.countPool() });
+      return jsonResp({
+        ok: true,
+        pool_size: this.countPool(),
+        gems_traded: this.readTotal("total_gems_traded"),
+        gems_uploaded: this.readTotal("total_gems_uploaded"),
+        exchanges: this.readTotal("total_exchanges"),
+        // One row per install seen in the last 30 days (GEM_TTL_MS).
+        active_installs_30d: this.countTable("sender_rate"),
+      });
     }
 
     if (request.method !== "POST" || url.pathname !== "/exchange") {
@@ -322,6 +357,7 @@ export class StreetPassDO implements DurableObject {
     this.pruneExpired(now);
 
     let ownGemHash: string | null = null;
+    let uploadedNewGem = false;
     if (hasOutbox) {
       const decoded = base64DecodeStrict(body.outbox_b64 as string);
       if (decoded === null) {
@@ -387,6 +423,7 @@ export class StreetPassDO implements DurableObject {
           checked.gem.senderName,
           now,
         );
+        uploadedNewGem = true;
       }
     }
 
@@ -481,11 +518,24 @@ export class StreetPassDO implements DurableObject {
       }
     }
 
+    const tradedNow = picked.filter((g) => !SEEDED_GEM_HASHES.has(g.gem_hash)).length;
+    this.addToTotal("total_exchanges", 1);
+    this.addToTotal("total_gems_uploaded", uploadedNewGem ? 1 : 0);
+    this.addToTotal("total_gems_traded", tradedNow);
+
     await this.ensureAlarm(now);
+
+    const poolSize = this.countPool();
+    emitStreetPassExchangeMetric(this.env.ANALYTICS, {
+      gemsTraded: tradedNow,
+      uploadedNewGem,
+      poolSize,
+    });
 
     return jsonResp({
       gems: picked,
-      pool_size: this.countPool(),
+      pool_size: poolSize,
+      gems_traded: this.readTotal("total_gems_traded"),
       next_allowed_sec: cooldownSec,
     });
   }

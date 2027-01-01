@@ -38,6 +38,8 @@ const RESIGNAL_COOLDOWN_SECS: u64 = 15;
 const PEER_MAC_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_PEER_MAC_ENTRIES: usize = 64;
 const MAX_TOAST_QUEUE: usize = 16;
+/// How often an open menu may ask the relay for the global total again.
+const TOTAL_REFRESH: Duration = Duration::from_secs(600);
 
 /// The only release that hands out the thank-you gem. Later releases no longer grant it,
 /// but still deliver one that was granted here and not collected yet.
@@ -195,6 +197,9 @@ struct PersistedState {
     /// Quitting before then loses it, so the next launch delivers it again.
     #[serde(default)]
     unsaved_gift: Option<PendingGem>,
+    /// All-time gems traded, as last reported by the relay.
+    #[serde(default)]
+    gems_traded: Option<u64>,
 }
 
 impl Default for PersistedState {
@@ -208,6 +213,7 @@ impl Default for PersistedState {
             last_status: "Ready (opt-in)".to_owned(),
             release_gift_granted: false,
             unsaved_gift: None,
+            gems_traded: None,
         }
     }
 }
@@ -225,6 +231,24 @@ pub struct StreetPassUiState {
     pub syncing: bool,
     pub last_status: String,
     pub endpoint_drawer_open: bool,
+    /// All-time gems traded by everyone on the relay. `None` until it has reported a total.
+    pub gems_traded: Option<u64>,
+}
+
+impl StreetPassUiState {
+    /// "1,234 gems traded globally!", once there is something to show.
+    pub fn gems_traded_text(&self) -> Option<String> {
+        let n = self.gems_traded.filter(|&n| n > 0)?;
+        let digits = n.to_string();
+        let mut grouped = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i) % 3 == 0 {
+                grouped.push(',');
+            }
+            grouped.push(c);
+        }
+        Some(format!("{grouped} gem{} traded globally!", if n == 1 { "" } else { "s" }))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -250,8 +274,16 @@ struct ExchangeResponse {
     gems: Vec<ExchangeGem>,
     #[serde(default)]
     pool_size: usize,
+    /// Missing from relays that predate the counter.
+    #[serde(default)]
+    gems_traded: Option<u64>,
     #[serde(default)]
     next_allowed_sec: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatsResponse {
+    gems_traded: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -268,6 +300,7 @@ enum ExchangeOutcome {
     Ok {
         gems: Vec<(String, Vec<u8>, String, i32, String)>,
         pool_size: usize,
+        gems_traded: Option<u64>,
         next_allowed_sec: u64,
     },
     Cooldown {
@@ -281,6 +314,8 @@ pub struct StreetPassManager {
     program_id: u64,
     state: PersistedState,
     result_slot: Arc<Mutex<Option<ExchangeOutcome>>>,
+    total_slot: Arc<Mutex<Option<u64>>>,
+    total_checked: Option<Instant>,
     syncing: bool,
     save_load_synced: bool,
     full_toast_shown: bool,
@@ -314,6 +349,8 @@ impl StreetPassManager {
             program_id,
             state,
             result_slot: Arc::new(Mutex::new(None)),
+            total_slot: Arc::new(Mutex::new(None)),
+            total_checked: None,
             syncing: false,
             save_load_synced: false,
             full_toast_shown: false,
@@ -351,6 +388,7 @@ impl StreetPassManager {
             syncing: self.syncing,
             last_status: self.state.last_status.clone(),
             endpoint_drawer_open: drawer_open,
+            gems_traded: self.state.gems_traded,
         }
     }
 
@@ -524,6 +562,35 @@ impl StreetPassManager {
         })
     }
 
+    /// Keeps the global total current while a menu showing it is open, and returns it.
+    /// Runs with the relay off too: it is a plain read that sends no gem and no token.
+    pub fn refresh_gems_traded(
+        &mut self,
+        endpoint_override: &str,
+        default_lobby_url: &str,
+    ) -> Option<u64> {
+        let fetched = self.total_slot.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(total) = fetched {
+            self.state.gems_traded = Some(total);
+            save_state(&self.user_dir, &self.state);
+        }
+        if self.total_checked.is_none_or(|at| at.elapsed() >= TOTAL_REFRESH) {
+            self.total_checked = Some(Instant::now());
+            if let Ok(base_url) = relay_base_url(endpoint_override, default_lobby_url) {
+                let url = format!("{base_url}/v1/streetpass/stats");
+                let slot = self.total_slot.clone();
+                crate::p2p::spawn_p2p(async move {
+                    // The last known total stays on screen if this fails.
+                    let total = fetch_gems_traded(&url).await;
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = total;
+                    }
+                });
+            }
+        }
+        self.state.gems_traded
+    }
+
     /// Starts an asynchronous HTTP exchange against the configured Cloudflare Worker URL.
     pub fn trigger_exchange(
         &mut self,
@@ -552,12 +619,7 @@ impl StreetPassManager {
             return None;
         }
 
-        let raw_base = if !endpoint_override.trim().is_empty() {
-            endpoint_override.trim()
-        } else {
-            default_lobby_url.trim()
-        };
-        let base_url = match crate::ws_room::normalize_base_url(raw_base) {
+        let base_url = match relay_base_url(endpoint_override, default_lobby_url) {
             Ok(u) => u,
             Err(e) => {
                 self.state.last_status = format!("Invalid endpoint: {e}");
@@ -645,8 +707,11 @@ impl StreetPassManager {
                 ExchangeOutcome::Ok {
                     gems,
                     pool_size,
+                    gems_traded,
                     next_allowed_sec,
                 } => {
+                    self.state.gems_traded = gems_traded;
+                    self.total_checked = Some(Instant::now());
                     self.state.next_allowed_unix = now.saturating_add(next_allowed_sec);
                     let mut added = 0usize;
                     for (hash, canonical_cec, weapon_name, weapon_value, sender_name) in gems {
@@ -923,6 +988,26 @@ impl StreetPassManager {
     }
 }
 
+fn relay_base_url(endpoint_override: &str, default_lobby_url: &str) -> Result<String, String> {
+    let custom = endpoint_override.trim();
+    crate::ws_room::normalize_base_url(if custom.is_empty() { default_lobby_url.trim() } else { custom })
+}
+
+async fn fetch_gems_traded(url: &str) -> Option<u64> {
+    let resp = crate::ws_room::shared_http_client()
+        .ok()?
+        .get(url)
+        .timeout(Duration::from_secs(EXCHANGE_TIMEOUT_SECS))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = crate::ws_room::read_bounded_http_text(resp, MAX_RESPONSE_BYTES).await.ok()?;
+    serde_json::from_str::<StatsResponse>(&text).ok()?.gems_traded
+}
+
 async fn run_exchange_http(url: &str, json_body: String) -> ExchangeOutcome {
     let client = match crate::ws_room::shared_http_client() {
         Ok(c) => c,
@@ -995,6 +1080,7 @@ async fn run_exchange_http(url: &str, json_body: String) -> ExchangeOutcome {
     ExchangeOutcome::Ok {
         gems: validated,
         pool_size: parsed.pool_size,
+        gems_traded: parsed.gems_traded,
         next_allowed_sec: parsed.next_allowed_sec.clamp(1, 86_400),
     }
 }
@@ -1207,6 +1293,20 @@ mod tests {
         }
         assert_eq!(mgr.state.pending_gems.len(), MAX_PENDING_GEMS);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gems_traded_text_needs_a_total() {
+        let text = |gems_traded| {
+            StreetPassUiState { gems_traded, ..Default::default() }.gems_traded_text()
+        };
+        assert_eq!(text(None), None);
+        assert_eq!(text(Some(0)), None);
+        assert_eq!(text(Some(1)).as_deref(), Some("1 gem traded globally!"));
+        assert_eq!(text(Some(999)).as_deref(), Some("999 gems traded globally!"));
+        assert_eq!(text(Some(1_234_567)).as_deref(), Some("1,234,567 gems traded globally!"));
+        let old_relay: ExchangeResponse = serde_json::from_str(r#"{"gems":[],"pool_size":3}"#).unwrap();
+        assert_eq!(old_relay.gems_traded, None);
     }
 
     #[test]

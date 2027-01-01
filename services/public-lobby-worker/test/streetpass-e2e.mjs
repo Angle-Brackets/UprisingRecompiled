@@ -112,6 +112,7 @@ async function main() {
     assert.equal(rA.status, 200, `rA failed: ${rA.text}`);
     assert.equal(rA.json.pool_size, 1);
     assert.equal(rA.json.gems.length, 0);
+    assert.equal(rA.json.gems_traded, 0);
 
     // Replace same token -> still 1 row (no flooding!). Also test want: 0 upload-only!
     await sleep(1100);
@@ -137,6 +138,7 @@ async function main() {
     assert.equal(rB.json.pool_size, 2);
     assert.equal(rB.json.gems.length, 1);
     assert.equal(rB.json.gems[0].sender_name, "Pit");
+    assert.equal(rB.json.gems_traded, 1);
 
     // Exclude hash -> receive-only cooldown is 2x (2s), so 1.1s returns 429 and 2.1s succeeds with 0 gems.
     await sleep(1100);
@@ -162,6 +164,18 @@ async function main() {
     );
     assert.equal(rB2.status, 200, `rB2 failed: ${rB2.text}`);
     assert.equal(rB2.json.gems.length, 0);
+    assert.equal(rB2.json.gems_traded, 1, "an exchange that returns no gem must not count");
+
+    // Totals: the repeated and duplicate uploads of gemA count once; 429s count for nothing.
+    const totals = await (await fetch(`${BASE_HTTP}/v1/streetpass/stats`)).json();
+    assert.deepEqual(totals, {
+      ok: true,
+      pool_size: 2,
+      gems_traded: 1,
+      gems_uploaded: 2,
+      exchanges: 5,
+      active_installs_30d: 3,
+    });
 
     // Sybil token-rotation from one IPv6 /64 prefix hits per-IP quota (5/window -> 6th 429).
     let sybil429 = false;

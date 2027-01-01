@@ -234,3 +234,16 @@ export function emitRoomClosedMetric(
     [cfg.region],
   );
 }
+
+/** One point per successful StreetPass exchange, so trades can be charted by day. */
+export function emitStreetPassExchangeMetric(
+  analytics: AnalyticsEngineDataset | undefined,
+  params: { gemsTraded: number; uploadedNewGem: boolean; poolSize: number },
+): void {
+  safeWrite(
+    analytics,
+    ["streetpass_exchange"],
+    [params.gemsTraded, params.uploadedNewGem ? 1 : 0, params.poolSize],
+    ["streetpass"],
+  );
+}

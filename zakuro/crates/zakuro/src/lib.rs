@@ -11402,6 +11402,15 @@ impl App {
             .as_ref()
             .is_some_and(|g| g.is_kiu && g.kiu.layout == zakuro_gpu::ScreenLayout::IdolToss);
         let window_fullscreen = self.active_window_mode.is_fullscreen_like();
+        #[cfg(not(target_os = "horizon"))]
+        if self.menus.menu_open || self.menus.settings_open {
+            if let Some(game) = self.game.as_mut().filter(|g| g.is_kiu) {
+                self.menus.streetpass.gems_traded = game.streetpass.refresh_gems_traded(
+                    &self.settings.streetpass_endpoint_url,
+                    &self.settings.public_room_server_url,
+                );
+            }
+        }
         let practice_ui_clear = !self.menus.menu_open
             && !self.menus.settings_open
             && !self.menus.options_open
