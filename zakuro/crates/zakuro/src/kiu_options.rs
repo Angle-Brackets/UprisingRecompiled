@@ -7637,10 +7637,8 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let resp = ui.checkbox(&mut settings.streetpass_enabled, "");
                             menus.streetpass.enabled = settings.streetpass_enabled;
-                            crate::menus::streetpass_status_pill(ui, settings.streetpass_enabled);
-                            if let Some(text) = menus.streetpass.gems_traded_text() {
-                                ui.label(RichText::new(text).size(13.0).strong().color(INK));
-                            }
+                            let total = menus.streetpass.gems_traded_text();
+                            crate::menus::streetpass_status(ui, settings.streetpass_enabled, total.as_deref());
                             resp
                         })
                         .inner

@@ -694,67 +694,97 @@ pub(crate) fn parchment_icon_button(ui: &mut egui::Ui, icon: MenuIcon, label: &s
     parchment_button_with(ui, Some(icon), label, size, primary, true)
 }
 
-/// Renders a compact rounded `"Enabled"` / `"Disabled"` status pill matching the parchment palette.
+/// Paints the faceted StreetPass gem: emerald while the relay is on, grey stone while it is off.
 #[cfg(not(target_os = "horizon"))]
-pub(crate) fn paint_streetpass_status_pill(
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    enabled: bool,
-    alpha: f32,
-) {
-    let a = alpha.clamp(0.0, 1.0);
-    let (fill, border, dot_col, text_col, text) = if enabled {
+fn paint_streetpass_gem(painter: &egui::Painter, center: egui::Pos2, enabled: bool, alpha: f32) {
+    let (outer, mid, hi) = if enabled {
         (
-            Color32::from_rgb(0xDF, 0xF3, 0xE6).gamma_multiply(a),
-            Color32::from_rgb(0x1E, 0x7A, 0x42).gamma_multiply(a),
-            Color32::from_rgb(0x1E, 0x7A, 0x42).gamma_multiply(a),
-            Color32::from_rgb(0x14, 0x59, 0x2E).gamma_multiply(a),
-            "Enabled",
+            Color32::from_rgb(0x1E, 0x7A, 0x42),
+            Color32::from_rgb(0x46, 0xC4, 0x70),
+            Color32::from_rgb(0x98, 0xF0, 0xB4),
         )
     } else {
         (
-            Color32::from_rgb(0xED, 0xE6, 0xDA).gamma_multiply(a),
-            Color32::from_rgb(0xA8, 0x9E, 0x92).gamma_multiply(a),
-            Color32::from_rgb(0x8A, 0x80, 0x77).gamma_multiply(a),
-            Color32::from_rgb(0x6B, 0x60, 0x56).gamma_multiply(a),
-            "Disabled",
+            Color32::from_rgb(0x8A, 0x80, 0x77),
+            Color32::from_rgb(0xC4, 0xBB, 0xB0),
+            Color32::from_rgb(0xEA, 0xE3, 0xD8),
         )
     };
-    let pill_round = egui::CornerRadius::same((rect.height() * 0.5).round() as u8);
-    painter.rect_filled(rect, pill_round, fill);
-    painter.rect_stroke(rect, pill_round, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
-
-    let dot_r = 2.6;
-    let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.0), text_col);
-    let inner_gap = 4.5;
-    let total_w = dot_r * 2.0 + inner_gap + galley.size().x;
-    let start_x = rect.center().x - total_w * 0.5;
-    painter.circle_filled(egui::pos2(start_x + dot_r, rect.center().y), dot_r, dot_col);
-    let text_pos = egui::pos2(start_x + dot_r * 2.0 + inner_gap, rect.center().y - galley.size().y * 0.5);
-    painter.galley(text_pos, galley.clone(), text_col);
-    painter.galley(text_pos + Vec2::new(0.35, 0.0), galley, text_col);
+    let (r_x, r_y) = (5.4, 6.8);
+    let at = |x: f32, y: f32| center + Vec2::new(x, y);
+    let outline = vec![
+        at(0.0, -r_y),
+        at(r_x, -r_y * 0.25),
+        at(r_x * 0.72, r_y * 0.72),
+        at(0.0, r_y),
+        at(-r_x * 0.72, r_y * 0.72),
+        at(-r_x, -r_y * 0.25),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        outline,
+        mid.gamma_multiply(alpha),
+        egui::Stroke::new(1.2, outer.gamma_multiply(alpha)),
+    ));
+    let top_facet = vec![at(0.0, 0.8 - r_y), at(r_x * 0.45, -r_y * 0.2), at(0.0, 0.5), at(-r_x * 0.55, -r_y * 0.2)];
+    painter.add(egui::Shape::convex_polygon(top_facet, hi.gamma_multiply(alpha), egui::Stroke::NONE));
 }
 
-/// Allocates and paints a compact [`paint_streetpass_status_pill`] inline in `ui`.
 #[cfg(not(target_os = "horizon"))]
-pub(crate) fn streetpass_status_pill(ui: &mut egui::Ui, enabled: bool) {
-    let text = if enabled { "Enabled" } else { "Disabled" };
-    let galley = ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.0), INK);
-    let size = Vec2::new((galley.size().x + 24.0).ceil(), 19.0);
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        paint_streetpass_status_pill(ui.painter(), rect, enabled, 1.0);
+const STREETPASS_PILL_H: f32 = 19.0;
+
+/// Width of the pill [`paint_streetpass_pill`] draws for `text`.
+#[cfg(not(target_os = "horizon"))]
+fn streetpass_pill_width(painter: &egui::Painter, text: &str) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.0), INK);
+    (galley.size().x + 18.0).ceil()
+}
+
+/// Paints `text` in a compact rounded pill, green while the relay is on and grey while it is off.
+#[cfg(not(target_os = "horizon"))]
+fn paint_streetpass_pill(painter: &egui::Painter, rect: egui::Rect, text: &str, enabled: bool, alpha: f32) {
+    let (fill, border, text_col) = if enabled {
+        (
+            Color32::from_rgb(0xDF, 0xF3, 0xE6),
+            Color32::from_rgb(0x1E, 0x7A, 0x42),
+            Color32::from_rgb(0x14, 0x59, 0x2E),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xED, 0xE6, 0xDA),
+            Color32::from_rgb(0xA8, 0x9E, 0x92),
+            Color32::from_rgb(0x6B, 0x60, 0x56),
+        )
+    };
+    let round = egui::CornerRadius::same((rect.height() * 0.5).round() as u8);
+    painter.rect_filled(rect, round, fill.gamma_multiply(alpha));
+    painter.rect_stroke(rect, round, egui::Stroke::new(1.0, border.gamma_multiply(alpha)), egui::StrokeKind::Inside);
+    let text_col = text_col.gamma_multiply(alpha);
+    let galley = painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(11.0), text_col);
+    let pos = rect.center() - galley.size() * 0.5;
+    painter.galley(pos, galley.clone(), text_col);
+    painter.galley(pos + Vec2::new(0.35, 0.0), galley, text_col);
+}
+
+/// Inline StreetPass gem for the relay's state, followed by the global total in a pill once known.
+#[cfg(not(target_os = "horizon"))]
+pub(crate) fn streetpass_status(ui: &mut egui::Ui, enabled: bool, total: Option<&str>) {
+    let (gem_rect, _) = ui.allocate_exact_size(Vec2::new(13.0, STREETPASS_PILL_H), egui::Sense::hover());
+    paint_streetpass_gem(ui.painter(), gem_rect.center(), enabled, 1.0);
+    if let Some(text) = total {
+        let size = Vec2::new(streetpass_pill_width(ui.painter(), text), STREETPASS_PILL_H);
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        paint_streetpass_pill(ui.painter(), rect, text, enabled, 1.0);
     }
 }
 
 /// Draws a full-width parchment Pause button advertising StreetPass Relay with a faceted
-/// crystal gem icon, an optional second line and a right-aligned `"Enabled"` / `"Disabled"` status pill.
+/// crystal gem icon coloured by the relay's state and the global total, once known, in a right-aligned pill.
 #[cfg(not(target_os = "horizon"))]
 fn parchment_streetpass_status_button(
     ui: &mut egui::Ui,
     size: Vec2,
     enabled: bool,
-    subtitle: Option<String>,
+    total: Option<String>,
     alpha: f32,
 ) -> egui::Response {
     let a = alpha.clamp(0.0, 1.0);
@@ -791,39 +821,8 @@ fn parchment_streetpass_status_button(
         painter.rect_filled(btn_rect, round, fill.gamma_multiply(a));
         painter.rect_stroke(btn_rect, round, egui::Stroke::new(stroke.width, stroke.color.gamma_multiply(a)), egui::StrokeKind::Inside);
 
-        // Faceted vector crystal gem on the left (vibrant emerald when enabled, muted stone when off).
-        let (gem_outer, gem_mid, gem_hi) = if enabled {
-            (
-                Color32::from_rgb(0x1E, 0x7A, 0x42).gamma_multiply(a),
-                Color32::from_rgb(0x46, 0xC4, 0x70).gamma_multiply(a),
-                Color32::from_rgb(0x98, 0xF0, 0xB4).gamma_multiply(a),
-            )
-        } else {
-            (
-                Color32::from_rgb(0x8A, 0x80, 0x77).gamma_multiply(a),
-                Color32::from_rgb(0xC4, 0xBB, 0xB0).gamma_multiply(a),
-                Color32::from_rgb(0xEA, 0xE3, 0xD8).gamma_multiply(a),
-            )
-        };
-        let icon_center = egui::pos2(btn_rect.left() + ICON_INSET + 7.5, btn_rect.center().y);
-        let r_x = 5.4;
-        let r_y = 6.8;
-        let outline = vec![
-            egui::pos2(icon_center.x, icon_center.y - r_y),
-            egui::pos2(icon_center.x + r_x, icon_center.y - r_y * 0.25),
-            egui::pos2(icon_center.x + r_x * 0.72, icon_center.y + r_y * 0.72),
-            egui::pos2(icon_center.x, icon_center.y + r_y),
-            egui::pos2(icon_center.x - r_x * 0.72, icon_center.y + r_y * 0.72),
-            egui::pos2(icon_center.x - r_x, icon_center.y - r_y * 0.25),
-        ];
-        painter.add(egui::Shape::convex_polygon(outline, gem_mid, egui::Stroke::new(1.2, gem_outer)));
-        let top_facet = vec![
-            egui::pos2(icon_center.x, icon_center.y - r_y + 0.8),
-            egui::pos2(icon_center.x + r_x * 0.45, icon_center.y - r_y * 0.2),
-            egui::pos2(icon_center.x, icon_center.y + 0.5),
-            egui::pos2(icon_center.x - r_x * 0.55, icon_center.y - r_y * 0.2),
-        ];
-        painter.add(egui::Shape::convex_polygon(top_facet, gem_hi, egui::Stroke::NONE));
+        let gem_center = egui::pos2(btn_rect.left() + ICON_INSET + 7.5, btn_rect.center().y);
+        paint_streetpass_gem(painter, gem_center, enabled, a);
 
         let label_galley = painter.layout_no_wrap(
             "StreetPass Relay".to_owned(),
@@ -831,26 +830,14 @@ fn parchment_streetpass_status_button(
             INK.gamma_multiply(a),
         );
         let label_x = btn_rect.left() + ICON_INSET + 15.0 + ICON_GAP;
-        let subtitle_galley = subtitle.map(|text| {
-            painter.layout_no_wrap(text, egui::FontId::proportional(12.0), INK.gamma_multiply(a))
-        });
-        let text_h = label_galley.size().y + subtitle_galley.as_ref().map_or(0.0, |g| g.size().y);
-        let label_pos = egui::pos2(label_x, btn_rect.center().y - text_h * 0.5);
-        let subtitle_pos = label_pos + Vec2::new(0.0, label_galley.size().y);
+        let label_pos = egui::pos2(label_x, btn_rect.center().y - label_galley.size().y * 0.5);
         painter.galley(label_pos, label_galley, INK.gamma_multiply(a));
-        if let Some(galley) = subtitle_galley {
-            painter.galley(subtitle_pos, galley, INK.gamma_multiply(a));
-        }
 
-        let pill_text = if enabled { "Enabled" } else { "Disabled" };
-        let pill_galley = painter.layout_no_wrap(pill_text.to_owned(), egui::FontId::proportional(11.0), INK);
-        let pill_w = (pill_galley.size().x + 24.0).ceil();
-        let pill_h = 19.0;
-        let pill_rect = egui::Rect::from_min_size(
-            egui::pos2(btn_rect.right() - pill_w - 7.0, btn_rect.center().y - pill_h * 0.5),
-            Vec2::new(pill_w, pill_h),
-        );
-        paint_streetpass_status_pill(painter, pill_rect, enabled, a);
+        if let Some(text) = total {
+            let size = Vec2::new(streetpass_pill_width(painter, &text), STREETPASS_PILL_H);
+            let min = egui::pos2(btn_rect.right() - size.x - 7.0, btn_rect.center().y - size.y * 0.5);
+            paint_streetpass_pill(painter, egui::Rect::from_min_size(min, size), &text, enabled, a);
+        }
     }
     if response.clicked() {
         crate::ui_sfx::emit(ui.ctx(), crate::ui_sfx::UiSfxKind::Click);
@@ -1898,12 +1885,11 @@ impl Menus {
                                 } else {
                                     "StreetPass Relay is off — enable it in Settings → System to exchange Weapon Gems with other players."
                                 };
-                                let sp_total = self.streetpass.gems_traded_text();
                                 let sp_resp = parchment_streetpass_status_button(
                                     ui,
-                                    Vec2::new(content_w, if sp_total.is_some() { 42.0 } else { 30.0 }),
+                                    Vec2::new(content_w, 30.0),
                                     sp_enabled,
-                                    sp_total,
+                                    self.streetpass.gems_traded_text(),
                                     pause_vis,
                                 )
                                 .on_hover_text(sp_tip);
