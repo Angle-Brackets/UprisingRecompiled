@@ -7637,7 +7637,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 row(
                     ui,
                     "Enable StreetPass Relay",
-                    "Opt-in exchange of Weapon Gems with other players after chapters and Together matches: one gem each time, up to 2 every 15 minutes.",
+                    "Opt-in exchange of Weapon Gems with other players after chapters and Together matches: one gem each time, up to 2 every 15 minutes. Turning it off takes your gem out of the shared pool.",
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;

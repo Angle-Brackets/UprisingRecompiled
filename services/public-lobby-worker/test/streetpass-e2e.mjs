@@ -239,6 +239,21 @@ async function main() {
     const stats = await (await fetch(`${BASE_HTTP}/v1/streetpass/stats`)).json();
     assert.equal(stats.pool_size, 2, `pool corrupted: ${JSON.stringify(stats)}`);
 
+    // 2d. Withdrawing removes only the gem sent with that token, and can be repeated.
+    const withdraw = async (token) => {
+      const res = await fetch(`${BASE_HTTP}/v1/streetpass/withdraw`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.77" },
+        body: JSON.stringify({ v: 1, sender_token: token }),
+      });
+      const { pool_size } = await (await fetch(`${BASE_HTTP}/v1/streetpass/stats`)).json();
+      return [res.status, pool_size];
+    };
+    assert.deepEqual(await withdraw("nope"), [400, 2]);
+    assert.deepEqual(await withdraw(tok("e")), [200, 2]);
+    assert.deepEqual(await withdraw(tok("b")), [200, 1]);
+    assert.deepEqual(await withdraw(tok("b")), [200, 1]);
+
     // 3. RoomDO WS streetpass_gem relay + attacker disconnect.
     const roomRes = await fetch(`${BASE_HTTP}/v1/rooms`, {
       method: "POST",

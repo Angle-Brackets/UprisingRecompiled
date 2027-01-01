@@ -258,7 +258,8 @@ export class StreetPassDO implements DurableObject {
       });
     }
 
-    if (request.method !== "POST" || url.pathname !== "/exchange") {
+    const withdraw = url.pathname === "/withdraw";
+    if (request.method !== "POST" || !(withdraw || url.pathname === "/exchange")) {
       return jsonResp({ error: "Not found" }, 404);
     }
 
@@ -280,6 +281,13 @@ export class StreetPassDO implements DurableObject {
     const senderToken = body.sender_token;
     if (typeof senderToken !== "string" || !HEX_64_REGEX.test(senderToken)) {
       return jsonResp({ error: "Invalid sender_token." }, 400);
+    }
+
+    // The player turned the relay off. The token is known only to the install that sent the gem.
+    // Its rate row stays, so this can't be used to reset the gem limit.
+    if (withdraw) {
+      this.ctx.storage.sql.exec("DELETE FROM gem_pool WHERE sender_token = ?", senderToken);
+      return jsonResp({ ok: true });
     }
 
     const hasOutbox = body.outbox_b64 !== undefined && body.outbox_b64 !== null && body.outbox_b64 !== "";

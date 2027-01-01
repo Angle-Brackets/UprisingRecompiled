@@ -16,11 +16,12 @@ const STEPS: [(&str, &str); 3] = [
     ("Collect it", "Your new gem is in StreetPass, under View Gems. Turning it into a weapon costs hearts, as usual."),
 ];
 
-const NOTES: [&str; 5] = [
+const NOTES: [&str; 6] = [
     "You get one gem each time, up to 2 every 15 minutes.",
-    "Nobody else has to be online. Your gem stays in the pool for 30 days after you last sent it.",
-    "After a Together match with others, your gem can come straight from someone you played with.",
-    "Other players see what your gem shows: the weapon, your in-game name and your StreetPass stats.",
+    "Nobody else has to be online. Your gem waits in the pool for up to 30 days.",
+    "After a Together match, your gem can come from someone you just played with.",
+    "Your gem shows others its weapon, your in-game name and your StreetPass stats.",
+    "Turn the relay off and your gem is taken out of the pool.",
     "No internet? You just won't get a gem that time. The game never waits for it.",
 ];
 

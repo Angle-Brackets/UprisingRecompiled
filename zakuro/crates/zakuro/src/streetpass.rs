@@ -48,6 +48,8 @@ const MAX_TOAST_QUEUE: usize = 16;
 const TOTAL_REFRESH: Duration = Duration::from_secs(600);
 /// The same, while the relay can't be reached.
 const TOTAL_RETRY: Duration = Duration::from_secs(30);
+/// Pause before trying again to take the player's gem out of the pool.
+const WITHDRAW_RETRY: Duration = Duration::from_secs(300);
 
 /// The only release that hands out the thank-you gem. Later releases no longer grant it,
 /// but still deliver one that was granted here and not collected yet.
@@ -208,6 +210,9 @@ struct PersistedState {
     /// When the last [`GEM_LIMIT`] gems were received, oldest first.
     #[serde(default)]
     recent_gems_unix: VecDeque<u64>,
+    /// URL of the relay that may hold our gem, until it has been withdrawn.
+    #[serde(default)]
+    gem_shared_at: Option<String>,
 }
 
 impl Default for PersistedState {
@@ -222,6 +227,7 @@ impl Default for PersistedState {
             release_gift_granted: false,
             unsaved_gift: None,
             recent_gems_unix: VecDeque::new(),
+            gem_shared_at: None,
         }
     }
 }
@@ -343,6 +349,10 @@ pub struct StreetPassManager {
     together_match_synced: bool,
     room_gems: VecDeque<RoomGem>,
     match_gem_deadline: Option<Instant>,
+    /// The finished withdrawal; `true` once there is nothing left to withdraw.
+    withdraw_slot: Arc<Mutex<Option<bool>>>,
+    withdrawing: bool,
+    withdraw_next: Option<Instant>,
 }
 
 impl StreetPassManager {
@@ -379,6 +389,9 @@ impl StreetPassManager {
             together_match_synced: false,
             room_gems: VecDeque::new(),
             match_gem_deadline: None,
+            withdraw_slot: Arc::new(Mutex::new(None)),
+            withdrawing: false,
+            withdraw_next: None,
         }
     }
 
@@ -626,6 +639,41 @@ impl StreetPassManager {
         self.gems_traded
     }
 
+    /// With the relay off, takes the player's gem back out of the pool. Called every frame, also
+    /// while paused; what is left to do is saved, so it still happens if the switch was flipped
+    /// offline or without a game running.
+    pub fn withdraw_gem_when_off(&mut self, enabled: bool) {
+        let finished = self.withdraw_slot.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(done) = finished {
+            self.withdrawing = false;
+            if done {
+                self.state.gem_shared_at = None;
+                save_state(&self.user_dir, &self.state);
+            }
+        }
+        // An exchange still under way could put the gem back, so let it finish first.
+        if enabled || self.syncing || self.withdrawing {
+            return;
+        }
+        let Some(base_url) = self.state.gem_shared_at.as_ref() else {
+            return;
+        };
+        if self.withdraw_next.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        let url = format!("{base_url}/v1/streetpass/withdraw");
+        let body = serde_json::json!({ "v": 1, "sender_token": self.state.sender_token }).to_string();
+        let slot = self.withdraw_slot.clone();
+        self.withdrawing = true;
+        self.withdraw_next = Some(Instant::now() + WITHDRAW_RETRY);
+        crate::p2p::spawn_p2p(async move {
+            let done = withdraw_gem(&url, body).await;
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(done);
+            }
+        });
+    }
+
     /// Starts a background exchange with the relay, unless one is running or the gem limit has
     /// been reached. The caller checks that the relay is enabled.
     pub fn trigger_exchange(
@@ -633,7 +681,7 @@ impl StreetPassManager {
         endpoint_override: &str,
         default_lobby_url: &str,
     ) {
-        if self.syncing {
+        if self.syncing || self.withdrawing {
             return;
         }
         let now = now_unix();
@@ -674,6 +722,7 @@ impl StreetPassManager {
             1
         };
 
+        let sends_gem = outbox_b64.is_some();
         let req = ExchangeRequest {
             v: 1,
             sender_token: self.state.sender_token.clone(),
@@ -690,6 +739,10 @@ impl StreetPassManager {
         };
         let url = format!("{base_url}/v1/streetpass/exchange");
         let slot = self.result_slot.clone();
+        if sends_gem {
+            self.state.gem_shared_at = Some(base_url);
+            save_state(&self.user_dir, &self.state);
+        }
         self.syncing = true;
 
         crate::p2p::spawn_p2p(async move {
@@ -1014,6 +1067,29 @@ impl StreetPassManager {
 fn relay_base_url(endpoint_override: &str, default_lobby_url: &str) -> Result<String, String> {
     let custom = endpoint_override.trim();
     crate::ws_room::normalize_base_url(if custom.is_empty() { default_lobby_url.trim() } else { custom })
+}
+
+/// Whether the gem is out of the pool, or the relay will never take it out.
+async fn withdraw_gem(url: &str, json_body: String) -> bool {
+    let Ok(client) = crate::ws_room::shared_http_client() else {
+        return false;
+    };
+    let sent = client
+        .post(url)
+        .header("Content-Type", "application/json")
+        .timeout(Duration::from_secs(EXCHANGE_TIMEOUT_SECS))
+        .body(json_body)
+        .send()
+        .await;
+    match sent.map(|resp| resp.status()) {
+        Ok(status) if status.is_success() => {
+            log::info!("streetpass: gem withdrawn from the relay");
+            true
+        }
+        // A relay without this request would refuse it every time.
+        Ok(status) => status.is_client_error() && status.as_u16() != 429,
+        Err(_) => false,
+    }
 }
 
 async fn fetch_gems_traded(url: &str) -> Option<u64> {
@@ -1372,6 +1448,63 @@ mod tests {
         mgr.match_gem_deadline = Some(Instant::now());
         assert_eq!(poll(&mut mgr), None);
         assert!(mgr.syncing);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turning_the_relay_off_withdraws_the_gem() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("unx_sp_withdraw_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let program = 0x0004_0000_0003_0100;
+        let mut mgr = StreetPassManager::new(dir.clone(), program);
+        let wait = |mgr: &mut StreetPassManager| {
+            let started = Instant::now();
+            mgr.withdraw_gem_when_off(false);
+            assert!(started.elapsed() < Duration::from_millis(500), "blocked for {:?}", started.elapsed());
+            while mgr.withdrawing && started.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(10));
+                mgr.withdraw_gem_when_off(false);
+            }
+        };
+
+        // Never sent a gem: nothing to ask for.
+        mgr.withdraw_gem_when_off(false);
+        assert!(!mgr.withdrawing);
+
+        // Offline: the gem is remembered, also by the next launch.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        mgr.state.gem_shared_at = Some(url);
+        mgr.flush_state();
+        mgr.withdraw_gem_when_off(true);
+        assert!(!mgr.withdrawing, "only while the relay is off");
+        wait(&mut mgr);
+        assert!(mgr.state.gem_shared_at.is_some());
+        let mut mgr = StreetPassManager::new(dir.clone(), program);
+        assert!(mgr.state.gem_shared_at.is_some());
+
+        // Back online: withdrawn once, with our token.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        mgr.state.gem_shared_at = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let relay = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (mut request, mut buf) = (String::new(), [0u8; 2048]);
+            while !request.contains('}') {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                request.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            request
+        });
+        wait(&mut mgr);
+        let request = relay.join().unwrap();
+        assert!(request.starts_with("POST /v1/streetpass/withdraw "));
+        assert!(request.contains(&mgr.state.sender_token));
+        assert!(mgr.state.gem_shared_at.is_none());
+        assert!(StreetPassManager::new(dir.clone(), program).state.gem_shared_at.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

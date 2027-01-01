@@ -252,7 +252,8 @@ export default {
       return withCors(res);
     }
 
-    if (request.method === "POST" && pathname === "/v1/streetpass/exchange") {
+    const streetPassAction = pathname.match(/^\/v1\/streetpass\/(exchange|withdraw)$/)?.[1];
+    if (request.method === "POST" && streetPassAction) {
       const allowed = await checkIpRateLimit(
         request,
         streetPassBuckets,
@@ -280,7 +281,7 @@ export default {
       const headers = new Headers();
       headers.set("Content-Type", "application/json");
       headers.set("X-Internal-Client-Key", internalClientKey);
-      const res = await spStub.fetch("https://streetpass.internal/exchange", {
+      const res = await spStub.fetch(`https://streetpass.internal/${streetPassAction}`, {
         method: "POST",
         headers,
         body: bodyResult.text,
