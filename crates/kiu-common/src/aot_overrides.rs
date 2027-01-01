@@ -500,6 +500,10 @@ struct KiuAddresses {
     /// `.bss` offset relative to USA/EUR for globals in `0x00D4_9DE4..0x00DC_5000`
     /// (`0` for USA/EUR, `-0x68` for JPN).
     bss_delta: i32,
+    actor_type_vtable: u32,
+    // Grounded bullet speed and friction parity at 60 FPS (#105, 2 hooks).
+    fn_locate_grounded_gravity: u32,
+    fn_locate_friction_alpha: u32,
 }
 
 impl KiuAddresses {
@@ -508,7 +512,7 @@ impl KiuAddresses {
         usa_addr.wrapping_add_signed(self.bss_delta)
     }
 
-    const fn override_addrs(self) -> [u32; 54] {
+    const fn override_addrs(self) -> [u32; 56] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -564,6 +568,9 @@ impl KiuAddresses {
             self.fn_menu_font_draw_slot_actor,
             self.fn_menu_font_draw_block,
             self.fn_disp_string_draw,
+            // after `fn_item_ground_physics`, see `override_00406608`
+            self.fn_locate_grounded_gravity,
+            self.fn_locate_friction_alpha,
         ]
     }
 }
@@ -656,6 +663,9 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     air_reticle_vtable: 0x00CF_1B40,
     perspective_proj_vtable: 0x00D2_0080,
     bss_delta: 0,
+    actor_type_vtable: 0x00CA_046C,
+    fn_locate_grounded_gravity: 0x0040_6608,
+    fn_locate_friction_alpha: 0x0042_F94C,
 };
 
 const EUR_ADDRS: KiuAddresses = KiuAddresses {
@@ -746,6 +756,9 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     air_reticle_vtable: 0x00CF_1BE0,
     perspective_proj_vtable: 0x00D2_0120,
     bss_delta: 0,
+    actor_type_vtable: 0x00CA_046C,
+    fn_locate_grounded_gravity: 0x0040_66A0,
+    fn_locate_friction_alpha: 0x0042_F9E4,
 };
 
 const JPN_ADDRS: KiuAddresses = KiuAddresses {
@@ -836,6 +849,9 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     air_reticle_vtable: 0x00CF_1A20,
     perspective_proj_vtable: 0x00D1_FF60,
     bss_delta: -0x68,
+    actor_type_vtable: 0, // not known
+    fn_locate_grounded_gravity: 0x0040_6500,
+    fn_locate_friction_alpha: 0x0042_F844,
 };
 
 trait KiuRegion {
@@ -857,9 +873,9 @@ impl KiuRegion for Jpn {
     const ADDRS: KiuAddresses = JPN_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 54] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 54] = EUR_ADDRS.override_addrs();
-pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 54] = JPN_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 56] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 56] = EUR_ADDRS.override_addrs();
+pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 56] = JPN_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -876,7 +892,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 54] {
+const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 56] {
     [
         (R::ADDRS.fn_on_foot_mode, override_006ea040::<R>),
         (R::ADDRS.fn_flying_mode, override_00a3edcc::<R>),
@@ -932,30 +948,32 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 54] {
         (R::ADDRS.fn_menu_font_draw_slot_actor, override_menu_font_draw_slot_actor::<R>),
         (R::ADDRS.fn_menu_font_draw_block, override_menu_font_draw_block::<R>),
         (R::ADDRS.fn_disp_string_draw, override_disp_string_draw::<R>),
+        (R::ADDRS.fn_locate_grounded_gravity, override_00406608::<R>),
+        (R::ADDRS.fn_locate_friction_alpha, override_0042f94c::<R>),
     ]
 }
 
-const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 61] {
+const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 63] {
     let base = overrides_for_region::<R>();
-    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 61];
+    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 63];
     let mut i = 0;
-    while i < 54 {
+    while i < 56 {
         out[i] = base[i];
         i += 1;
     }
-    out[54] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
-    out[55] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
-    out[56] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
-    out[57] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
-    out[58] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
-    out[59] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
-    out[60] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
+    out[56] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
+    out[57] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
+    out[58] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
+    out[59] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
+    out[60] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
+    out[61] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
+    out[62] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
     out
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 61] = overrides_with_extra::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 61] = overrides_with_extra::<Eur>();
-const JPN_OVERRIDES: [(u32, OverrideFn); 54] = overrides_for_region::<Jpn>();
+const USA_OVERRIDES: [(u32, OverrideFn); 63] = overrides_with_extra::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 63] = overrides_with_extra::<Eur>();
+const JPN_OVERRIDES: [(u32, OverrideFn); 56] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
@@ -7189,6 +7207,132 @@ def_override!(fn override_disp_string_draw<R: KiuRegion>(aot_ctx: *mut AotExecCo
     }
 });
 
+#[inline]
+fn valid_kiu_ptr_range(p: u32, bytes: u32) -> bool {
+    p >= 0x0010_0000 && p <= 0x2000_0000u32.saturating_sub(bytes) && (p & 3) == 0
+}
+
+/// Gravity term (`-0.5*g*dt^2`) of a grounded bullet's step at 60 FPS, or `None` to leave it alone.
+///
+/// `LocateProc::Integrate` drops a bullet by that much even while it rests on the floor, and cuts
+/// the step's level travel short where the sweep hits the floor, at `clearance / fall` of it. Half
+/// the `dt` is a quarter of the drop, so less is cut and the bullet runs up to 4x too fast (#105).
+/// Falling as far as a 30 FPS step does cuts the same fraction off. After a hit the game also
+/// moves the bullet back by `pullback` along its path, a fixed length taken twice as often at
+/// 60 FPS, so the fall is shortened by what that second pull costs.
+///
+/// `vertical` and `level` are this step's `vy*dt` and level travel before the cut.
+#[inline]
+fn grounded_bullet_drop(
+    vertical: f32,
+    gravity_term: f32,
+    level: f32,
+    clearance: f32,
+    pullback: f32,
+) -> Option<f32> {
+    // a step that goes up is a bounce
+    if !(gravity_term.is_finite() && gravity_term < 0.0 && vertical <= -gravity_term) {
+        return None;
+    }
+    let fall_60 = -(vertical + gravity_term);
+    let fall_30 = -(2.0 * vertical + 4.0 * gravity_term);
+    // how much of the pull is level, along a path falling `fall_30`
+    let pull = |level: f32| pullback * level / level.hypot(fall_30);
+    let extra = (pull(level) - 0.5 * pull(2.0 * level)) / level;
+    let cut = clearance / fall_30 + if extra.is_finite() { extra } else { 0.0 };
+    Some(-((clearance / cut).max(fall_60) + vertical))
+}
+
+/// Whether contact friction stops a bullet within one 30 FPS step: `min(friction*30*dt, 1)` is 1
+/// at 30 FPS from a friction of 1, and only half of it at 60 FPS.
+#[inline]
+fn friction_stops_at_30fps(friction_x30: f32) -> bool {
+    friction_x30.is_finite() && friction_x30 >= 30.0
+}
+
+/// Whether `locate` is the `LocateProc` of a bullet (character kind 7) in a native 60 FPS step.
+/// Daybreak pieces are items (kind 5), which step at 30 Hz already.
+unsafe fn is_60fps_bullet_locate<R: KiuRegion>(ctx: &mut Context, locate: u32) -> bool {
+    if !native_60fps_active()
+        || unsafe { mem_read32(ctx, KIU_FRAME_UNITS_GLOBAL) } != 0x3F80_0000
+        || !valid_kiu_ptr_range(locate, 0x14C)
+    {
+        return false;
+    }
+    let actor = unsafe { mem_read32(ctx, locate.wrapping_add(0x30)) };
+    if !valid_kiu_ptr_range(actor, 0x1E8)
+        || (R::ADDRS.actor_type_vtable != 0
+            && unsafe { mem_read32(ctx, actor) } != R::ADDRS.actor_type_vtable)
+    {
+        return false;
+    }
+    let character = unsafe { mem_read32(ctx, actor.wrapping_add(0x1E4)) };
+    valid_kiu_ptr_range(character, 0x30)
+        && unsafe { mem_read32(ctx, character.wrapping_add(0x1C)) } == actor
+        && unsafe { mem_read8(ctx, character.wrapping_add(0x2C)) } == 7
+}
+
+/// Runs the original from `site_pc` with `s4` replaced, putting it back if the original was
+/// preempted before its first instruction and will come through here again.
+unsafe fn call_original_with_s4(
+    aot_ctx: *mut AotExecContext,
+    orig_body: *const u8,
+    site_pc: u32,
+    s4: Option<f32>,
+) {
+    unsafe {
+        let orig_bits = vfp_u32(&(*aot_ctx).ctx, 4);
+        if let Some(value) = s4 {
+            vfp_set_s(&mut (*aot_ctx).ctx, 4, value);
+        }
+        let completed = call_original(aot_ctx, orig_body, site_pc);
+        if s4.is_some() && !completed && (*aot_ctx).ctx.r[15] == site_pc {
+            vfp_set_u32(&mut (*aot_ctx).ctx, 4, orig_bits);
+        }
+    }
+}
+
+// `fn_locate_grounded_gravity` (mid-fn in `LocateProc::Integrate`, at `vadd.f32 s0, s0, s4`:
+// `0x0040_6608` USA / `0x0040_66A0` EUR / `0x0040_6500` JPN). `r4` = locate, `s0` = vy*dt,
+// `s1`, `s2` = vz*dt, vx*dt, `s4` = -0.5*g*dt^2, `s19` = radius, `s20` = radius + 0.01. It sits in
+// the sub-step loop, which a 60 FPS step goes through once.
+//
+// A hook owns all the code reachable from its address that no earlier hook has claimed, and runs
+// through its own address without stopping. In a loop, this one would own the code leading up to
+// it and never be called, so `fn_item_ground_physics`, the hook on the function itself, has to be
+// listed before it. Each pass then crosses from that one into this.
+def_override!(fn override_00406608<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let locate = ctx.r[4];
+        // on the floor at the end of the last step
+        let grounded = is_60fps_bullet_locate::<R>(ctx, locate)
+            && mem_read32(ctx, locate.wrapping_add(0x144)) & 1 != 0;
+        let drop = if grounded {
+            // swept as a ray (1) or a sphere (2), a hit is pulled back by half the radius
+            let swept = matches!(mem_read32(ctx, locate.wrapping_add(0x9C)), 1 | 2);
+            let pullback = if swept { 0.5 * vfp_s(ctx, 19) } else { 0.0 };
+            let level = vfp_s(ctx, 1).hypot(vfp_s(ctx, 2));
+            grounded_bullet_drop(vfp_s(ctx, 0), vfp_s(ctx, 4), level, vfp_s(ctx, 20), pullback)
+        } else {
+            None
+        };
+        call_original_with_s4(aot_ctx, orig_body, R::ADDRS.fn_locate_grounded_gravity, drop);
+    }
+});
+
+// `fn_locate_friction_alpha` (mid-fn in `LocateProc::BounceAndFriction`, at `vmov r3, s4`:
+// `0x0042_F94C` USA / `0x0042_F9E4` EUR / `0x0042_F844` JPN). `r4` = locate, `s0` = friction*30,
+// `s4` = friction*30*dt, which the next instructions cap at 1.
+def_override!(fn override_0042f94c<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let locate = ctx.r[4];
+        let stop = friction_stops_at_30fps(vfp_s(ctx, 0)) && is_60fps_bullet_locate::<R>(ctx, locate);
+        call_original_with_s4(aot_ctx, orig_body, R::ADDRS.fn_locate_friction_alpha, stop.then_some(1.0));
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7411,8 +7555,8 @@ mod tests {
             0x002E_14DC,
         ];
         let usa = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
-        assert_eq!(usa.len(), 61);
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 54);
+        assert_eq!(usa.len(), 63);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 56);
         assert!(
             usa.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
@@ -7422,7 +7566,7 @@ mod tests {
             assert_eq!(usa[i].0, addr);
         }
         for (offset, &addr) in usa_extra.iter().enumerate() {
-            assert_eq!(usa[54 + offset].0, addr);
+            assert_eq!(usa[56 + offset].0, addr);
         }
         let usa_set: std::collections::BTreeSet<u32> = usa.iter().map(|&(a, _)| a).collect();
         assert_eq!(usa_set.len(), usa.len(), "duplicate USA override addr");
@@ -7440,8 +7584,8 @@ mod tests {
             0x002E_1574,
         ];
         let eur = overrides_for(KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH);
-        assert_eq!(eur.len(), 61);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 54);
+        assert_eq!(eur.len(), 63);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 56);
         assert!(
             eur.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
@@ -7452,8 +7596,8 @@ mod tests {
             assert_ne!(eur[i].0, usa[i].0);
         }
         for (offset, &addr) in eur_extra.iter().enumerate() {
-            assert_eq!(eur[54 + offset].0, addr);
-            assert_ne!(eur[54 + offset].0, usa[54 + offset].0);
+            assert_eq!(eur[56 + offset].0, addr);
+            assert_ne!(eur[56 + offset].0, usa[56 + offset].0);
         }
         let eur_set: std::collections::BTreeSet<u32> = eur.iter().map(|&(a, _)| a).collect();
         assert_eq!(eur_set.len(), eur.len(), "duplicate EUR override addr");
@@ -7462,7 +7606,7 @@ mod tests {
         }
 
         let jpn = overrides_for(KIU_JPN_PROGRAM_ID, 0xDEAD_BEEF);
-        assert_eq!(jpn.len(), 54);
+        assert_eq!(jpn.len(), 56);
         assert_eq!(jpn.len(), KIU_JPN_OVERRIDE_ADDRS.len());
         assert!(
             jpn.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
@@ -7977,8 +8121,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 54);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 54);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 56);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 56);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -8153,8 +8297,8 @@ mod tests {
     #[test]
     fn native_60fps_and_crash_guard_override_tables_unique_and_within_limit() {
         use std::collections::BTreeSet;
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 54);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 54);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 56);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 56);
         assert!(KIU_USA_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert!(KIU_EUR_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[44], 0x0030_11BC);
@@ -8891,5 +9035,77 @@ mod tests {
             snap2.lookup_with_hint(0x20FF_E500, &mut hint),
             zakuro_gpu::TagLookup::OutsideArena
         );
+    }
+
+    /// Level travel over 1/30 s of a bullet resting on a floor, the way `LocateProc::Integrate`
+    /// sweeps it: each step stops where its fall meets the floor, then is pulled back.
+    fn grounded_travel(radius: f32, pullback: f32, gravity: f32, speed: f32, fps: u32, fixed: bool) -> f32 {
+        let dt = 1.0 / fps as f32;
+        let (level, clearance) = (speed * dt, radius + 0.01);
+        let mut drop = -0.5 * gravity * dt * dt;
+        if fixed {
+            drop = grounded_bullet_drop(0.0, drop, level, clearance, pullback).expect("grounded");
+        }
+        let hit = clearance / -drop;
+        let step = if hit < 1.0 { level * hit - pullback * level / level.hypot(drop) } else { level };
+        step * (fps / 30) as f32
+    }
+
+    #[test]
+    fn grounded_bullets_travel_as_far_at_60_fps_as_at_30() {
+        // (radius, pullback, gravity, speed)
+        for (radius, pullback, gravity, speed) in [
+            (0.5_f32, 0.25_f32, 3600.0_f32, 528.5_f32), // thunder
+            (0.0, 0.0, 52.2, 120.0),                     // quakeS
+            (0.5, 0.25, 10800.0, 528.0),                 // spike_homing
+            (1.0, 0.5, 3600.0, 300.0),                   // wave
+        ] {
+            let native = grounded_travel(radius, pullback, gravity, speed, 30, false);
+            let broken = grounded_travel(radius, pullback, gravity, speed, 60, false);
+            let fixed = grounded_travel(radius, pullback, gravity, speed, 60, true);
+            assert!(broken / native > 1.9, "g={gravity}: {}x", broken / native);
+            assert!((fixed / native - 1.0).abs() < 0.015, "g={gravity}: {}x", fixed / native);
+        }
+        // Phosphora's pillar, measured in the game at 30 FPS: 4.285 units a step
+        let pillar = grounded_travel(0.5, 0.25, 3600.0, 528.5, 30, false);
+        assert!((pillar - 4.285).abs() < 0.05, "{pillar}");
+    }
+
+    #[test]
+    fn grounded_bullet_drop_leaves_bounces_and_invalid_steps_alone() {
+        let drop = |vertical, term| grounded_bullet_drop(vertical, term, 8.8, 0.51, 0.0);
+        assert_eq!(drop(0.0, -0.5), Some(-2.0));
+        // falls 2*0.1 + 4*0.5 at 30 FPS, 0.1 of it from vy here
+        assert!((drop(-0.1, -0.5).unwrap() + 2.1).abs() < 1e-6);
+        assert!(drop(0.5, -0.5).is_some());
+        assert_eq!(drop(0.6, -0.5), None, "an upward step is a bounce");
+        for (vertical, term) in [(0.0, 0.0), (0.0, 0.5), (0.0, f32::NAN), (f32::NAN, -0.5), (0.0, f32::NEG_INFINITY)] {
+            assert_eq!(drop(vertical, term), None);
+        }
+        // standing still, or a pull that outweighs the fall: never less than the game's own fall
+        assert_eq!(grounded_bullet_drop(0.0, -0.5, 0.0, 0.51, 0.25), Some(-2.0));
+        assert_eq!(grounded_bullet_drop(0.0, -0.5, 8.8, 0.1, 50.0), Some(-0.5));
+    }
+
+    #[test]
+    fn item_ground_physics_claims_its_loop_before_the_gravity_hook_inside_it() {
+        for (addrs, table) in [
+            (&USA_ADDRS, &KIU_USA_OVERRIDE_ADDRS),
+            (&EUR_ADDRS, &KIU_EUR_OVERRIDE_ADDRS),
+            (&JPN_ADDRS, &KIU_JPN_OVERRIDE_ADDRS),
+        ] {
+            let at = |addr: u32| table.iter().position(|&a| a == addr).expect("hooked");
+            assert!(at(addrs.fn_item_ground_physics) < at(addrs.fn_locate_grounded_gravity));
+            assert_eq!(addrs.fn_locate_grounded_gravity - addrs.fn_item_ground_physics, 0xA80);
+        }
+    }
+
+    #[test]
+    fn full_friction_stops_bullets_at_60_fps() {
+        assert!(friction_stops_at_30fps(30.0));
+        assert!(friction_stops_at_30fps(45.0));
+        for partial in [0.0, 29.9, -30.0, f32::NAN, f32::INFINITY] {
+            assert!(!friction_stops_at_30fps(partial));
+        }
     }
 }
