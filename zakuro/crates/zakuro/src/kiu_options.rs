@@ -10362,9 +10362,6 @@ pub fn paint_streetpass_toast_at(
     }
 
     let sp_green = Color32::from_rgb(0x1E, 0x7A, 0x42).gamma_multiply(a);
-    let sp_bright = Color32::from_rgb(0x46, 0xC4, 0x70).gamma_multiply(a);
-    let sp_spec = Color32::from_rgb(0x98, 0xF0, 0xB4).gamma_multiply(a);
-    let sp_dark = Color32::from_rgb(0x12, 0x52, 0x2B).gamma_multiply(a);
     let sp_mint_bg = Color32::from_rgb(0xEA, 0xF5, 0xEC).gamma_multiply(a);
 
     let painter = ctx
@@ -10419,56 +10416,18 @@ pub fn paint_streetpass_toast_at(
         );
     }
 
-    // Left circular medallion with faceted emerald Weapon Gem crystal + StreetPass signal arcs
+    // Left circular medallion with an emerald Weapon Gem + StreetPass signal arcs
     let med_center = pos2(rect.min.x + 44.0, rect.min.y + 34.0);
     let med_r = 22.0_f32;
     painter.circle_filled(med_center, med_r, sp_mint_bg);
 
-    let g = pos2(med_center.x - 2.0, med_center.y + 1.5);
-    let gem_outer = vec![
-        pos2(g.x, g.y - 12.5),
-        pos2(g.x + 9.0, g.y - 4.5),
-        pos2(g.x + 9.0, g.y + 5.5),
-        pos2(g.x, g.y + 12.5),
-        pos2(g.x - 9.0, g.y + 5.5),
-        pos2(g.x - 9.0, g.y - 4.5),
-    ];
-    painter.add(Shape::convex_polygon(gem_outer.clone(), sp_green, Stroke::NONE));
-
-    // Upper bright crown facet
-    let crown = vec![
-        pos2(g.x, g.y - 12.0),
-        pos2(g.x + 8.4, g.y - 4.4),
-        pos2(g.x, g.y - 1.0),
-        pos2(g.x - 8.4, g.y - 4.4),
-    ];
-    painter.add(Shape::convex_polygon(crown, sp_bright, Stroke::NONE));
-
-    // Lower deep shadow facet
-    let base = vec![
-        pos2(g.x - 8.4, g.y + 5.2),
-        pos2(g.x, g.y + 2.0),
-        pos2(g.x + 8.4, g.y + 5.2),
-        pos2(g.x, g.y + 12.0),
-    ];
-    painter.add(Shape::convex_polygon(base, sp_dark, Stroke::NONE));
-
-    // Inner specular table diamond + crisp white glint
-    let inner = vec![
-        pos2(g.x, g.y - 6.2),
-        pos2(g.x + 4.3, g.y),
-        pos2(g.x, g.y + 5.6),
-        pos2(g.x - 4.3, g.y),
-    ];
-    painter.add(Shape::convex_polygon(inner, sp_spec, Stroke::NONE));
-    painter.line_segment(
-        [pos2(g.x - 2.2, g.y - 3.6), pos2(g.x - 0.3, g.y - 5.2)],
-        Stroke::new(1.5, Color32::WHITE.gamma_multiply(a * 0.92)),
+    crate::menus::paint_gem(
+        &painter,
+        med_center + vec2(-3.5, 1.5),
+        vec2(1.5, 1.5),
+        crate::menus::GEM_GREEN,
+        a,
     );
-    painter.add(Shape::closed_line(
-        gem_outer,
-        Stroke::new(1.25, INK.gamma_multiply(a * 0.9)),
-    ));
 
     // Two subtle StreetPass wireless signal arcs in upper-right of the medallion
     let arc_origin = pos2(med_center.x + 3.5, med_center.y - 3.5);

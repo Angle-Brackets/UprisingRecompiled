@@ -121,7 +121,7 @@ struct Trip {
     from: Pos2,
     to: Pos2,
     start: f32,
-    colors: [Color32; 3],
+    colors: [Color32; 2],
     scale: f32,
 }
 
@@ -202,8 +202,8 @@ fn trade_animation(ui: &mut Ui) {
     }
 }
 
-fn spinning_gem(painter: &Painter, at: Pos2, scale: f32, turn: f32, colors: [Color32; 3], alpha: f32) {
-    let squash = 0.35 + 0.65 * (turn * 1.8).cos().abs();
+fn spinning_gem(painter: &Painter, at: Pos2, scale: f32, turn: f32, colors: [Color32; 2], alpha: f32) {
+    let squash = 0.6 + 0.4 * (turn * 1.8).cos().abs();
     paint_gem(painter, at, vec2(scale * squash, scale), colors, alpha);
 }
 
@@ -216,7 +216,7 @@ fn handheld(painter: &Painter, at: Pos2, scale: f32) {
         painter.rect_filled(half, CornerRadius::same(3), PAPER);
         painter.rect_stroke(half, CornerRadius::same(3), line, StrokeKind::Inside);
         let screen = Rect::from_center_size(half.center(), vec2(size.x * screen_w, size.y * 0.6));
-        painter.rect_filled(screen, CornerRadius::same(1), GEM_GREEN[2]);
+        painter.rect_filled(screen, CornerRadius::same(1), Color32::from_rgb(0x98, 0xF0, 0xB4));
     }
 }
 

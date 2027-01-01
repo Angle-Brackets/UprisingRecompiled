@@ -693,40 +693,44 @@ pub(crate) fn parchment_icon_button(ui: &mut egui::Ui, icon: MenuIcon, label: &s
     parchment_button_with(ui, Some(icon), label, size, primary, true)
 }
 
-/// Gem colours for [`paint_gem`]: outline, body, highlight.
+/// Gem colours for [`paint_gem`]: outline and body.
 #[cfg(not(target_os = "horizon"))]
-pub(crate) const GEM_GREEN: [Color32; 3] =
-    [Color32::from_rgb(0x1E, 0x7A, 0x42), Color32::from_rgb(0x46, 0xC4, 0x70), Color32::from_rgb(0x98, 0xF0, 0xB4)];
+pub(crate) const GEM_GREEN: [Color32; 2] = [Color32::from_rgb(0x1E, 0x7A, 0x42), Color32::from_rgb(0x34, 0xB0, 0x5E)];
 #[cfg(not(target_os = "horizon"))]
-const GEM_GREY: [Color32; 3] =
-    [Color32::from_rgb(0x8A, 0x80, 0x77), Color32::from_rgb(0xC4, 0xBB, 0xB0), Color32::from_rgb(0xEA, 0xE3, 0xD8)];
+const GEM_GREY: [Color32; 2] = [Color32::from_rgb(0x8A, 0x80, 0x77), Color32::from_rgb(0xB4, 0xAA, 0x9E)];
 #[cfg(not(target_os = "horizon"))]
-pub(crate) const GEM_BLUE: [Color32; 3] =
-    [Color32::from_rgb(0x1F, 0x4E, 0x9C), Color32::from_rgb(0x4A, 0x8F, 0xE8), Color32::from_rgb(0xA9, 0xD3, 0xFF)];
+pub(crate) const GEM_BLUE: [Color32; 2] = [Color32::from_rgb(0x1F, 0x4E, 0x9C), Color32::from_rgb(0x28, 0x7B, 0xDA)];
 #[cfg(not(target_os = "horizon"))]
-pub(crate) const GEM_YELLOW: [Color32; 3] =
-    [Color32::from_rgb(0x9A, 0x74, 0x0E), Color32::from_rgb(0xEC, 0xC2, 0x3C), Color32::from_rgb(0xFF, 0xEF, 0xA6)];
+pub(crate) const GEM_YELLOW: [Color32; 2] = [Color32::from_rgb(0x9A, 0x74, 0x0E), Color32::from_rgb(0xE2, 0xB0, 0x1E)];
 #[cfg(not(target_os = "horizon"))]
-pub(crate) const GEM_RED: [Color32; 3] =
-    [Color32::from_rgb(0x96, 0x1E, 0x2C), Color32::from_rgb(0xE4, 0x4E, 0x5A), Color32::from_rgb(0xFF, 0xB4, 0xB0)];
+pub(crate) const GEM_RED: [Color32; 2] = [Color32::from_rgb(0x96, 0x1E, 0x2C), Color32::from_rgb(0xDC, 0x3C, 0x4A)];
 
-/// Paints a faceted Weapon Gem, about 11 x 14 points at a scale of 1.
+/// Paints a Weapon Gem like the one on the game's own StreetPass button: an oval lying on its
+/// side, with a white facet line along its upper left. About 14 points across at a scale of 1.
 #[cfg(not(target_os = "horizon"))]
-pub(crate) fn paint_gem(painter: &egui::Painter, center: egui::Pos2, scale: Vec2, colors: [Color32; 3], alpha: f32) {
-    let [outer, mid, hi] = colors.map(|c| c.gamma_multiply(alpha));
-    let at = |x: f32, y: f32| center + Vec2::new(x, y) * scale;
-    let (r_x, r_y) = (5.4, 6.8);
-    let outline = vec![
-        at(0.0, -r_y),
-        at(r_x, -r_y * 0.25),
-        at(r_x * 0.72, r_y * 0.72),
-        at(0.0, r_y),
-        at(-r_x * 0.72, r_y * 0.72),
-        at(-r_x, -r_y * 0.25),
-    ];
-    painter.add(egui::Shape::convex_polygon(outline, mid, egui::Stroke::new(1.2, outer)));
-    let top_facet = vec![at(0.0, 0.8 - r_y), at(r_x * 0.45, -r_y * 0.2), at(0.0, 0.5), at(-r_x * 0.55, -r_y * 0.2)];
-    painter.add(egui::Shape::convex_polygon(top_facet, hi, egui::Stroke::NONE));
+pub(crate) fn paint_gem(painter: &egui::Painter, center: egui::Pos2, scale: Vec2, colors: [Color32; 2], alpha: f32) {
+    const SIZE: f32 = 7.4;
+    let [outer, body] = colors.map(|c| c.gamma_multiply(alpha));
+    let at = |x: f32, y: f32| center + Vec2::new(x, y) * SIZE * scale;
+    // Half-lengths of the oval, and how far its long side leans up to the right.
+    let (long, short) = (1.08, 0.80);
+    let (sin, cos) = 46.0_f32.to_radians().sin_cos();
+    let oval = (0..32)
+        .map(|i| {
+            let (v, u) = (i as f32 * std::f32::consts::TAU / 32.0).sin_cos();
+            let (u, v) = (u * long, v * short);
+            at(u * cos + v * sin, v * cos - u * sin)
+        })
+        .collect();
+    painter.add(egui::Shape::convex_polygon(oval, body, egui::Stroke::new(1.1, outer)));
+
+    let size = SIZE * scale.x.min(scale.y);
+    let line = egui::Stroke::new((size * 0.11).max(0.9), Color32::WHITE.gamma_multiply(alpha));
+    let facet = [(-0.41, 0.46), (-0.62, 0.18), (-0.52, -0.30), (-0.13, -0.66), (0.33, -0.68), (0.55, -0.44)];
+    painter.add(egui::Shape::line(facet.map(|(x, y)| at(x, y)).to_vec(), line));
+    for ((x0, y0), (x1, y1)) in [(facet[1], (-0.78, 0.18)), (facet[2], (-0.61, -0.40)), (facet[4], (0.40, -0.82))] {
+        painter.line_segment([at(x0, y0), at(x1, y1)], line);
+    }
 }
 
 #[cfg(not(target_os = "horizon"))]
