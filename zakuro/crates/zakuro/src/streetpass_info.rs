@@ -160,12 +160,10 @@ fn trade_animation(ui: &mut Ui) {
     }
 
     let trip = |from, to, start, colors, scale| Trip { from, to, start, colors, scale };
-    let arrival = 3.4;
     for trip in [
         trip(you, pool, 0.3, GEM_GREEN, 1.6),
         trip(others[0], pool, 0.9, GEM_YELLOW, 1.1),
         trip(others[2], pool, 1.5, GEM_RED, 1.1),
-        trip(pool, you, arrival - TRIP_SECS, GEM_BLUE, 1.6),
         trip(pool, others[1], 2.9, GEM_GREEN, 1.1),
     ] {
         let p = (t - trip.start) / TRIP_SECS;
@@ -179,22 +177,31 @@ fn trade_animation(ui: &mut Ui) {
         spinning_gem(&painter, at, trip.scale * (0.45 + 0.55 * lift.sqrt()), clock * 1.6, trip.colors, (lift * 4.0).min(1.0));
     }
 
-    // Your new gem pops and stays above your console until the loop restarts.
-    if t >= arrival {
-        let since = t - arrival;
-        let fade = ((LOOP_SECS - t) * 2.5).min(1.0);
-        let pop = 1.0 + 0.5 * (-since * 6.0).exp();
-        let at = you - vec2(0.0, 36.0 + (clock * 2.5).sin() * 2.0);
-        let burst = (since / 0.6).min(1.0);
-        for ray in 0..8 {
-            let angle = ray as f32 * std::f32::consts::TAU / 8.0;
-            let dir = vec2(angle.cos(), angle.sin());
-            painter.line_segment(
-                [at + dir * (11.0 + 9.0 * burst), at + dir * (14.0 + 13.0 * burst)],
-                Stroke::new(1.8, GEM_BLUE[0].gamma_multiply(1.0 - burst)),
-            );
+    // Your new gem is a single gem throughout: it leaves the pool, lands above your console with a
+    // small bounce, and hovers there until the loop restarts.
+    let since = t - 3.4;
+    let p = (1.0 + since / TRIP_SECS).min(1.0);
+    if p >= 0.0 {
+        let eased = p * p * (3.0 - 2.0 * p);
+        let lift = (p * std::f32::consts::PI).sin().max(0.0);
+        let landed = since.max(0.0);
+        let hover = (landed * 2.5).sin() * 2.0;
+        let at = pool.lerp(you - vec2(0.0, 36.0), eased) - vec2(0.0, lift * 18.0 + hover);
+        let grow = 0.45 + 0.55 * (p * 2.5).min(1.0);
+        let bounce = 1.0 + 0.25 * landed * 7.0 * (1.0 - landed * 7.0).exp();
+        let fade = (p * 6.0).min((LOOP_SECS - t) * 2.5).min(1.0);
+        if since > 0.0 && since < 0.6 {
+            let burst = since / 0.6;
+            for ray in 0..8 {
+                let angle = ray as f32 * std::f32::consts::TAU / 8.0;
+                let dir = vec2(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [at + dir * (13.0 + 8.0 * burst), at + dir * (16.0 + 12.0 * burst)],
+                    Stroke::new(1.8, GEM_BLUE[0].gamma_multiply(1.0 - burst)),
+                );
+            }
         }
-        spinning_gem(&painter, at, 1.6 * pop, clock * 0.6, GEM_BLUE, fade);
+        spinning_gem(&painter, at, 1.6 * grow * bounce, clock, GEM_BLUE, fade);
     }
 
     for (x, label) in [(you.x, "You"), (pool.x, "Shared pool"), (others[0].x, "Other players")] {
