@@ -7703,7 +7703,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 );
             });
         let sp = &mut menus.streetpass;
-        let box_text = if sp.box_ready { "Ready" } else { "Visit StreetPass in-game once" };
+        let box_text = if sp.box_ready { "Ready" } else { "Create a gem in StreetPass first" };
         ui.label(
             RichText::new(format!(
                 "Status: {box_text} · Outbox: {} · Staged: {}/50 · Queued: {}",

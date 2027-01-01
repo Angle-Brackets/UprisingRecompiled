@@ -17,9 +17,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kiu_common::streetpass::{
-    base64_decode, base64_encode, inspect_00_sav, is_safe_utf16_unit,
+    activate_guest_streetpass_file,
+    base64_decode, base64_encode, build_synthetic_cec_gem, inspect_00_sav, is_safe_utf16_unit,
     read_guest_cec_ready_state, read_guest_ram_staging_count, validate_and_canonicalize_cec_gem,
-    KIU_CEC_HMAC_KEY, KIU_CEC_PROGRAM_ID, KIU_SAVE00_INBOX_CAP,
+    GIFT_SENDER, GIFT_SKILLS, GIFT_STARS, GIFT_WEAPON_ID, KIU_CEC_HMAC_KEY, KIU_CEC_PRIVATE_ID,
+    KIU_CEC_PROGRAM_ID, KIU_GEM_BODY_SIZE, KIU_SAVE00_INBOX_CAP,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +38,23 @@ const RESIGNAL_COOLDOWN_SECS: u64 = 15;
 const PEER_MAC_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_PEER_MAC_ENTRIES: usize = 64;
 const MAX_TOAST_QUEUE: usize = 16;
+
+/// The only release that hands out the thank-you gem. Later releases no longer grant it,
+/// but still deliver one that was granted here and not collected yet.
+const GIFT_RELEASE: &str = "0.4.4";
+
+/// The [`GIFT_RELEASE`] gem as a signed message.
+fn release_gift_gem() -> Vec<u8> {
+    let mut msg =
+        build_synthetic_cec_gem(GIFT_SENDER, GIFT_WEAPON_ID, &GIFT_STARS, &GIFT_SKILLS, 100.0);
+    // The builder's average intensity (12.5) is above the game's 9.0 maximum.
+    let body_start = cecd::MSG_HEADER_SIZE;
+    let body_end = body_start + KIU_GEM_BODY_SIZE;
+    msg[body_start + 0xB8..body_start + 0xBC].copy_from_slice(&9.0f32.to_le_bytes());
+    let mac = cecd::hmac_sha256(&KIU_CEC_HMAC_KEY, &msg[body_start..body_end]);
+    msg[body_end..].copy_from_slice(&mac);
+    msg
+}
 
 /// Toast message prefix matched by `Menus::draw_toast` for the green `STREETPASS` badge.
 pub const STREETPASS_TOAST_PREFIX: &str = "StreetPass: ";
@@ -149,6 +168,9 @@ pub struct PendingGem {
     pub injected_msg_id: Option<String>,
     #[serde(default)]
     pub last_signal_unix: Option<u64>,
+    /// Built-in gift: delivered even while the relay is off.
+    #[serde(default)]
+    pub gift: bool,
     pub received_at_unix: u64,
 }
 
@@ -166,6 +188,13 @@ struct PersistedState {
     last_sync_unix: u64,
     #[serde(default)]
     last_status: String,
+    /// Set once the [`GIFT_RELEASE`] gem has been queued, so it is never granted twice.
+    #[serde(default)]
+    release_gift_granted: bool,
+    /// The gift, once the game has taken it into memory but not yet written it to `00.SAV`.
+    /// Quitting before then loses it, so the next launch delivers it again.
+    #[serde(default)]
+    unsaved_gift: Option<PendingGem>,
 }
 
 impl Default for PersistedState {
@@ -177,6 +206,8 @@ impl Default for PersistedState {
             next_allowed_unix: 0,
             last_sync_unix: 0,
             last_status: "Ready (opt-in)".to_owned(),
+            release_gift_granted: false,
+            unsaved_gift: None,
         }
     }
 }
@@ -267,6 +298,15 @@ impl StreetPassManager {
         let mut state = load_state(&user_dir);
         if !is_hex_64(&state.sender_token) {
             state.sender_token = generate_sender_token();
+            save_state(&user_dir, &state);
+        }
+        if let Some(mut gift) = state.unsaved_gift.take() {
+            if !inspect_00_sav(&user_dir, program_id).staging_hashes.contains(&gift.gem_hash) {
+                gift.injected_at_unix = None;
+                gift.injected_msg_id = None;
+                gift.last_signal_unix = None;
+                state.pending_gems.push_front(gift);
+            }
             save_state(&user_dir, &state);
         }
         Self {
@@ -378,6 +418,61 @@ impl StreetPassManager {
         }
         self.peer_last_recv.insert(mac, now);
         Some(entry)
+    }
+
+    /// Queues the built-in thank-you gem once per install, only on [`GIFT_RELEASE`].
+    /// Purely local: no network access, and independent of the relay setting.
+    fn grant_release_gift(&mut self, version: &str) {
+        if self.state.release_gift_granted || version != GIFT_RELEASE {
+            return;
+        }
+        let checked = match validate_and_canonicalize_cec_gem(&release_gift_gem()) {
+            Ok(v) => v,
+            Err(reason) => {
+                log::warn!("streetpass: built-in gift gem failed validation: {reason}");
+                return;
+            }
+        };
+        if !self.is_duplicate_hash(&checked.gem_hash) {
+            let queued = self.push_pending(
+                checked.gem_hash.clone(),
+                base64_encode(&checked.canonical_cec),
+                checked.weapon_name().to_owned(),
+                checked.weapon_value,
+                checked.sender_name.clone(),
+                "Gift".to_owned(),
+            );
+            if !queued {
+                return; // Queue full: try again once it has room.
+            }
+            if let Some(gem) = self.state.pending_gems.back_mut() {
+                gem.gift = true;
+            }
+            log::info!("streetpass: queued the v{GIFT_RELEASE} gift gem");
+        }
+        self.state.release_gift_granted = true;
+        save_state(&self.user_dir, &self.state);
+    }
+
+    /// Whether the front of the queue may be delivered now. With the relay off only the
+    /// built-in gift may be, so it is moved ahead of any relay gems still waiting.
+    fn front_deliverable(&mut self, enabled: bool) -> bool {
+        let Some(front) = self.state.pending_gems.front() else {
+            return false;
+        };
+        if enabled || front.gift {
+            return true;
+        }
+        if front.injected_msg_id.is_some() {
+            return false; // Still in the Inbox; keep it at the front until the game takes it.
+        }
+        let Some(pos) = self.state.pending_gems.iter().position(|g| g.gift) else {
+            return false;
+        };
+        if let Some(gem) = self.state.pending_gems.remove(pos) {
+            self.state.pending_gems.push_front(gem);
+        }
+        true
     }
 
     /// Flushes persisted state once after batching multiple peer gems in a frame.
@@ -606,6 +701,15 @@ impl StreetPassManager {
         let mut disk_sav = None;
         if now != self.last_meta_refresh {
             self.last_meta_refresh = now;
+            self.grant_release_gift(&crate::updater::current_version());
+            if self.state.pending_gems.iter().any(|g| g.gift) {
+                // StreetPass inside the game is local; only the relay is opt-in.
+                if let Err(e) =
+                    cecd::create_box(&self.user_dir, KIU_CEC_PROGRAM_ID, KIU_CEC_PRIVATE_ID, &KIU_CEC_HMAC_KEY)
+                {
+                    log::warn!("streetpass: {e}");
+                }
+            }
             self.last_box_ready = cecd::has_box(&self.user_dir, KIU_CEC_PROGRAM_ID);
             self.last_outbox_summary = match cecd::read_outbox_message(&self.user_dir, KIU_CEC_PROGRAM_ID) {
                 Some(raw) => match validate_and_canonicalize_cec_gem(&raw) {
@@ -628,6 +732,10 @@ impl StreetPassManager {
                     save_state(&self.user_dir, &self.state);
                 }
             }
+            if self.state.unsaved_gift.as_ref().is_some_and(|g| sav.staging_hashes.contains(&g.gem_hash)) {
+                self.state.unsaved_gift = None;
+                save_state(&self.user_dir, &self.state);
+            }
             disk_sav = Some(sav);
         }
 
@@ -641,13 +749,18 @@ impl StreetPassManager {
                     .then_some(())
             });
             if consumed.is_some() {
-                self.state.pending_gems.pop_front();
+                self.state.unsaved_gift = self
+                    .state
+                    .pending_gems
+                    .pop_front()
+                    .filter(|g| g.gift)
+                    .or(self.state.unsaved_gift.take());
                 save_state(&self.user_dir, &self.state);
             }
         }
 
         // 4. Safe Inbox injection / idempotent InfoEvent re-signal.
-        if !enabled || self.state.pending_gems.is_empty() {
+        if !self.front_deliverable(enabled) {
             return out;
         }
         if matches!(
@@ -701,7 +814,7 @@ impl StreetPassManager {
         let sav = disk_sav.unwrap_or_else(|| inspect_00_sav(&self.user_dir, self.program_id));
         self.last_staging_count = sav.occupied_slots.max(ram_count);
         if self.last_staging_count >= KIU_SAVE00_INBOX_CAP {
-            if !self.full_toast_shown {
+            if enabled && !self.full_toast_shown {
                 self.full_toast_shown = true;
                 out.notice = Some(format!(
                     "{STREETPASS_TOAST_PREFIX}Gem box full (50/50). Unbox gems to receive more."
@@ -748,6 +861,15 @@ impl StreetPassManager {
             &KIU_CEC_HMAC_KEY,
         ) {
             Ok(msg_id) => {
+                if self.state.pending_gems.front().is_some_and(|g| g.gift) {
+                    activate_guest_streetpass_file(&mut system.memory);
+                    out.received_toasts.push(StreetPassToastEntry {
+                        weapon_name: checked.weapon_name().to_owned(),
+                        weapon_value: checked.weapon_value,
+                        sender_name: checked.sender_name.clone(),
+                        from_together: false,
+                    });
+                }
                 cecd::signal_info_event(system);
                 if let Some(front) = self.state.pending_gems.front_mut() {
                     front.injected_msg_id = Some(hex_8(msg_id));
@@ -794,6 +916,7 @@ impl StreetPassManager {
             injected_at_unix: None,
             injected_msg_id: None,
             last_signal_unix: None,
+            gift: false,
             received_at_unix: now_unix(),
         });
         true
@@ -1083,6 +1206,106 @@ mod tests {
             }
         }
         assert_eq!(mgr.state.pending_gems.len(), MAX_PENDING_GEMS);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_gift_is_the_intended_legal_gem() {
+        let gem = validate_and_canonicalize_cec_gem(&release_gift_gem()).expect("legal gift");
+        assert_eq!(gem.weapon_name(), "Beam Claws");
+        assert_eq!(gem.weapon_value, 245);
+        assert_eq!(gem.sender_name, "Soupa");
+    }
+
+    #[test]
+    fn release_gift_is_granted_once_and_only_on_its_release() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_gift_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+        mgr.grant_release_gift("0.4.3");
+        mgr.grant_release_gift("0.4.5");
+        assert!(mgr.state.pending_gems.is_empty());
+        mgr.grant_release_gift(GIFT_RELEASE);
+        mgr.grant_release_gift(GIFT_RELEASE);
+        assert_eq!(mgr.state.pending_gems.len(), 1);
+
+        // A later release keeps an uncollected gift and still delivers it with the relay off.
+        let mut later = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+        later.grant_release_gift("0.4.5");
+        assert_eq!(later.state.pending_gems.len(), 1);
+        assert!(later.front_deliverable(false));
+
+        // Collected, and its hash long gone from the dedup list: still not granted again.
+        later.state.pending_gems.clear();
+        later.state.exclude_hashes.clear();
+        later.flush_state();
+        let mut again = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+        again.grant_release_gift(GIFT_RELEASE);
+        assert!(again.state.pending_gems.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gift_the_game_never_saved_is_delivered_again() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_gift_lost_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let program = 0x0004_0000_0003_0100;
+        let mut mgr = StreetPassManager::new(dir.clone(), program);
+        mgr.grant_release_gift(GIFT_RELEASE);
+        // The game took the gem from its Inbox, then quit before saving.
+        let mut gift = mgr.state.pending_gems.pop_front().unwrap();
+        gift.injected_msg_id = Some("0102030405060708".to_owned());
+        gift.injected_at_unix = Some(1);
+        mgr.state.unsaved_gift = Some(gift.clone());
+        mgr.flush_state();
+        let again = StreetPassManager::new(dir.clone(), program);
+        assert!(again.state.unsaved_gift.is_none());
+        assert_eq!(again.state.pending_gems.len(), 1);
+        assert!(again.state.pending_gems[0].gift);
+        assert!(again.state.pending_gems[0].injected_msg_id.is_none());
+
+        // Same again, but this time `00.SAV` has it.
+        mgr.state.pending_gems.clear();
+        mgr.state.unsaved_gift = Some(gift);
+        mgr.flush_state();
+        let gem = validate_and_canonicalize_cec_gem(&release_gift_gem()).unwrap();
+        let body = &gem.canonical_cec[gem.canonical_cec.len() - 0x20 - KIU_GEM_BODY_SIZE..];
+        let mut sav = vec![0u8; kiu_common::streetpass::KIU_SAVE00_SIZE];
+        let slot = kiu_common::streetpass::KIU_SAVE00_INBOX_OFF;
+        sav[slot + 4..slot + 0xED].copy_from_slice(&body[4..0xED]);
+        let sav_dir = dir.join("savedata").join(format!("{program:016X}"));
+        fs::create_dir_all(&sav_dir).unwrap();
+        fs::write(sav_dir.join("00.SAV"), sav).unwrap();
+        let saved = StreetPassManager::new(dir.clone(), program);
+        assert!(saved.state.unsaved_gift.is_none());
+        assert!(saved.state.pending_gems.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relay_off_delivers_only_the_gift() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_gift_off_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
+        let peer = build_synthetic_cec_gem("Alice", 0, &[6, 20], &[4, 86, 130], 75.0);
+        assert!(mgr.enqueue_peer_gem(&peer, "Alice").is_some());
+        assert!(!mgr.front_deliverable(false));
+        mgr.grant_release_gift(GIFT_RELEASE);
+
+        // A relay gem already in the Inbox must stay at the front.
+        mgr.state.pending_gems[0].injected_msg_id = Some("0102030405060708".to_owned());
+        assert!(!mgr.front_deliverable(false));
+        assert!(!mgr.state.pending_gems[0].gift);
+        mgr.state.pending_gems[0].injected_msg_id = None;
+
+        assert!(mgr.front_deliverable(false));
+        assert!(mgr.state.pending_gems[0].gift);
+        mgr.state.pending_gems.pop_front();
+        assert!(!mgr.front_deliverable(false));
+        assert!(mgr.front_deliverable(true));
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -17,6 +17,8 @@ use crate::streetpass_tables::{SKILL_PARAMS, STAR_PARAMS, WEAPON_NAMES};
 
 /// Shared cross-region CEC program ID (`MakeProgramId(0x300, 0)`).
 pub const KIU_CEC_PROGRAM_ID: u32 = 0x0003_0000;
+/// Private ID KIU gives its StreetPass box.
+pub const KIU_CEC_PRIVATE_ID: u32 = 0xAABB_CCDD;
 /// Shared cross-region 32-byte HMAC key verified in USA and EUR retail binaries.
 pub const KIU_CEC_HMAC_KEY: [u8; 32] = *b"12345678901234567890123456789012";
 /// Exact Weapon Gem body size in bytes (`0x128`).
@@ -34,6 +36,20 @@ pub const KIU_SAVE00_INBOX_OFF: usize = 0x05D8;
 pub const KIU_SAVE00_INBOX_SLOTS: usize = 100;
 pub const KIU_SAVE00_INBOX_STRIDE: usize = 0xEC;
 pub const KIU_SAVE00_INBOX_CAP: usize = 50;
+
+/// Built-in thank-you gem: Beam Claws, 2.0 ranged / 2.0 melee stars, Speed +2, Health +2,
+/// Shot cancellation +1 (value 245).
+pub const GIFT_SENDER: &str = "Soupa";
+pub const GIFT_WEAPON_ID: u8 = 33;
+pub const GIFT_STARS: [u16; 2] = [4, 20];
+pub const GIFT_SKILLS: [u16; 3] = [84, 70, 191];
+/// Hearts to turn the gift into a weapon. The game's own price for it is 17,300.
+pub const GIFT_HEARTS: f32 = 100.0;
+
+/// Offset of the StreetPass status byte inside `SaveDataMgr` (`00.SAV` `0x05D4`). Bits 4, 5 and 6
+/// say that save file 1, 2 or 3 uses StreetPass; without its bit a file never shows its gems.
+const KIU_SAVE_DATA_MGR_STREETPASS_FLAGS_OFF: u32 = 0x640;
+const KIU_SAVE_DATA_MGR_ACTIVE_FILE_OFF: u32 = 0x518;
 
 /// Global `.bss` pointer to KIU's `cecCecSystem` singleton (`0x00D6_35D8` USA/EUR, `-0x68` JPN).
 pub const KIU_CEC_SYSTEM_GLOBAL: u32 = 0x00D6_35D8;
@@ -623,6 +639,26 @@ pub fn read_guest_ram_staging_count(memory: &mut Memory) -> Option<usize> {
     Some(count)
 }
 
+/// Marks the loaded save file as using StreetPass, as the game does when the player creates
+/// their first gem, unless some file already is. The game saves it with the next gem it stores.
+pub fn activate_guest_streetpass_file(memory: &mut Memory) {
+    let save_mgr = memory.peek32(kiu_bss(KIU_SAVE_DATA_MGR_GLOBAL));
+    if !(0x00D0_0000..0x2000_0000).contains(&save_mgr) || (save_mgr & 3) != 0 {
+        return;
+    }
+    let (mut file, mut flags) = ([0u8; 1], [0u8; 1]);
+    memory.read_bytes(save_mgr.wrapping_add(KIU_SAVE_DATA_MGR_ACTIVE_FILE_OFF), &mut file);
+    let flags_at = save_mgr.wrapping_add(KIU_SAVE_DATA_MGR_STREETPASS_FLAGS_OFF);
+    memory.read_bytes(flags_at, &mut flags);
+    if let Some(flags) = streetpass_flags_activated(flags[0], file[0]) {
+        memory.write_bytes(flags_at, &[flags]);
+    }
+}
+
+fn streetpass_flags_activated(flags: u8, file: u8) -> Option<u8> {
+    (flags & 0x70 == 0 && file < 3).then(|| flags | (0x10 << file))
+}
+
 /// Reads KIU's live `cecCecSystem` (`0x00D6_35D8`) and `cecCecThread` readiness flags.
 /// Only safe to inject & signal `InfoEvent` when `sys_flags` has none of bits
 /// `{0, 1, 2, 3, 6, 7}` set (`0xCF` mask: idle, not terminating/stopped/suspended/busy)
@@ -788,6 +824,15 @@ mod tests {
         let body = read_u32_le(msg, 0x0C) as usize;
         let mac = hmac_sha256(&KIU_CEC_HMAC_KEY, &msg[hdr..hdr + body]);
         msg[hdr + body..hdr + body + HMAC_SIZE].copy_from_slice(&mac);
+    }
+
+    #[test]
+    fn activating_a_file_never_takes_streetpass_from_another() {
+        assert_eq!(streetpass_flags_activated(0x08, 0), Some(0x18));
+        assert_eq!(streetpass_flags_activated(0x08, 1), Some(0x28));
+        assert_eq!(streetpass_flags_activated(0x08, 2), Some(0x48));
+        assert_eq!(streetpass_flags_activated(0x1D, 1), None);
+        assert_eq!(streetpass_flags_activated(0x08, 3), None);
     }
 
     fn base_gem() -> Vec<u8> {

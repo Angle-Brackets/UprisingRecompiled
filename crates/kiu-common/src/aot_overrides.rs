@@ -592,6 +592,8 @@ struct KiuAddresses {
     fn_locate_integrate: u32,
     fn_locate_grounded_gravity: u32,
     fn_locate_friction_alpha: u32,
+    /// Hearts to turn a gem into a weapon, for the built-in StreetPass gift.
+    fn_gem_hearts_cost: u32,
     // Non-overridden guest helpers & return-address / data constants
     fn_opt_ctrl_get_param: u32,
     fn_opt_ctrl_apply_focus: u32,
@@ -630,7 +632,7 @@ impl KiuAddresses {
         usa_addr.wrapping_add_signed(self.bss_delta)
     }
 
-    const fn override_addrs(self) -> [u32; 65] {
+    const fn override_addrs(self) -> [u32; 66] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -698,6 +700,7 @@ impl KiuAddresses {
             self.fn_locate_integrate,
             self.fn_locate_grounded_gravity,
             self.fn_locate_friction_alpha,
+            self.fn_gem_hearts_cost,
         ]
     }
 }
@@ -775,6 +778,7 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_locate_integrate: 0x0040_5B88,
     fn_locate_grounded_gravity: 0x0040_6608,
     fn_locate_friction_alpha: 0x0042_F94C,
+    fn_gem_hearts_cost: 0x002E_6670,
     fn_opt_ctrl_get_param: 0x0032_70EC,
     fn_opt_ctrl_apply_focus: 0x002E_1CF8,
     fn_opt_ctrl_sync_toggles: 0x0031_8DD0,
@@ -877,6 +881,7 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_locate_integrate: 0x0040_5C20,
     fn_locate_grounded_gravity: 0x0040_66A0,
     fn_locate_friction_alpha: 0x0042_F9E4,
+    fn_gem_hearts_cost: 0x002E_6708,
     fn_opt_ctrl_get_param: 0x0032_7184,
     fn_opt_ctrl_apply_focus: 0x002E_1D90,
     fn_opt_ctrl_sync_toggles: 0x0031_8E68,
@@ -979,6 +984,7 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_locate_integrate: 0x0040_5A80,
     fn_locate_grounded_gravity: 0x0040_6500,
     fn_locate_friction_alpha: 0x0042_F844,
+    fn_gem_hearts_cost: 0x002E_6574,
     fn_opt_ctrl_get_param: 0,
     fn_opt_ctrl_apply_focus: 0,
     fn_opt_ctrl_sync_toggles: 0,
@@ -1027,9 +1033,9 @@ impl KiuRegion for Jpn {
     const ADDRS: KiuAddresses = JPN_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 65] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 65] = EUR_ADDRS.override_addrs();
-pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 65] = JPN_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 66] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 66] = EUR_ADDRS.override_addrs();
+pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 66] = JPN_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -1046,7 +1052,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 65] {
+const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 66] {
     [
         (R::ADDRS.fn_on_foot_mode, override_006ea040::<R>),
         (R::ADDRS.fn_flying_mode, override_00a3edcc::<R>),
@@ -1113,30 +1119,31 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 65] {
         (R::ADDRS.fn_locate_integrate, override_00405b88::<R>),
         (R::ADDRS.fn_locate_grounded_gravity, override_00406608::<R>),
         (R::ADDRS.fn_locate_friction_alpha, override_0042f94c::<R>),
+        (R::ADDRS.fn_gem_hearts_cost, override_002e6670::<R>),
     ]
 }
 
-const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 72] {
+const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 73] {
     let base = overrides_for_region::<R>();
-    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 72];
+    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 73];
     let mut i = 0;
-    while i < 65 {
+    while i < 66 {
         out[i] = base[i];
         i += 1;
     }
-    out[65] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
-    out[66] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
-    out[67] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
-    out[68] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
-    out[69] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
-    out[70] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
-    out[71] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
+    out[66] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
+    out[67] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
+    out[68] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
+    out[69] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
+    out[70] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
+    out[71] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
+    out[72] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
     out
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 72] = overrides_with_extra::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 72] = overrides_with_extra::<Eur>();
-const JPN_OVERRIDES: [(u32, OverrideFn); 65] = overrides_for_region::<Jpn>();
+const USA_OVERRIDES: [(u32, OverrideFn); 73] = overrides_with_extra::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 73] = overrides_with_extra::<Eur>();
+const JPN_OVERRIDES: [(u32, OverrideFn); 66] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
@@ -7909,6 +7916,49 @@ def_override!(fn override_disp_string_draw<R: KiuRegion>(aot_ctx: *mut AotExecCo
     }
 });
 
+/// Whether the weapon at `weapon` is the built-in StreetPass gift, still inside its gem: the exact
+/// stats, and the sender's name `0x34` before them.
+unsafe fn is_gift_gem_weapon(ctx: &mut Context, weapon: u32) -> bool {
+    use crate::streetpass::{GIFT_SENDER, GIFT_SKILLS, GIFT_STARS, GIFT_WEAPON_ID};
+    let Some(sender) = weapon.checked_sub(0x34) else {
+        return false;
+    };
+    if !valid_kiu_ptr_range(sender, 0x54) {
+        return false;
+    }
+    // category, index and the gem bit
+    let (cat, idx) = (GIFT_WEAPON_ID as u32 / 12, GIFT_WEAPON_ID as u32 % 12);
+    let id = (cat << 10) | (idx << 15) | 0x0008_0000;
+    if unsafe { mem_read32(ctx, weapon + 4) } & 0x000F_FC00 != id {
+        return false;
+    }
+    let halves = |ctx: &mut Context, at: u32, want: &mut dyn Iterator<Item = u16>, n: u32| {
+        (0..n).all(|i| unsafe { mem_read16(ctx, at + i * 2) } == want.next().unwrap_or(0))
+    };
+    halves(ctx, weapon + 8, &mut GIFT_STARS.into_iter(), 6)
+        && halves(ctx, weapon + 20, &mut GIFT_SKILLS.into_iter(), 6)
+        && halves(ctx, sender, &mut GIFT_SENDER.encode_utf16(), GIFT_SENDER.len() as u32 + 1)
+}
+
+// `fn_gem_hearts_cost` (`0x002E_6670` USA / `0x002E_6708` EUR / `0x002E_6574` JPN): `r0` points at
+// a weapon pointer, the price comes back in `s0`. The gem list shows it, checks the player can
+// afford it and charges it through here; shop and sell prices do not use it.
+def_override!(fn override_002e6670<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        let ctx = &mut (*aot_ctx).ctx;
+        let holder = ctx.r[0];
+        if valid_kiu_ptr_range(holder, 4) {
+            let weapon = mem_read32(ctx, holder);
+            if is_gift_gem_weapon(ctx, weapon) {
+                vfp_set_s(ctx, 0, crate::streetpass::GIFT_HEARTS);
+                return_to_lr(ctx);
+                return;
+            }
+        }
+        call_original(aot_ctx, orig_body, R::ADDRS.fn_gem_hearts_cost);
+    }
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8131,8 +8181,8 @@ mod tests {
             0x002E_14DC,
         ];
         let usa = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
-        assert_eq!(usa.len(), 72);
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 65);
+        assert_eq!(usa.len(), 73);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 66);
         assert!(
             usa.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
@@ -8142,7 +8192,7 @@ mod tests {
             assert_eq!(usa[i].0, addr);
         }
         for (offset, &addr) in usa_extra.iter().enumerate() {
-            assert_eq!(usa[65 + offset].0, addr);
+            assert_eq!(usa[66 + offset].0, addr);
         }
         let usa_set: std::collections::BTreeSet<u32> = usa.iter().map(|&(a, _)| a).collect();
         assert_eq!(usa_set.len(), usa.len(), "duplicate USA override addr");
@@ -8160,8 +8210,8 @@ mod tests {
             0x002E_1574,
         ];
         let eur = overrides_for(KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH);
-        assert_eq!(eur.len(), 72);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 65);
+        assert_eq!(eur.len(), 73);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 66);
         assert!(
             eur.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
@@ -8172,8 +8222,8 @@ mod tests {
             assert_ne!(eur[i].0, usa[i].0);
         }
         for (offset, &addr) in eur_extra.iter().enumerate() {
-            assert_eq!(eur[65 + offset].0, addr);
-            assert_ne!(eur[65 + offset].0, usa[65 + offset].0);
+            assert_eq!(eur[66 + offset].0, addr);
+            assert_ne!(eur[66 + offset].0, usa[66 + offset].0);
         }
         let eur_set: std::collections::BTreeSet<u32> = eur.iter().map(|&(a, _)| a).collect();
         assert_eq!(eur_set.len(), eur.len(), "duplicate EUR override addr");
@@ -8182,7 +8232,7 @@ mod tests {
         }
 
         let jpn = overrides_for(KIU_JPN_PROGRAM_ID, 0xDEAD_BEEF);
-        assert_eq!(jpn.len(), 65);
+        assert_eq!(jpn.len(), 66);
         assert_eq!(jpn.len(), KIU_JPN_OVERRIDE_ADDRS.len());
         assert!(
             jpn.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
@@ -8697,8 +8747,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 65);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 65);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 66);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 66);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -8873,8 +8923,8 @@ mod tests {
     #[test]
     fn native_60fps_and_crash_guard_override_tables_unique_and_within_limit() {
         use std::collections::BTreeSet;
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 65);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 65);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 66);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 66);
         assert!(KIU_USA_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert!(KIU_EUR_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[44], 0x0030_11BC);
@@ -9213,6 +9263,31 @@ mod tests {
             assert!(at(addrs.fn_locate_integrate) < at(addrs.fn_locate_grounded_gravity));
             assert_eq!(addrs.fn_locate_grounded_gravity - addrs.fn_locate_integrate, 0xA80);
         }
+    }
+
+    #[test]
+    fn only_the_gift_gem_is_cheap_to_open() {
+        use crate::streetpass::{build_synthetic_cec_gem, GIFT_SKILLS, GIFT_STARS, GIFT_WEAPON_ID};
+        let mut backing = vec![0u8; 0x1000];
+        let mut pages = vec![std::ptr::null_mut::<u8>(); 1 << 20];
+        let base: u32 = 0x0800_0000;
+        pages[(base >> 12) as usize] = backing.as_mut_ptr();
+        let mut ctx: Context = unsafe { std::mem::zeroed() };
+        ctx.read_pages = pages.as_ptr();
+        ctx.write_pages = pages.as_ptr();
+        // Each gem's 296-byte body sits after the message header; its weapon is at +0xCC.
+        let mut cheap = |sender: &str, weapon: u8, stars: &[u16], skills: &[u16]| {
+            let msg = build_synthetic_cec_gem(sender, weapon, stars, skills, 0.0);
+            backing[0x100..0x200].copy_from_slice(&msg[0x70..0x170]);
+            unsafe { is_gift_gem_weapon(&mut ctx, base + 0x100 + 0xCC) }
+        };
+        assert!(cheap("Soupa", GIFT_WEAPON_ID, &GIFT_STARS, &GIFT_SKILLS));
+        assert!(!cheap("Soup", GIFT_WEAPON_ID, &GIFT_STARS, &GIFT_SKILLS));
+        assert!(!cheap("Soupas", GIFT_WEAPON_ID, &GIFT_STARS, &GIFT_SKILLS));
+        assert!(!cheap("Soupa", GIFT_WEAPON_ID + 1, &GIFT_STARS, &GIFT_SKILLS));
+        assert!(!cheap("Soupa", GIFT_WEAPON_ID, &[12, 20], &GIFT_SKILLS));
+        assert!(!cheap("Soupa", GIFT_WEAPON_ID, &GIFT_STARS, &[84, 70, 191, 64]));
+        assert!(!unsafe { is_gift_gem_weapon(&mut ctx, 0) });
     }
 
     #[test]

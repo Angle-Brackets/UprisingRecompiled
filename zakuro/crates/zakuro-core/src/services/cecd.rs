@@ -474,6 +474,37 @@ pub fn has_box(user_dir: &Path, program_id: u32) -> bool {
     parse_box_info(&inbox_info).is_ok()
 }
 
+/// Creates the empty StreetPass box KIU would create with the player's first gem, so it can
+/// receive gems before that. An existing box is left alone.
+pub fn create_box(
+    user_dir: &Path,
+    program_id: u32,
+    private_id: u32,
+    hmac_key: &[u8; 32],
+) -> Result<(), String> {
+    if has_box(user_dir, program_id) {
+        return Ok(());
+    }
+    let root = cecd_root(user_dir);
+    let mut info = vec![0u8; MBOX_INFO_SIZE];
+    info[0x00..0x02].copy_from_slice(&MBOX_INFO_MAGIC.to_le_bytes());
+    info[0x04..0x08].copy_from_slice(&program_id.to_le_bytes());
+    info[0x08..0x0C].copy_from_slice(&private_id.to_le_bytes());
+    info[0x0C..0x0E].copy_from_slice(&[1, 1]);
+    info[0x10..0x30].copy_from_slice(hmac_key);
+    info[0x34..0x40].copy_from_slice(&current_cec_timestamp());
+    let inbox = BoxInfo {
+        max_batch_size: 0, // as KIU writes it
+        ..BoxInfo::default_for(false)
+    };
+    open_and_write(&root, program_id, 3, &inbox.encode())
+        .and_then(|()| open_and_write(&root, program_id, 4, &BoxInfo::default_for(true).encode()))
+        .and_then(|()| open_and_write(&root, program_id, 5, &encode_outbox_index(&[])))
+        // last: this is what makes the box count as created
+        .and_then(|()| open_and_write(&root, program_id, 2, &info))
+        .map_err(|code| format!("cecd box creation failed (0x{code:08X})"))
+}
+
 /// Returns `true` when `msg_id` is currently present in both the Inbox directory
 /// and parsed `BoxInfo_____` for `program_id`.
 pub fn inbox_has_message(user_dir: &Path, program_id: u32, msg_id: [u8; 8]) -> bool {
@@ -1240,6 +1271,21 @@ mod tests {
             hex,
             "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
         );
+    }
+
+    #[test]
+    fn created_box_takes_a_message_and_an_existing_box_is_kept() {
+        let dir = unique_tmp_dir("create_box");
+        let pid = 0x0003_0000;
+        let key = [7u8; 32];
+        create_box(&dir, pid, 0xAABB_CCDD, &key).unwrap();
+        assert!(has_box(&dir, pid));
+        assert_eq!(load_mbox_list(&cecd_root(&dir)), ["00030000"]);
+        assert!(read_outbox_message(&dir, pid).is_none());
+        let id = inject_inbox_message(&dir, pid, &build_sample_msg(&[1, 2, 3, 4]), &key).unwrap();
+        create_box(&dir, pid, 0xAABB_CCDD, &key).unwrap();
+        assert!(inbox_has_message(&dir, pid, id));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
