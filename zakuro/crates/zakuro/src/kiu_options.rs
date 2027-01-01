@@ -7622,7 +7622,13 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
     #[cfg(not(target_os = "horizon"))]
     if kiu_mode {
         menus.streetpass.enabled = settings.streetpass_enabled;
-        plate(ui, "STREETPASS WEAPON GEMS");
+        ui.horizontal(|ui| {
+            plate(ui, "STREETPASS WEAPON GEMS");
+            if info_button(ui).clicked() {
+                menus.streetpass_info_open = true;
+            }
+        });
+        ui.add_space(2.0);
         egui::Grid::new("kiu_system_streetpass_grid")
             .num_columns(2)
             .min_col_width(col_w)
@@ -7637,9 +7643,6 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                             ui.spacing_mut().item_spacing.x = 8.0;
                             let resp = ui.checkbox(&mut settings.streetpass_enabled, "");
                             menus.streetpass.enabled = settings.streetpass_enabled;
-                            if parchment_button(ui, "How It Works", vec2(120.0, 28.0), false).clicked() {
-                                menus.streetpass_info_open = true;
-                            }
                             if let Some(total) = menus.streetpass.gems_traded_text() {
                                 crate::menus::streetpass_total_pill(ui, settings.streetpass_enabled, &total);
                             }
@@ -8941,6 +8944,31 @@ fn plate(ui: &mut Ui, name: &str) {
     ui.painter()
         .galley(pos2(rect.min.x + pad + slant / 2.0, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
     ui.add_space(4.0);
+}
+
+/// A small round (i) button to sit beside a [`plate`].
+#[cfg(not(target_os = "horizon"))]
+fn info_button(ui: &mut Ui) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+    let center = rect.center();
+    let (fill, stroke) = if response.is_pointer_button_down_on() {
+        (Color32::from_rgb(236, 200, 120), Stroke::new(1.8, RED))
+    } else if response.has_focus() {
+        (Color32::from_rgb(252, 224, 146), Stroke::new(2.0, RED))
+    } else if response.hovered() {
+        (Color32::from_rgb(248, 232, 190), Stroke::new(1.8, RED))
+    } else {
+        (Color32::from_rgb(252, 248, 240), Stroke::new(1.4, INK))
+    };
+    let painter = ui.painter();
+    painter.circle(center, 8.5, fill, stroke);
+    painter.circle_filled(center - vec2(0.0, 3.9), 1.25, INK);
+    painter.line_segment([center - vec2(0.0, 1.2), center + vec2(0.0, 4.6)], Stroke::new(1.9, INK));
+    if response.clicked() {
+        crate::ui_sfx::emit(ui.ctx(), crate::ui_sfx::UiSfxKind::Click);
+    }
+    crate::pad_nav::record_settings_row(ui.ctx(), response.id);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Dark ink advice strip at the foot of the parchment card.
