@@ -665,10 +665,7 @@ pub fn read_active_menu_id(memory: &mut Memory) -> Option<(u32, u8)> {
 /// `TopOnly` for `LARGE_TOP_DEBOUNCE_FRAMES` and snapping mid-fade-in.
 #[inline]
 fn is_known_unmerged_dual_menu(menu_id: u8) -> bool {
-    matches!(
-        menu_id,
-        7 | 19..=25 | 30 | 35 | 38..=41 | 46..=48 | 50 | 52 | 54 | 56..=58
-    )
+    matches!(menu_id, 7 | 19..=25 | 35 | 38..=41 | 46..=48 | 50 | 52 | 54)
 }
 
 /// Returns `true` strictly while KIU's `CommonWindow` is showing the Midstage Progress

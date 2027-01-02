@@ -293,17 +293,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_menu_boards_parse_all_twenty_three_screens() {
+    fn embedded_menu_boards_parse_all_twenty_seven_screens() {
         let reg = MenuBoardRegistry::parse_toml(EMBEDDED_MENU_BOARDS_TOML)
             .expect("embedded menu_boards.toml must parse");
-        assert_eq!(reg.len(), 23);
+        assert_eq!(reg.len(), 27);
         for id in [
-            8u8, 10, 11, 12, 13, 16, 17, 19, 21, 22, 23, 24, 36, 38, 39, 40, 41, 46, 47, 48, 50,
-            54, 212,
+            8u8, 10, 11, 12, 13, 16, 17, 19, 21, 22, 23, 24, 30, 36, 38, 39, 40, 41, 46, 47, 48,
+            50, 54, 56, 57, 58, 212,
         ] {
             let spec = reg.get(id).expect("board missing");
             assert!(!spec.name.is_empty());
             assert!(!spec.rules.is_empty());
+        }
+        // Boss Battles Results screens use collision-free green chroma, no hover, and tap-anywhere dismiss.
+        for id in [30u8, 56, 57, 58] {
+            let spec = reg.get(id).expect("boss battles board missing");
+            assert_eq!(spec.chroma_key, zakuro_gpu::ChromaKey::Green);
+            assert!(!spec.hover_safe);
+            assert_eq!(
+                touch_on_menu_board(1280, 720, 426.66666, false, &spec, false, false, 640.0, 360.0),
+                Some((160, 120))
+            );
+            assert_eq!(
+                touch_on_menu_board(1280, 720, 426.66666, false, &spec, false, false, 40.0, 40.0),
+                Some((10, 13))
+            );
         }
     }
 

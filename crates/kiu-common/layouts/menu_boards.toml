@@ -1784,3 +1784,149 @@ action = { type = "transform", scale_x = 0.405, scale_y = 0.54, offset_x = 98.0,
 screen = "bottom"
 model = "*"
 action = { type = "transform", scale_x = 0.405, scale_y = 0.54, offset_x = 98.0, offset_y = 12.0, pivot = { kind = "center" }, touch_box = [0.0, 0.0, 320.0, 240.0] }
+
+# ---------------------------------------------------------------------------
+# MenuID 30 — Boss Battles Game Over (300.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 30
+name = "Boss Battles Game Over"
+# Green chroma key yields clean AA edges on monochrome white stat text and zero color collisions.
+chroma_key = "green"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.0
+hover_safe = false
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBoverBt0000"
+action = { type = "hide" }
+
+# Place white stats text (Time / Bosses Defeated / Last Boss) cleanly in the lower-left black space.
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.5625, scale_y = 0.75, offset_x = -62.0, offset_y = -18.0, pivot = { kind = "center" } }
+
+# ---------------------------------------------------------------------------
+# MenuID 56 — Boss Battles Clear: Easy (560.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 56
+name = "Boss Battles Clear (Easy)"
+chroma_key = "green"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.0
+hover_safe = false
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_B0000"
+action = { type = "hide" }
+
+# Hide bottom exit fade plane so top's NN_U0003 handles the full 16:9 fade cleanly.
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_B1006"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_U0003"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = -68.0, offset_y = 56.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = -68.0, offset_y = 42.0, pivot = { kind = "center" } }
+
+# ---------------------------------------------------------------------------
+# MenuID 57 — Boss Battles Clear: Normal (570.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 57
+name = "Boss Battles Clear (Normal)"
+chroma_key = "green"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.0
+hover_safe = false
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_B0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_B1006"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_U0003"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = -68.0, offset_y = 56.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.45, scale_y = 0.60, offset_x = -68.0, offset_y = 42.0, pivot = { kind = "center" } }
+
+# ---------------------------------------------------------------------------
+# MenuID 58 — Boss Battles Clear: Hard (580.zrc)
+# ---------------------------------------------------------------------------
+[[boards]]
+menu_id = 58
+name = "Boss Battles Clear (Hard)"
+chroma_key = "green"
+bot_rect = [0.0, 0.0, 426.66666, 240.0]
+modal_dim = 0.0
+hover_safe = false
+
+[[boards.rules]]
+screen = "top"
+model = "*"
+action = { type = "keep" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_B0000"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_B1006"
+action = { type = "hide" }
+
+[[boards.rules]]
+screen = "bottom"
+model = "BBclearBt0000"
+node = "NN_U0003"
+action = { type = "transform", scale_x = 0.4875, scale_y = 0.65, offset_x = 0.0, offset_y = 62.0, pivot = { kind = "center" } }
+
+[[boards.rules]]
+screen = "bottom"
+model = "*"
+action = { type = "transform", scale_x = 0.4875, scale_y = 0.65, offset_x = 0.0, offset_y = 44.0, pivot = { kind = "center" } }

@@ -594,7 +594,10 @@ struct KiuAddresses {
     fn_locate_friction_alpha: u32,
     /// Hearts to turn a gem into a weapon, for the built-in StreetPass gift.
     fn_gem_hearts_cost: u32,
+    /// Together Root (`MenuOnlineTop::OnInit`) — dummies out Far Away while Pretendo Online is unimplemented.
+    fn_online_top_init: u32,
     // Non-overridden guest helpers & return-address / data constants
+    fn_online_top_get_param: u32,
     fn_opt_ctrl_get_param: u32,
     fn_opt_ctrl_apply_focus: u32,
     fn_opt_ctrl_sync_toggles: u32,
@@ -632,7 +635,7 @@ impl KiuAddresses {
         usa_addr.wrapping_add_signed(self.bss_delta)
     }
 
-    const fn override_addrs(self) -> [u32; 66] {
+    const fn override_addrs(self) -> [u32; 67] {
         [
             self.fn_on_foot_mode,
             self.fn_flying_mode,
@@ -701,6 +704,7 @@ impl KiuAddresses {
             self.fn_locate_grounded_gravity,
             self.fn_locate_friction_alpha,
             self.fn_gem_hearts_cost,
+            self.fn_online_top_init,
         ]
     }
 }
@@ -779,6 +783,8 @@ const USA_ADDRS: KiuAddresses = KiuAddresses {
     fn_locate_grounded_gravity: 0x0040_6608,
     fn_locate_friction_alpha: 0x0042_F94C,
     fn_gem_hearts_cost: 0x002E_6670,
+    fn_online_top_init: 0x0027_DAD0,
+    fn_online_top_get_param: 0x0035_2E30,
     fn_opt_ctrl_get_param: 0x0032_70EC,
     fn_opt_ctrl_apply_focus: 0x002E_1CF8,
     fn_opt_ctrl_sync_toggles: 0x0031_8DD0,
@@ -882,6 +888,8 @@ const EUR_ADDRS: KiuAddresses = KiuAddresses {
     fn_locate_grounded_gravity: 0x0040_66A0,
     fn_locate_friction_alpha: 0x0042_F9E4,
     fn_gem_hearts_cost: 0x002E_6708,
+    fn_online_top_init: 0x0027_DB50,
+    fn_online_top_get_param: 0x0035_2EC8,
     fn_opt_ctrl_get_param: 0x0032_7184,
     fn_opt_ctrl_apply_focus: 0x002E_1D90,
     fn_opt_ctrl_sync_toggles: 0x0031_8E68,
@@ -985,6 +993,8 @@ const JPN_ADDRS: KiuAddresses = KiuAddresses {
     fn_locate_grounded_gravity: 0x0040_6500,
     fn_locate_friction_alpha: 0x0042_F844,
     fn_gem_hearts_cost: 0x002E_6574,
+    fn_online_top_init: 0x0027_DA20,
+    fn_online_top_get_param: 0x0035_2D28,
     fn_opt_ctrl_get_param: 0,
     fn_opt_ctrl_apply_focus: 0,
     fn_opt_ctrl_sync_toggles: 0,
@@ -1033,9 +1043,9 @@ impl KiuRegion for Jpn {
     const ADDRS: KiuAddresses = JPN_ADDRS;
 }
 
-pub const KIU_USA_OVERRIDE_ADDRS: [u32; 66] = USA_ADDRS.override_addrs();
-pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 66] = EUR_ADDRS.override_addrs();
-pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 66] = JPN_ADDRS.override_addrs();
+pub const KIU_USA_OVERRIDE_ADDRS: [u32; 67] = USA_ADDRS.override_addrs();
+pub const KIU_EUR_OVERRIDE_ADDRS: [u32; 67] = EUR_ADDRS.override_addrs();
+pub const KIU_JPN_OVERRIDE_ADDRS: [u32; 67] = JPN_ADDRS.override_addrs();
 
 pub fn default_plugin_state() -> PluginState {
     let mut state = PluginState::default();
@@ -1052,7 +1062,7 @@ pub fn aot_compile_options(program_id: u64) -> CompileOptions {
     }
 }
 
-const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 66] {
+const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 67] {
     [
         (R::ADDRS.fn_on_foot_mode, override_006ea040::<R>),
         (R::ADDRS.fn_flying_mode, override_00a3edcc::<R>),
@@ -1120,30 +1130,31 @@ const fn overrides_for_region<R: KiuRegion>() -> [(u32, OverrideFn); 66] {
         (R::ADDRS.fn_locate_grounded_gravity, override_00406608::<R>),
         (R::ADDRS.fn_locate_friction_alpha, override_0042f94c::<R>),
         (R::ADDRS.fn_gem_hearts_cost, override_002e6670::<R>),
+        (R::ADDRS.fn_online_top_init, override_online_top_init::<R>),
     ]
 }
 
-const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 73] {
+const fn overrides_with_extra<R: KiuRegion>() -> [(u32, OverrideFn); 74] {
     let base = overrides_for_region::<R>();
-    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 73];
+    let mut out = [(0u32, override_idol_viewer_back::<R> as OverrideFn); 74];
     let mut i = 0;
-    while i < 66 {
+    while i < 67 {
         out[i] = base[i];
         i += 1;
     }
-    out[66] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
-    out[67] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
-    out[68] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
-    out[69] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
-    out[70] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
-    out[71] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
-    out[72] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
+    out[67] = (R::ADDRS.fn_idol_viewer_back, override_idol_viewer_back::<R>);
+    out[68] = (R::ADDRS.fn_idol_viewer_pad_b, override_idol_viewer_pad_b::<R>);
+    out[69] = (R::ADDRS.fn_opt_ctrl_init, override_opt_ctrl_init::<R>);
+    out[70] = (R::ADDRS.fn_opt_ctrl_on_b, override_opt_ctrl_on_b::<R>);
+    out[71] = (R::ADDRS.fn_opt_other_init, override_opt_other_init::<R>);
+    out[72] = (R::ADDRS.fn_opt_ctrl_on_a, override_opt_ctrl_on_a::<R>);
+    out[73] = (R::ADDRS.fn_opt_ctrl_on_touch, override_opt_ctrl_on_touch::<R>);
     out
 }
 
-const USA_OVERRIDES: [(u32, OverrideFn); 73] = overrides_with_extra::<Usa>();
-const EUR_OVERRIDES: [(u32, OverrideFn); 73] = overrides_with_extra::<Eur>();
-const JPN_OVERRIDES: [(u32, OverrideFn); 66] = overrides_for_region::<Jpn>();
+const USA_OVERRIDES: [(u32, OverrideFn); 74] = overrides_with_extra::<Usa>();
+const EUR_OVERRIDES: [(u32, OverrideFn); 74] = overrides_with_extra::<Eur>();
+const JPN_OVERRIDES: [(u32, OverrideFn); 67] = overrides_for_region::<Jpn>();
 
 pub fn overrides_for(program_id: u64, text_hash: u64) -> &'static [(u32, OverrideFn)] {
     match (program_id, text_hash) {
@@ -7313,7 +7324,13 @@ def_override!(fn override_idol_viewer_pad_b<R: KiuRegion>(aot_ctx: *mut AotExecC
 });
 
 const KIU_GAME_INFO_GLOBAL_AOT: u32 = 0x00D6_36B4;
+const KIU_MENU_BODY_MGR_GLOBAL_AOT: u32 = 0x00D6_3734;
 const KIU_MENU_WORK_KEY_AOT: u32 = 0x00D7_681C;
+
+/// Together -> Far Away (Nintendo Network / Friends List `MenuID 29`) is dummied out
+/// while Pretendo Online is unimplemented. Whenever Pretendo Online support is added,
+/// set this to `false` (or remove the `fn_online_top_init` hook) to bring Far Away back.
+const DUMMY_OUT_TOGETHER_FAR_AWAY: bool = true;
 
 /// Copies a KIU `HashString` (`+0x00` hash, `+0x04` `char*` to inline buffer) without
 /// clobbering the destination's self-referential `char*` pointer.
@@ -7673,6 +7690,142 @@ def_override!(fn override_opt_other_init<R: KiuRegion>(aot_ctx: *mut AotExecCont
                         }
                     }
                 }
+                (*aot_ctx).ctx.r = saved_r;
+            }
+        }
+    }
+});
+
+/// Patches `MenuOnlineTop`'s in-RAM D-pad navigation list (`param + 0x3B4`) to bypass
+/// `InternetMatch` (Far Away) and close navigation within `{LocalMatch, Equip, Return}`.
+/// Re-enabled automatically if `DUMMY_OUT_TOGETHER_FAR_AWAY` is set to `false` once
+/// Pretendo Online support is added.
+unsafe fn patch_online_top_nav_list(
+    ctx: &mut Context,
+    list_ptr: u32,
+    local_hs: u32,
+    equip_hs: u32,
+    return_hs: u32,
+) {
+    if !valid_kiu_ptr(list_ptr) {
+        return;
+    }
+    unsafe {
+        let local_hash = mem_read32(ctx, local_hs);
+        let equip_hash = mem_read32(ctx, equip_hs);
+        let return_hash = mem_read32(ctx, return_hs);
+        let sentinel = mem_read32(ctx, list_ptr);
+        let mut node = mem_read32(ctx, list_ptr.wrapping_add(4));
+        for _ in 0..32 {
+            if !valid_kiu_ptr(node) || node == sentinel {
+                break;
+            }
+            let item = mem_read32(ctx, node);
+            if valid_kiu_ptr(item) && item != sentinel {
+                let body_hash = mem_read32(ctx, item.wrapping_add(0x0C));
+                if body_hash == local_hash {
+                    // up (+0x90), upRight (+0xE8), upLeft (+0x114) -> Equip
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0x90), equip_hs);
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0xE8), equip_hs);
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0x114), equip_hs);
+                } else if body_hash == equip_hash {
+                    // down (+0xBC), downRight (+0x140) -> LocalMatch (Nearby)
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0xBC), local_hs);
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0x140), local_hs);
+                } else if body_hash == return_hash {
+                    // down (+0xBC), downRight (+0x140), downLeft (+0x16C) -> LocalMatch (Nearby)
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0xBC), local_hs);
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0x140), local_hs);
+                    copy_hash_string_in_place(ctx, item.wrapping_add(0x16C), local_hs);
+                }
+            }
+            node = mem_read32(ctx, node.wrapping_add(4));
+        }
+    }
+}
+
+// `MenuOnlineTop::OnInit(r0=self)`:
+// Dummies out Together -> Far Away (`InternetMatch`, unused 3DS Nintendo Network /
+// Friends List `MenuID 29`) while Pretendo Online is unimplemented. Whenever Pretendo
+// Online support is added, set `DUMMY_OUT_TOGETHER_FAR_AWAY = false` (or remove this
+// hook) to bring Far Away back.
+def_override!(fn override_online_top_init<R: KiuRegion>(aot_ctx: *mut AotExecContext, orig_body: *const u8) {
+    unsafe {
+        if !DUMMY_OUT_TOGETHER_FAR_AWAY {
+            let _ = call_original(aot_ctx, orig_body, R::ADDRS.fn_online_top_init);
+            return;
+        }
+        let self_ptr = (*aot_ctx).ctx.r[0];
+        let game_info = mem_read32(&mut (*aot_ctx).ctx, R::ADDRS.bss(KIU_GAME_INFO_GLOBAL_AOT));
+        if valid_kiu_ptr(game_info) {
+            let idx_addr = game_info.wrapping_add(0x2B4E0);
+            // Default saved selection 0 is InternetMatch (Far Away); redirect to 1 (Nearby).
+            if mem_read32(&mut (*aot_ctx).ctx, idx_addr) == 0 {
+                mem_write32(&mut (*aot_ctx).ctx, idx_addr, 1);
+            }
+        }
+
+        let completed = call_original_with_budget(aot_ctx, orig_body, R::ADDRS.fn_online_top_init, 2_000_000);
+        if completed && valid_kiu_ptr(self_ptr) {
+            let saved_r = (*aot_ctx).ctx.r;
+            let owner_actor = mem_read32(&mut (*aot_ctx).ctx, self_ptr.wrapping_add(0x30));
+            if valid_kiu_ptr(owner_actor) && R::ADDRS.fn_online_top_get_param != 0 {
+                (*aot_ctx).ctx.r[0] = owner_actor;
+                if call_guest_fn_with_budget(aot_ctx, R::ADDRS.fn_online_top_get_param, 200_000) {
+                    let param = (*aot_ctx).ctx.r[0];
+                    if valid_kiu_ptr(param) {
+                        let work_key = R::ADDRS.bss(KIU_MENU_WORK_KEY_AOT);
+                        let ctx = &mut (*aot_ctx).ctx;
+                        let return_hs = param.wrapping_add(0x18);
+                        let internet_hash = mem_read32(ctx, param.wrapping_add(0x44));
+                        let local_hs = param.wrapping_add(0x9C);
+                        let equip_hs = param.wrapping_add(0xF4);
+                        let local_hash = mem_read32(ctx, local_hs);
+                        let equip_hash = mem_read32(ctx, equip_hs);
+
+                        patch_online_top_nav_list(ctx, param.wrapping_add(0x3B4), local_hs, equip_hs, return_hs);
+
+                        let head = mem_read32(ctx, R::ADDRS.bss(KIU_MENU_BODY_MGR_GLOBAL_AOT));
+                        if valid_kiu_ptr(head) {
+                            let mut node = mem_read32(ctx, head.wrapping_add(4));
+                            for _ in 0..64 {
+                                if !valid_kiu_ptr(node) || node == head {
+                                    break;
+                                }
+                                let actor = mem_read32(ctx, node);
+                                if valid_kiu_ptr(actor) && actor != head {
+                                    let comp = find_actor_component(ctx, actor, R::ADDRS.menu_body_name_key);
+                                    if valid_kiu_ptr(comp) {
+                                        let bp = mem_read32(ctx, comp.wrapping_add(0x1C));
+                                        if valid_kiu_ptr(bp) {
+                                            let body_hash = mem_read32(ctx, bp.wrapping_add(0x18));
+                                            if body_hash == internet_hash {
+                                                // Push Far Away off-screen on both axes so draw_together_bot
+                                                // fast-culls it and disable raycasting/input.
+                                                mem_write32(ctx, actor.wrapping_add(0x74), 200.0_f32.to_bits());
+                                                mem_write32(ctx, actor.wrapping_add(0x78), 100.0_f32.to_bits());
+                                                let work = find_actor_component(ctx, actor, work_key);
+                                                if valid_kiu_ptr(work) {
+                                                    let wf = mem_read32(ctx, work.wrapping_add(0x64));
+                                                    mem_write32(ctx, work.wrapping_add(0x64), wf | 0x4);
+                                                }
+                                            } else if body_hash == local_hash || body_hash == equip_hash {
+                                                // Center Nearby + Gear cleanly where the 3-button stack sat.
+                                                let y = read_f32(ctx, actor.wrapping_add(0x78));
+                                                if y.is_finite() && y < 1.0 {
+                                                    mem_write32(ctx, actor.wrapping_add(0x78), (y + 3.8_f32).to_bits());
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                node = mem_read32(ctx, node.wrapping_add(4));
+                            }
+                        }
+                    }
+                }
+            }
+            if (*aot_ctx).ctx.exit == 0 {
                 (*aot_ctx).ctx.r = saved_r;
             }
         }
@@ -8181,8 +8334,8 @@ mod tests {
             0x002E_14DC,
         ];
         let usa = overrides_for(KIU_USA_PROGRAM_ID, KIU_USA_TEXT_HASH);
-        assert_eq!(usa.len(), 73);
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 66);
+        assert_eq!(usa.len(), 74);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 67);
         assert!(
             usa.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
@@ -8192,7 +8345,7 @@ mod tests {
             assert_eq!(usa[i].0, addr);
         }
         for (offset, &addr) in usa_extra.iter().enumerate() {
-            assert_eq!(usa[66 + offset].0, addr);
+            assert_eq!(usa[67 + offset].0, addr);
         }
         let usa_set: std::collections::BTreeSet<u32> = usa.iter().map(|&(a, _)| a).collect();
         assert_eq!(usa_set.len(), usa.len(), "duplicate USA override addr");
@@ -8210,8 +8363,8 @@ mod tests {
             0x002E_1574,
         ];
         let eur = overrides_for(KIU_EUR_PROGRAM_ID, KIU_EUR_TEXT_HASH);
-        assert_eq!(eur.len(), 73);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 66);
+        assert_eq!(eur.len(), 74);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 67);
         assert!(
             eur.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
             "zakuro-aot runtime supports at most {} override slots",
@@ -8222,8 +8375,8 @@ mod tests {
             assert_ne!(eur[i].0, usa[i].0);
         }
         for (offset, &addr) in eur_extra.iter().enumerate() {
-            assert_eq!(eur[66 + offset].0, addr);
-            assert_ne!(eur[66 + offset].0, usa[66 + offset].0);
+            assert_eq!(eur[67 + offset].0, addr);
+            assert_ne!(eur[67 + offset].0, usa[67 + offset].0);
         }
         let eur_set: std::collections::BTreeSet<u32> = eur.iter().map(|&(a, _)| a).collect();
         assert_eq!(eur_set.len(), eur.len(), "duplicate EUR override addr");
@@ -8232,7 +8385,7 @@ mod tests {
         }
 
         let jpn = overrides_for(KIU_JPN_PROGRAM_ID, 0xDEAD_BEEF);
-        assert_eq!(jpn.len(), 66);
+        assert_eq!(jpn.len(), 67);
         assert_eq!(jpn.len(), KIU_JPN_OVERRIDE_ADDRS.len());
         assert!(
             jpn.len() <= zakuro_aot::runtime::MAX_OVERRIDES,
@@ -8747,8 +8900,8 @@ mod tests {
 
     #[test]
     fn menu_hover_override_addrs_match_usa_and_eur() {
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 66);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 66);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 67);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 67);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[13], 0x0060_DC7C);
         assert_eq!(KIU_EUR_OVERRIDE_ADDRS[13], 0x0060_DDC8);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[14], 0x0072_26C4);
@@ -8923,8 +9076,8 @@ mod tests {
     #[test]
     fn native_60fps_and_crash_guard_override_tables_unique_and_within_limit() {
         use std::collections::BTreeSet;
-        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 66);
-        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 66);
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS.len(), 67);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS.len(), 67);
         assert!(KIU_USA_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert!(KIU_EUR_OVERRIDE_ADDRS.len() <= zakuro_aot::runtime::MAX_OVERRIDES);
         assert_eq!(KIU_USA_OVERRIDE_ADDRS[44], 0x0030_11BC);
@@ -9871,5 +10024,105 @@ mod tests {
             snap2.lookup_with_hint(0x20FF_E500, &mut hint),
             zakuro_gpu::TagLookup::OutsideArena
         );
+    }
+
+    #[test]
+    fn online_top_nav_patch_bypasses_far_away() {
+        const H_INT: u32 = 0x1111_1111;
+        const H_LOC: u32 = 0x2222_2222;
+        const H_EQP: u32 = 0x3333_3333;
+        const H_RET: u32 = 0x4444_4444;
+
+        const GBASE: u32 = 0x0020_0000;
+        let mut backing = vec![0u8; 0x2000];
+        let mut page_table = vec![std::ptr::null_mut::<u8>(); (GBASE as usize >> 12) + 2];
+        page_table[GBASE as usize >> 12] = backing.as_mut_ptr();
+        page_table[(GBASE as usize >> 12) + 1] = unsafe { backing.as_mut_ptr().add(0x1000) };
+
+        let mut ctx: Context = unsafe { std::mem::zeroed() };
+        ctx.read_pages = page_table.as_ptr();
+        ctx.write_pages = page_table.as_ptr();
+        let mem = &mut ctx;
+
+        // Place HashStrings in GBASE+0x0100..0x0200, list at GBASE+0x0300, items at GBASE+0x0400/0x0600/0x0800.
+        let write_hs = |c: &mut Context, addr: u32, hash: u32, text: &[u8]| unsafe {
+            let saddr = addr.wrapping_add(0x08);
+            mem_write32(c, addr, hash);
+            mem_write32(c, addr.wrapping_add(4), saddr);
+            for (i, &b) in text.iter().enumerate() {
+                mem_write8(c, saddr.wrapping_add(i as u32), b);
+            }
+            mem_write8(c, saddr.wrapping_add(text.len() as u32), 0);
+        };
+        let (int_hs, loc_hs, eqp_hs, ret_hs) =
+            (GBASE + 0x0100, GBASE + 0x0130, GBASE + 0x0160, GBASE + 0x0190);
+        write_hs(mem, int_hs, H_INT, b"InternetMatch");
+        write_hs(mem, loc_hs, H_LOC, b"LocalMatch");
+        write_hs(mem, eqp_hs, H_EQP, b"Equip");
+        write_hs(mem, ret_hs, H_RET, b"Return");
+
+        let list_ptr = GBASE + 0x0300;
+        let (n0, n1, n2) = (GBASE + 0x0310, GBASE + 0x0320, GBASE + 0x0330);
+        let (i_loc, i_eqp, i_ret) = (GBASE + 0x0400, GBASE + 0x0600, GBASE + 0x0800);
+        unsafe {
+            // Sentinel at list_ptr (node == list_ptr terminates traversal).
+            mem_write32(mem, list_ptr, list_ptr);
+            mem_write32(mem, list_ptr + 4, n0);
+            mem_write32(mem, n0, i_loc);
+            mem_write32(mem, n0 + 4, n1);
+            mem_write32(mem, n1, i_eqp);
+            mem_write32(mem, n1 + 4, n2);
+            mem_write32(mem, n2, i_ret);
+            mem_write32(mem, n2 + 4, list_ptr);
+
+            mem_write32(mem, i_loc + 0x0C, H_LOC);
+            mem_write32(mem, i_eqp + 0x0C, H_EQP);
+            mem_write32(mem, i_ret + 0x0C, H_RET);
+            for item in [i_loc, i_eqp, i_ret] {
+                for off in [0x38u32, 0x64, 0x90, 0xBC, 0xE8, 0x114, 0x140, 0x16C] {
+                    let saddr = item + off + 0x08;
+                    mem_write32(mem, item + off, H_INT);
+                    mem_write32(mem, item + off + 4, saddr);
+                    mem_write8(mem, saddr, b'x');
+                    mem_write8(mem, saddr + 1, 0);
+                }
+            }
+            // Keep non-InternetMatch links untouched.
+            copy_hash_string_in_place(mem, i_loc + 0xBC, eqp_hs);
+            copy_hash_string_in_place(mem, i_loc + 0x64, ret_hs);
+            copy_hash_string_in_place(mem, i_eqp + 0x90, loc_hs);
+            copy_hash_string_in_place(mem, i_eqp + 0x64, ret_hs);
+            copy_hash_string_in_place(mem, i_ret + 0x90, loc_hs);
+            copy_hash_string_in_place(mem, i_ret + 0x38, eqp_hs);
+
+            patch_online_top_nav_list(mem, list_ptr, loc_hs, eqp_hs, ret_hs);
+
+            // LocalMatch: up / upRight / upLeft -> Equip; down stays Equip, left stays Return.
+            for off in [0x90u32, 0xE8, 0x114] {
+                assert_eq!(mem_read32(mem, i_loc + off), H_EQP);
+            }
+            assert_eq!(mem_read32(mem, i_loc + 0xBC), H_EQP);
+            assert_eq!(mem_read32(mem, i_loc + 0x64), H_RET);
+
+            // Equip: down / downRight -> LocalMatch; up stays LocalMatch, left stays Return.
+            for off in [0xBCu32, 0x140] {
+                assert_eq!(mem_read32(mem, i_eqp + off), H_LOC);
+            }
+            assert_eq!(mem_read32(mem, i_eqp + 0x90), H_LOC);
+            assert_eq!(mem_read32(mem, i_eqp + 0x64), H_RET);
+
+            // Return: down / downRight / downLeft -> LocalMatch; up stays LocalMatch, right stays Equip.
+            for off in [0xBCu32, 0x140, 0x16C] {
+                assert_eq!(mem_read32(mem, i_ret + off), H_LOC);
+            }
+            assert_eq!(mem_read32(mem, i_ret + 0x90), H_LOC);
+            assert_eq!(mem_read32(mem, i_ret + 0x38), H_EQP);
+        }
+
+        // Verify all 3 regions wire fn_online_top_init into KIU_*_OVERRIDE_ADDRS.
+        assert_eq!(KIU_USA_OVERRIDE_ADDRS[66], 0x0027_DAD0);
+        assert_eq!(KIU_EUR_OVERRIDE_ADDRS[66], 0x0027_DB50);
+        assert_eq!(KIU_JPN_OVERRIDE_ADDRS[66], 0x0027_DA20);
+        assert!(DUMMY_OUT_TOGETHER_FAR_AWAY);
     }
 }
