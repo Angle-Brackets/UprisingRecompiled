@@ -10390,6 +10390,8 @@ pub fn paint_streetpass_toast_at(
     }
 
     let sp_green = Color32::from_rgb(0x1E, 0x7A, 0x42).gamma_multiply(a);
+    let gem_colors = crate::menus::gem_colors(frame.entry.weapon_value);
+    let gem_dark = gem_colors[0].gamma_multiply(a);
     let sp_mint_bg = Color32::from_rgb(0xEA, 0xF5, 0xEC).gamma_multiply(a);
 
     let painter = ctx
@@ -10444,7 +10446,7 @@ pub fn paint_streetpass_toast_at(
         );
     }
 
-    // Left circular medallion with an emerald Weapon Gem + StreetPass signal arcs
+    // Left circular medallion with the Weapon Gem + StreetPass signal arcs, in the colour of its value
     let med_center = pos2(rect.min.x + 44.0, rect.min.y + 34.0);
     let med_r = 22.0_f32;
     painter.circle_filled(med_center, med_r, sp_mint_bg);
@@ -10453,7 +10455,7 @@ pub fn paint_streetpass_toast_at(
         &painter,
         med_center + vec2(-3.5, 1.5),
         vec2(1.5, 1.5),
-        crate::menus::GEM_GREEN,
+        gem_colors,
         a,
     );
 
@@ -10469,7 +10471,7 @@ pub fn paint_streetpass_toast_at(
                 arc_origin.y + ang.sin() * arc_r,
             ));
         }
-        painter.add(Shape::line(pts, Stroke::new(width, sp_green)));
+        painter.add(Shape::line(pts, Stroke::new(width, gem_dark)));
     }
 
     painter.circle_stroke(
@@ -10491,7 +10493,7 @@ pub fn paint_streetpass_toast_at(
         pos2(med_center.x, rect.max.y - 16.5),
         vec2(pill_w, pill_h),
     );
-    painter.rect_filled(pill_rect, CornerRadius::same(8), sp_green);
+    painter.rect_filled(pill_rect, CornerRadius::same(8), gem_dark);
     painter.rect_stroke(
         pill_rect,
         CornerRadius::same(8),

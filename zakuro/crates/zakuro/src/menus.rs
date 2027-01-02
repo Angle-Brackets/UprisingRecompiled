@@ -704,6 +704,20 @@ pub(crate) const GEM_BLUE: [Color32; 2] = [Color32::from_rgb(0x1F, 0x4E, 0x9C), 
 pub(crate) const GEM_YELLOW: [Color32; 2] = [Color32::from_rgb(0x9A, 0x74, 0x0E), Color32::from_rgb(0xE2, 0xB0, 0x1E)];
 #[cfg(not(target_os = "horizon"))]
 pub(crate) const GEM_RED: [Color32; 2] = [Color32::from_rgb(0x96, 0x1E, 0x2C), Color32::from_rgb(0xDC, 0x3C, 0x4A)];
+#[cfg(not(target_os = "horizon"))]
+const GEM_ORANGE: [Color32; 2] = [Color32::from_rgb(0xA6, 0x48, 0x0A), Color32::from_rgb(0xF4, 0x7E, 0x1C)];
+
+/// The colour KIU gives a Weapon Gem of this value, with the steps it uses (`0x0029_CAE4` USA).
+#[cfg(not(target_os = "horizon"))]
+pub(crate) fn gem_colors(value: i32) -> [Color32; 2] {
+    match value {
+        300.. => GEM_RED,
+        250.. => GEM_ORANGE,
+        200.. => GEM_YELLOW,
+        150.. => GEM_GREEN,
+        _ => GEM_BLUE,
+    }
+}
 
 /// Paints a Weapon Gem like the one on the game's own StreetPass button: an oval lying on its
 /// side, with a white facet line along its upper left. About 14 points across at a scale of 1.
@@ -3394,6 +3408,16 @@ pub fn bind_name(bind: KeyBind) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_os = "horizon"))]
+    #[test]
+    fn gems_change_colour_where_the_game_does() {
+        let steps = [(100, GEM_BLUE), (150, GEM_GREEN), (200, GEM_YELLOW), (250, GEM_ORANGE), (300, GEM_RED)];
+        for (i, &(from, colors)) in steps.iter().enumerate() {
+            let next = steps.get(i + 1).map_or(351, |s| s.0);
+            assert!([from, next - 1].iter().all(|&v| gem_colors(v) == colors), "{from}");
+        }
+    }
 
     #[test]
     fn a_background_fills_the_area_without_stretching() {
