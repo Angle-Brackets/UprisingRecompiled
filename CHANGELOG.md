@@ -2,6 +2,50 @@
 
 All notable changes to **Kid Icarus: Uprising Recompiled** *(formerly **UprisingNX**)* are documented in this file.
 
+## [0.5.0] - 2027-01-02
+
+> **Upgrade Note:** Save states from earlier versions may not load cleanly—normal in-game saves (`00.SAV` / `01.SAV`) are unaffected.
+
+### Added
+- **StreetPass Weapon Gems (PC + Android):**
+  - Implemented a disk-backed 3DS `cecd:u` StreetPass mailbox and an opt-in **StreetPass Relay** (plus direct peer-to-peer / room swaps during **Together Mode** matches) so players on Windows, macOS, Linux / Steam Deck, and Android can exchange real Weapon Gems without a 3DS or port forwarding.
+  - Creating or replacing a Weapon Gem (or importing a 3DS save that already has one) shares it automatically when the relay is enabled; disabling the relay or erasing the save that owns the gem automatically withdraws it from the pool.
+  - Clearing a Solo chapter or finishing a Together match awards 1 new Weapon Gem (up to 2 per 15 minutes; Together rooms prioritize trading directly with players in your room before falling back to the relay). Unsaved gems are safely preserved across restarts, with a one-shot Mode Select startup notice when waiting gems are ready to collect.
+  - Added value-colored emerald parchment StreetPass popups (blue / green / yellow / orange / red matching KIU's in-game value tiers) stacked cleanly alongside Achievements, a live global traded-gems counter, a Pause menu **StreetPass** status shortcut, and an animated **How It Works** `(i)` guide in **Settings → System**.
+  - **v0.5.0 Thank-You Gift Gem:** Every v0.5.0 install automatically receives a one-time **Beam Claws** Weapon Gem from **Soupa** (Val 245, redeemable for 100 Hearts)—delivered locally even with the relay off.
+- **Unified 16:9 Single-Screen Menus — Vault, Solo, StreetPass, Options, Idol Toss & Mid-Stage (PC + Android + NX):**
+  - Built a generic command-tag **MenuBoard** compositor and migrated nearly all remaining dual-screen menus into unified 16:9 layouts:
+    - **Vault:** Vault Hub, Records, **Idols** (collapsible lore card pull-tab, 1-press Back exit, and aligned floor shadows), **Power Portrait** (dismissable progress badge), **Offering** (bottom-dock layout with soaring heart animation for Palutena & Viridi), **Idol Toss** (with dedicated Play Coin button mapping, #92), and **AR Cards**.
+    - **Solo & Mid-Stage:** How to Play, Practice Hub, Arms Altar Hub (Palutena & Viridi), Buy Weapons (including unified purchase confirmation), Treasure Hunt (enlarged grid and clean reward layout), **Boss Battles Results** (Game Over and Clear Easy / Normal / Hard), plus **Midstage Progress**, **Continue**, and **Restart**.
+    - **StreetPass:** StreetPass Hub, View Gems, and StreetPass Help (hiding the blank Mii square when no Mii resources are dumped).
+    - **Options:** Options Hub, Controls → More Controls (with working **Try It!**), Sound / Volume (mirrored live with Parchment audio settings), and Other Options (including Hidden Options; conflicting 3DS Control Configuration, Reticle/Camera, SpotPass, and Subtitles entries are cleanly dummied out).
+    - **Together:** Unused **Far Away** (Nintendo Network / Friends List) entry is cleanly dummied out until Pretendo Online support is added, leaving **Nearby** and **Gear** centered and selected by default.
+  - Registered dynamic button prompt overlays across newly merged menus so `L` / `R` / `Y` prompts adapt to your active bindings.
+- **Automatic Audio Output Device Switching (macOS + Windows):**
+  - Automatically follows default system audio output changes (such as switching to AirPods, headphones, or speakers) without needing to restart the game.
+- **Desktop Vulkan Driver Diagnostics (PC):**
+  - Logs the active Vulkan driver version and warns once on startup when running outdated desktop drivers.
+
+### Performance
+- **Pre-Warmed 4× HD Shared Fonts & Split Menu Shaders (PC + Android):**
+  - Pre-warms core 4× HD shared font sheets at boot and on prompt swaps to avoid mid-menu hitches, and split `present_hub.frag` into dedicated board, frontend, and hub shaders.
+- **macOS MenuBoard Frame Pacing (macOS):**
+  - Eliminated FIFO menu frame drops and cyan-key highlight artifacts on macOS.
+
+### Fixed
+- **Native 60 FPS Grounded Projectile Speed (#105) & Darkshade v643 Timing Fixes (PC + Android + NX):**
+  - Fixed floor-hugging projectiles (such as Phosphora's lightning pillars) moving up to 4× too fast at Native 60 FPS (#105) and ensured full-friction projectiles stop cleanly at walls instead of sliding.
+  - Ported Darkshade's v643 60 FPS timing fixes: Daybreak-only 30 Hz step (`item IDs 58–60`), frame-time held-fire audio counter and moving sound velocity-limit scaling, settled lightning bolt ground pose preservation, and distant Pit / Dark Pit posing in Together Mode.
+- **Land Battle Resolution Without Frame Interpolation (PC + Android):**
+  - Fixed Land Battles falling back to blurry `400×240` resolution when **Frame Interpolation** is disabled (and on OpenGL) by keeping the scaled GPU surface copy across post-process readback syncs.
+- **MenuBoard Flashes, Double-Layered Text & Edge Artifacts (PC + Android + NX):**
+  - Eliminated intermittent MenuBoard entry and idle flashes using multi-buffer command-tag staging, held-tag snapshots, and GPU hysteresis.
+  - Fixed double-layered faux-bold text across menus and Idol Toss `NEW:` labels, continuous multi-batch A4 loading-screen text across 16-glyph seams, and magenta edge slivers behind Weapon List and Convert to Hearts.
+- **Intel Windows Vulkan Compatibility (#101, #102, #104, PC):**
+  - Disabled `VK_KHR_push_descriptor` on Intel Windows drivers (#101, #104), fixed Vulkan state resets, and fixed weapon/item card clipping (#102).
+- **Android Menu & HUD Fixes (Android):**
+  - Fixed Android menu and HUD `shade_ahead` / `vreuse` pipelining and scaling, live Play Coins sync, profile cover colors, multi-touch drag, and overlay hints.
+
 ## [0.4.3] - 2026-12-22 — Tirelessness
 
 ### Added

@@ -55,7 +55,7 @@ const POOL_RETRY: Duration = Duration::from_secs(300);
 
 /// The only release that hands out the thank-you gem. Later releases no longer grant it,
 /// but still deliver one that was granted here and not collected yet.
-const GIFT_RELEASE: &str = "0.4.4";
+const GIFT_RELEASE: &str = "0.5.0";
 
 /// The [`GIFT_RELEASE`] gem as a signed message.
 fn release_gift_gem() -> Vec<u8> {
@@ -1968,7 +1968,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let mut mgr = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
         mgr.grant_release_gift("0.4.3");
-        mgr.grant_release_gift("0.4.5");
+        mgr.grant_release_gift("0.5.1");
         assert!(mgr.state.pending_gems.is_empty());
         mgr.grant_release_gift(GIFT_RELEASE);
         mgr.grant_release_gift(GIFT_RELEASE);
@@ -1976,7 +1976,7 @@ mod tests {
 
         // A later release keeps an uncollected gift and still delivers it with the relay off.
         let mut later = StreetPassManager::new(dir.clone(), 0x0004_0000_0003_0100);
-        later.grant_release_gift("0.4.5");
+        later.grant_release_gift("0.5.1");
         assert_eq!(later.state.pending_gems.len(), 1);
         assert!(later.front_deliverable(false));
 

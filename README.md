@@ -20,7 +20,8 @@ No emulator setup, no external C compiler, and no copyrighted game files shipped
 
 - **Widescreen & Ultra HD:** Native **16:9 Widescreen** & **21:9 Ultrawide**, **Land Battle FOV & camera zoom-out**, native **3D reticle scaling**, single-screen menus/HUD, **4× vector HD fonts**, and up to **16× resolution (6400×3840)** with **16× AF**
 - **Online & Local Multiplayer (Together Mode):** Play **Light vs. Dark** and **Free-for-All** with up to **6 players** across Windows, macOS, Linux / Steam Deck, and Android (**USA ↔ EUR cross-region**, zero port forwarding) via **IP-protected Public Rooms**, **Invite Codes**, **LAN**, or legacy **Citra / Azahar** servers — complete with a rebuilt 16:9 Together UI & HUD
-- **High-FPS Playback:** Smooth GPU frame interpolation up to **240+ FPS / Uncapped** with authentic 1× game physics and audio
+- **StreetPass Weapon Gems:** Opt-in cross-platform Weapon Gem exchange across Windows, macOS, Linux / Steam Deck, and Android—earn a new gem after Solo chapter clears or trade directly with players in your Together room
+- **Native 60 FPS & High-FPS Playback:** Optional **Native 60 FPS** gameplay simulation plus smooth GPU frame interpolation up to **240+ FPS / Uncapped** with authentic 1× game physics and audio
 - **Modern Controls:** Native **mouse & keyboard**, twin-stick + hardware **HID & DSU gyro** (**DualSense, DS4, Switch Pro, Joy-Con L/R, Wii Remote + Nunchuk, Steam Deck**), **Z-targeting**, optional **Manual Air Battle Barrel Roll**, multi-button mapping, and independent KB+M/controller sprint modes
 - **Japanese Voice Pack (Undub) Support:** Import a decrypted **Undub ROM**, retail **Japanese KIU ROM**, or **LayerFS voice pack** in **Settings → Audio & Window** and switch freely between **English** and **Japanese (Undub)** voices without duplicating a 1.6 GB ROM
 - **Built-In Mod & Texture Pack Manager:** Drag-and-drop `.zip`/folder import, priority load order, **live Vulkan texture pack hot-reload**, and a built-in **GameBanana** browser
@@ -214,7 +215,7 @@ Play **Light vs. Dark (3v3)** and **Free-for-All** with up to **6 players** onli
 ## Cool Features
 
 ### Native 16:9 Widescreen, 21:9 Ultrawide, 4× HD Vector Text & Up to 16× Ultra HD
-Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend's Cauldron, Arms Altar, Gear, Weapon Fusion, and the in-battle HUD & dialogue portraits—has been rebuilt for a single widescreen display instead of cramped dual 3DS displays.
+Virtually every screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend's Cauldron, Arms Altar & Buy Weapons, Gear, Weapon Fusion, Treasure Hunt, Vault (Records, Idols, Power Portrait, Offering, Idol Toss, AR Cards), StreetPass, Options, Mid-Stage/Continue/Restart, and the in-battle HUD & dialogue portraits—has been rebuilt for a single widescreen display instead of cramped dual 3DS displays.
 - **Native 16:9 Widescreen (default) & 21:9 Ultrawide:** True expanded 3D field of view with aspect-compensated 2D battle HUD, reticles, portraits, subtitles, and title logo so nothing stretches (`5:3 (Original 3DS)` remains selectable in **Settings → Graphics**).
 - **4× Native-Vector HD Fonts (Desktop):** Lazily renders crisp `1024×1024` anti-aliased vector font sheets at 1080p/1440p/4K (while keeping user texture packs higher priority).
 - **Scale up to 16× (6400×3840)** with **16× anisotropic filtering** on PC & macOS.
@@ -229,8 +230,14 @@ Every major screen—Title Screen, Mode Select, Solo Hub, Chapter Select, Fiend'
 | :---: | :---: |
 | ![Fiend's Cauldron](docs/screenshots/fiends_cauldron.jpg) | ![Weapon Select](docs/screenshots/weapon_select.jpg) |
 
-### Smooth High-FPS Play (30 / 60 / 90 / 120 / 144 / 165 / 240 / Uncapped)
-*Kid Icarus: Uprising* originally ran at 30 FPS on 3DS. With **Frame Interpolation** enabled, the GPU smoothly interpolates 3D motion to your monitor's refresh rate—**60, 90, 120, 144, 165, 240 FPS, or Uncapped** on desktop (and up to **60 FPS** on Switch)—while keeping game logic, physics, and audio locked at authentic 1× speed.
+### Native 60 FPS & Smooth High-FPS Play (30 / 60 / 90 / 120 / 144 / 165 / 240 / Uncapped)
+*Kid Icarus: Uprising* originally ran at 30 FPS on 3DS. Enable **Native 60 FPS** (based on Darkshade's engine research) for true 60 Hz gameplay with half the input latency, and combine it with **Frame Interpolation** to smoothly scale 3D motion to your monitor's refresh rate—**60, 90, 120, 144, 165, 240 FPS, or Uncapped** on desktop (and up to **60 FPS** on Switch)—while keeping game physics and audio at authentic 1× speed.
+
+### StreetPass Weapon Gems (PC & Android)
+Exchange real *Kid Icarus: Uprising* Weapon Gems with other players across Windows, macOS, Linux / Steam Deck, and Android—no real 3DS or port forwarding needed:
+- **Opt-In Relay & Direct Together Swaps:** Turn on **StreetPass Relay** in **Settings → System** (or via the **StreetPass** button in the Pause menu) and create a gem in the in-game **StreetPass** menu to join the anonymous pool. Turning the relay off or erasing your save automatically withdraws your gem.
+- **Earn Gems Naturally:** Clearing a Solo chapter or finishing a Together match awards 1 new Weapon Gem (up to 2 per 15 minutes). In Together rooms, players trade directly with each other first before falling back to the global relay pool.
+- **Built-In Guide & Value-Colored Popups:** Click the **`(i)`** button next to StreetPass in **Settings → System** for an animated **How It Works** overview; incoming gems pop up in value-tiered parchment cards that stack cleanly alongside Achievements.
 
 ### Mouse + Keyboard, Twin-Stick, Gyro, Joy-Con, Wii Remote & Z-Targeting
 No more hand cramps from stylus controls!
@@ -332,10 +339,10 @@ On Nintendo Switch, Handheld and Docked settings are stored separately and switc
   Yes. It supports full mouse & keyboard aiming (with multi-key combo bindings), twin-stick gamepads, and native SDL3/HID/DSU gyro for **DualSense, DualShock 4, Switch Pro, Joy-Con (L+R), Nintendo Switch 2 USB controllers, Wii Remote + Nunchuk, and Steam Deck**.
 - **Can I import my 3DS / Citra / Azahar saves and install mods?**
   Yes. Import or export decrypted `00.SAV` / `01.SAV` files directly in **Settings → System** (saves with custom 3DS control presets work automatically without breaking fire or power bindings), and install HD texture packs, RomFS mods, or voice packs via the built-in **GameBanana Mod Manager**.
-- **Does it have Online Multiplayer?**
-  Yes! **Together Mode** (**Light vs. Dark** and **Free-for-All**, up to 6 players) works online and over LAN across **Windows, macOS, Linux / Steam Deck, and Android** — including **USA ↔ EUR** cross-region play — with IP-protected Public Rooms, private Invite Codes, automatic LAN discovery, and experimental joining of legacy Citra / Azahar rooms. See [Online & Local Multiplayer (Together Mode)](#online--local-multiplayer-together-mode) above for the 2-step guide.
+- **Does it have Online Multiplayer and StreetPass?**
+  Yes! **Together Mode** (**Light vs. Dark** and **Free-for-All**, up to 6 players) works online and over LAN across **Windows, macOS, Linux / Steam Deck, and Android** — including **USA ↔ EUR** cross-region play — with IP-protected Public Rooms, private Invite Codes, automatic LAN discovery, and experimental joining of legacy Citra / Azahar rooms. **StreetPass Weapon Gems** also works across PC and Android via an opt-in anonymous relay and direct Together room swaps (see **Settings → System → StreetPass**). See [Online & Local Multiplayer (Together Mode)](#online--local-multiplayer-together-mode) above for the 2-step guide.
 - **What are the current limitations?**
-  Online multiplayer is not yet available on Nintendo Switch (offline/local only for now), **Pretendo Online** (for playing with real 3DS consoles) and **StreetPass** are not implemented yet, and seeing a new visual effect for the very first time may briefly hitch once while its shader compiles and caches to disk.
+  Online multiplayer and StreetPass Relay are not yet available on Nintendo Switch (offline/local only for now), **Pretendo Online** (for playing with real 3DS consoles) is not implemented yet, and seeing a new visual effect for the very first time may briefly hitch once while its shader compiles and caches to disk.
 
 ---
 
@@ -355,7 +362,7 @@ flowchart LR
 
     ROM["Decrypted USA / EUR / JPN ROM\n(.cia / .3ds / .cci / .zcci / .cxi)"]:::aot --> AOT["zakuro-aot\nARMv6K/Thumb/VFPv2 ->\nx86-64 or AArch64 (runs once)"]:::aot
 
-    AOT --> Cache["Arch-Keyed AOT Cache\n(aot_v11_<arch>_*.aot / .bin)"]:::aot
+    AOT --> Cache["Arch-Keyed AOT Cache\n(aot_v20_<arch>_*.aot / .bin)"]:::aot
     Cache -->|"VirtualAlloc / mmap /\nMAP_JIT / CodeMemory"| Core["zakuro-core\n3DS Kernel · HLE Services\n4x HD Shared Font · GPU Thread"]:::core
 
     Kiu["kiu-common\n16:9/21:9 Layouts · Aiming · Z-Target\nRegional Hints · aot_overrides.rs\n(Native 60 FPS + Engine Guards)"]:::core <--> Core
@@ -393,8 +400,8 @@ flowchart LR
 | `platforms/nx/rust/` & `platforms/nx/c/` | Switch frontend staticlib, `libnx` C shell, `CodeMemory` allocator, WSOLA `audren` audio, OTA updater |
 | `crates/kiu-common/` | Shared 16:9/21:9 UI layouts, state detection, aiming math, regional AOT hints (`usa`/`eur`/`jpn`), and `aot_overrides.rs` (Native 60 FPS + engine guards) |
 | `zakuro/crates/zakuro/` | Shared Desktop & Android shell (`winit` + `egui` parchment UI, SDL3/`gilrs`, `hidapi`/DSU gyro, `cpal`/Oboe, async presenter, macOS Game Mode, saves, auto-updater) |
-| `zakuro/crates/zakuro-aot/` | Dual-arch ARMv6K/Thumb/VFPv2 → `x86-64` & `AArch64` AOT compiler (`FORMAT_VERSION = 11`) and differential fuzz suite |
-| `zakuro/crates/zakuro-core/` | 3DS kernel, dedicated GPU worker thread, HLE services (`nwm::UDS`, `ac:u`, `soc:U`, 4× HD shared font), memory bus, and RomFS/mod loader |
+| `zakuro/crates/zakuro-aot/` | Dual-arch ARMv6K/Thumb/VFPv2 → `x86-64` & `AArch64` AOT compiler (`FORMAT_VERSION = 20`) and differential fuzz suite |
+| `zakuro/crates/zakuro-core/` | 3DS kernel, dedicated GPU worker thread, HLE services (`nwm::UDS`, `cecd:u`, `ac:u`, `soc:U`, 4× HD shared font), memory bus, and RomFS/mod loader |
 | `zakuro/crates/zakuro-gpu/` | PICA200 → Vulkan 1.3 / GL 3.3 renderer, Cranelift vertex shader JIT, `TwinTape` arbitrary-`t` interpolation, FMV upscaler, and HD texture slab streamer |
 | `zakuro/crates/zakuro-fs/` | `.cia` / `.3ds` / `.cci` / `.zcci` / `.cxi` ROM parser and encryption/truncation validator |
 
@@ -445,7 +452,7 @@ flowchart LR
 | `zakuro/crates/zakuro/src/lan_discovery.rs` | Automatic UDP LAN room advertiser & browser |
 | `zakuro/crates/zakuro/src/citra_room.rs` & `lobby_directory.rs` | Experimental UDP ENet v4 Citra/Azahar room client & legacy directory fetcher |
 | `zakuro/crates/zakuro/src/kiu_multiplayer.rs` | Parchment Multiplayer overlay UI, host kick/ban controls, and live corner ping/path badge |
-| `services/public-lobby-worker/` | Cloudflare Worker + Durable Objects (`DirectoryDO`, `RoomDO`) IP-protected public lobby & relay |
+| `services/public-lobby-worker/` | Cloudflare Worker + Durable Objects (`DirectoryDO`, `RoomDO`, `StreetPassDO`) IP-protected public lobby, relay & StreetPass Weapon Gem pool |
 
 </details>
 
@@ -518,6 +525,6 @@ This project was developed with the help of AI tools. Pull requests that use AI 
 - **Logo:** [@suirenrose](https://x.com/suirenrose) on Twitter / X
 - **Native 60 FPS Patch, Timing/Crash Fixes & Engine Research:** **Darkshade** — for the Kid Icarus: Uprising native 60 FPS engine patch and reverse-engineering handoff, including:
   - Core vblank-unit 60 FPS engine timing, dynamic 30 ↔ 60 FPS scheduler queue conservation, real-time stage-entry 60 FPS policy, one-way platform lip fix, and script fade completion
-  - 60 FPS gameplay & audio parity fixes: 3D projectile/listener Doppler pitch & velocity-cap compensation, passive/ground item & Daybreak collision cadence, weapon reload/fire-interval boundary quantization, enemy firing cadence/overshoot handling, and item timeout/lifetime repairs
+  - 60 FPS gameplay & audio parity fixes: 3D projectile/listener Doppler pitch & velocity-cap compensation, Daybreak & passive/ground item collision cadence, weapon reload/fire-interval boundary quantization, enemy firing cadence/overshoot handling, held-fire audio & moving sound velocity scaling, settled lightning pose & Together posing, and item timeout/lifetime repairs
   - Vanilla engine stability fixes: null-actor component guard, post-match idol award & intrusive-list crash guards, full resource arena guard, and failed resource pool-init leak fix
   - Regional (USA / EUR / JPN) function address reference and gyro aiming insights (Local vs. Global / World-space gyro)
