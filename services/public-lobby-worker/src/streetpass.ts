@@ -386,7 +386,10 @@ export class StreetPassDO implements DurableObject {
       excludeSet.add(ownGemHash);
 
       // Deduplicate by gem_hash across sender_tokens so rotating tokens cannot
-      // clone one gem to fill/evict the global pool.
+      // clone one gem to fill/evict the global pool. If a different token uploads
+      // the exact same gem, transfer ownership to the new token (removing any
+      // previous row held by it) so the new install can replace or withdraw it
+      // without creating duplicate pool rows.
       const dupHash = this.ctx.storage.sql
         .exec<{ sender_token: string }>(
           "SELECT sender_token FROM gem_pool WHERE gem_hash = ? LIMIT 1",
@@ -394,11 +397,25 @@ export class StreetPassDO implements DurableObject {
         )
         .toArray();
       if (dupHash.length > 0) {
-        this.ctx.storage.sql.exec(
-          "UPDATE gem_pool SET updated_at = ? WHERE sender_token = ?",
-          now,
-          dupHash[0]!.sender_token,
-        );
+        const oldToken = dupHash[0]!.sender_token;
+        if (oldToken === senderToken) {
+          this.ctx.storage.sql.exec(
+            "UPDATE gem_pool SET updated_at = ? WHERE sender_token = ?",
+            now,
+            oldToken,
+          );
+        } else {
+          this.ctx.storage.sql.exec(
+            "DELETE FROM gem_pool WHERE sender_token = ?",
+            senderToken,
+          );
+          this.ctx.storage.sql.exec(
+            "UPDATE gem_pool SET sender_token = ?, updated_at = ? WHERE sender_token = ?",
+            senderToken,
+            now,
+            oldToken,
+          );
+        }
       } else {
         const exists = this.ctx.storage.sql
           .exec<{ cnt: number }>(

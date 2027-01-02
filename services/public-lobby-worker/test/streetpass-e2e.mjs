@@ -123,13 +123,58 @@ async function main() {
     assert.equal(rA2.json.gems.length, 0);
     assert.equal(rA2.json.gem_added, false, "already in the pool");
 
-    // Duplicate gem_hash uploaded by a different token must NOT grow pool_size!
+    // Duplicate gem_hash uploaded by a different token must NOT grow pool_size,
+    // and transfers ownership so the new token can replace or withdraw it cleanly!
     const rADup = await postExchange(
       { v: 1, sender_token: tok("d"), outbox_b64: gemA.toString("base64"), want: 1 },
       "198.51.100.2",
     );
     assert.equal(rADup.status, 200, `rADup failed: ${rADup.text}`);
     assert.equal(rADup.json.pool_size, 1, "duplicate gem_hash must not insert second pool row");
+    assert.equal(rADup.json.gem_added, false, "duplicate gem_hash must not count as new upload");
+
+    // Replacing from tok("d") must replace the row in place (pool stays 1, not 2).
+    const gemC = makeGem({ name: "Viridi", weaponId: 24, stars: [5, 19], skills: [2, 84], huntPct: 60 });
+    const rDReplace = await postExchange(
+      { v: 1, sender_token: tok("d"), outbox_b64: gemC.toString("base64"), want: 0 },
+      "198.51.100.2",
+    );
+    assert.equal(rDReplace.status, 200, `rDReplace failed: ${rDReplace.text}`);
+    assert.equal(rDReplace.json.pool_size, 1, "transferred gem must be replaced in place");
+    assert.equal(rDReplace.json.gem_added, true);
+
+    // Withdraw from tok("d") drops pool to 0 cleanly; re-upload gemA from tok("a") restores baseline.
+    const rDWithdraw = await fetch(`${BASE_HTTP}/v1/streetpass/withdraw`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.2" },
+      body: JSON.stringify({ v: 1, sender_token: tok("d") }),
+    });
+    assert.equal(rDWithdraw.status, 200);
+    assert.equal((await (await fetch(`${BASE_HTTP}/v1/streetpass/stats`)).json()).pool_size, 0);
+
+    // Two distinct gems in pool; if tok("y") uploads identical gemX, ownership transfers
+    // cleanly without PK conflict and removes tok("y")'s old row (pool_size 2 -> 1).
+    const rX = await postExchange({ v: 1, sender_token: tok("1"), outbox_b64: gemA.toString("base64"), want: 0 }, "198.51.100.6");
+    const rY = await postExchange({ v: 1, sender_token: tok("2"), outbox_b64: gemC.toString("base64"), want: 0 }, "198.51.100.7");
+    assert.equal(rX.status, 200);
+    assert.equal(rY.status, 200);
+    assert.equal(rY.json.pool_size, 2);
+    const rYTake = await postExchange({ v: 1, sender_token: tok("2"), outbox_b64: gemA.toString("base64"), want: 0 }, "198.51.100.7");
+    assert.equal(rYTake.status, 200, `rYTake failed: ${rYTake.text}`);
+    assert.equal(rYTake.json.pool_size, 1, "ownership transfer must remove caller's old row");
+    assert.equal(rYTake.json.gem_added, false);
+    const rYDrop = await fetch(`${BASE_HTTP}/v1/streetpass/withdraw`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.7" },
+      body: JSON.stringify({ v: 1, sender_token: tok("2") }),
+    });
+    assert.equal(rYDrop.status, 200);
+    assert.equal((await (await fetch(`${BASE_HTTP}/v1/streetpass/stats`)).json()).pool_size, 0);
+
+    // Restore gemA under tok("a") for the remaining assertions (keep uploaded/exchanges math explicit).
+    const rARestore = await postExchange({ v: 1, sender_token: tok("a"), outbox_b64: gemA.toString("base64"), want: 0 });
+    assert.equal(rARestore.status, 200);
+    assert.equal(rARestore.json.pool_size, 1);
 
     // One gem per exchange at most.
     const rGreedy = await postExchange({ v: 1, sender_token: tok("b"), want: 2 }, "198.51.100.3");
@@ -157,15 +202,15 @@ async function main() {
     assert.equal(rB2.json.gems_traded, 1, "an exchange that returns no gem must not count");
     assert.equal(rB2.json.next_allowed_sec, 0);
 
-    // Totals: the repeated and duplicate uploads of gemA count once; 429s count for nothing.
+    // Totals: repeated and duplicate-hash uploads count once; 429s count for nothing.
     const totals = await (await fetch(`${BASE_HTTP}/v1/streetpass/stats`)).json();
     assert.deepEqual(totals, {
       ok: true,
       pool_size: 2,
       gems_traded: 1,
-      gems_uploaded: 2,
-      exchanges: 5,
-      active_installs_30d: 3,
+      gems_uploaded: 6,
+      exchanges: 10,
+      active_installs_30d: 5,
     });
 
     // Two gems per window, even when asked for in parallel, then again once it has passed.

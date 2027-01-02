@@ -516,15 +516,27 @@ pub fn inbox_has_message(user_dir: &Path, program_id: u32, msg_id: [u8; 8]) -> b
     info.headers.iter().any(|h| h[0x20..0x28] == msg_id)
 }
 
-/// Reads the current Outbox message bytes (if one exists) for `program_id`.
-pub fn read_outbox_message(user_dir: &Path, program_id: u32) -> Option<Vec<u8>> {
+/// Reads the current Outbox message bytes (if one exists) for `program_id`
+/// along with the message file's modified timestamp.
+pub fn read_outbox_message_with_mtime(
+    user_dir: &Path,
+    program_id: u32,
+) -> Option<(Vec<u8>, Option<SystemTime>)> {
     let root = cecd_root(user_dir);
     let info_bytes = fs::read(outbox_dir(&root, program_id).join("BoxInfo_____")).ok()?;
     let info = parse_box_info(&info_bytes).ok()?;
     let first = info.headers.first()?;
     let mut msg_id = [0u8; 8];
     msg_id.copy_from_slice(&first[0x20..0x28]);
-    fs::read(message_path(&root, program_id, true, &msg_id)).ok()
+    let msg_path = message_path(&root, program_id, true, &msg_id);
+    let bytes = fs::read(&msg_path).ok()?;
+    let mtime = fs::metadata(&msg_path).ok().and_then(|m| m.modified().ok());
+    Some((bytes, mtime))
+}
+
+/// Reads the current Outbox message bytes (if one exists) for `program_id`.
+pub fn read_outbox_message(user_dir: &Path, program_id: u32) -> Option<Vec<u8>> {
+    read_outbox_message_with_mtime(user_dir, program_id).map(|(b, _)| b)
 }
 
 /// Returns the number of messages currently sitting in the Inbox for `program_id`.

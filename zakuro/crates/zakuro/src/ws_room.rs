@@ -238,6 +238,7 @@ enum ClientControl<'a> {
         mac: Mac,
         ban: bool,
     },
+    #[serde(rename = "streetpass_gem")]
     StreetPassGem {
         v: u8,
         gem_b64: &'a str,
@@ -287,6 +288,7 @@ enum ServerControl {
     Pong {
         n: u64,
     },
+    #[serde(rename = "streetpass_gem")]
     StreetPassGem {
         #[serde(default)]
         v: u8,
@@ -1347,6 +1349,36 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
     use tokio_websockets::ServerBuilder;
+
+    #[test]
+    fn streetpass_gem_wire_tag_matches_worker() {
+        let out = serde_json::to_value(ClientControl::StreetPassGem {
+            v: 1,
+            gem_b64: "AAAA",
+        })
+        .expect("serialize ClientControl::StreetPassGem");
+        assert_eq!(out["t"], "streetpass_gem");
+        assert_eq!(out["v"], 1);
+        assert_eq!(out["gem_b64"], "AAAA");
+
+        let parsed: ServerControl = serde_json::from_str(
+            r#"{"t":"streetpass_gem","v":1,"from_mac":[2,90,75,0,0,1],"from_nick":"Alpha","gem_b64":"AAAA"}"#,
+        )
+        .expect("deserialize ServerControl::StreetPassGem");
+        match parsed {
+            ServerControl::StreetPassGem {
+                v,
+                from_nick,
+                gem_b64,
+                ..
+            } => {
+                assert_eq!(v, 1);
+                assert_eq!(from_nick, "Alpha");
+                assert_eq!(gem_b64, "AAAA");
+            }
+            _ => panic!("expected ServerControl::StreetPassGem"),
+        }
+    }
 
     #[test]
     fn normalize_url_and_ws_uri_conversion() {

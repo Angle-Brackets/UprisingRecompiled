@@ -618,18 +618,50 @@ pub fn inspect_00_sav(user_dir: &Path, program_id: u64) -> Save00StreetPassInfo 
     }
 }
 
+/// Result of reading the player's outgoing StreetPass gem from `00.SAV`.
+#[derive(Debug, Clone)]
+pub enum SavedPlayerGem {
+    /// `00.SAV` was read in full and contains a valid outgoing player gem.
+    Present(ValidatedGem),
+    /// `00.SAV` was read in full (`>= KIU_SAVE00_SIZE`) and definitively has no
+    /// active StreetPass gem (`flags & 0x70 == 0` or `outbox_occupied == 0`).
+    None,
+    /// `00.SAV` was missing, truncated, unreadable (I/O error), or held an invalid gem.
+    Unreadable,
+}
+
+/// Inspects the player's outgoing StreetPass gem in `<user_dir>/savedata/<program_id:016X>/00.SAV`,
+/// distinguishing a valid gem, a clean save with no gem, and a missing/partial/corrupt read.
+pub fn inspect_saved_player_gem(user_dir: &Path, program_id: u64) -> SavedPlayerGem {
+    let path = user_dir
+        .join("savedata")
+        .join(format!("{program_id:016X}"))
+        .join("00.SAV");
+    let Ok(save) = fs::read(path) else {
+        return SavedPlayerGem::Unreadable;
+    };
+    if save.len() < KIU_SAVE00_SIZE {
+        return SavedPlayerGem::Unreadable;
+    }
+    let saved = &save[KIU_SAVE00_OUTBOX_OFF..KIU_SAVE00_OUTBOX_OFF + KIU_GEM_BODY_SIZE];
+    // No save file uses StreetPass, or the one that does has not made a gem.
+    if save[KIU_SAVE00_OUTBOX_FLAGS_OFF] & 0x70 == 0 || saved[0xEC] == 0 {
+        return SavedPlayerGem::None;
+    }
+    match validate_and_canonicalize_cec_gem(&saved_gem_message(saved)) {
+        Ok(gem) => SavedPlayerGem::Present(gem),
+        Err(_) => SavedPlayerGem::Unreadable,
+    }
+}
+
 /// The gem the player has set for exchange, read from `<user_dir>/savedata/<program_id:016X>/00.SAV`.
 /// The StreetPass menu shows this copy, and a save brought over from a 3DS has only this one: its
 /// Outbox stayed on the console.
 pub fn read_saved_player_gem(user_dir: &Path, program_id: u64) -> Option<ValidatedGem> {
-    let path = user_dir.join("savedata").join(format!("{program_id:016X}")).join("00.SAV");
-    let save = fs::read(path).ok().filter(|b| b.len() >= KIU_SAVE00_SIZE)?;
-    let saved = &save[KIU_SAVE00_OUTBOX_OFF..KIU_SAVE00_OUTBOX_OFF + KIU_GEM_BODY_SIZE];
-    // No save file uses StreetPass, or the one that does has not made a gem.
-    if save[KIU_SAVE00_OUTBOX_FLAGS_OFF] & 0x70 == 0 || saved[0xEC] == 0 {
-        return None;
+    match inspect_saved_player_gem(user_dir, program_id) {
+        SavedPlayerGem::Present(gem) => Some(gem),
+        SavedPlayerGem::None | SavedPlayerGem::Unreadable => None,
     }
-    validate_and_canonicalize_cec_gem(&saved_gem_message(saved)).ok()
 }
 
 /// Builds the message KIU writes to its Outbox from the copy of the gem in `00.SAV`. They hold the
@@ -675,6 +707,30 @@ pub fn read_guest_ram_staging_count(memory: &mut Memory) -> Option<usize> {
         }
     }
     Some(count)
+}
+
+/// Reads the canonical gem hashes of all occupied StreetPass staging slots in
+/// KIU's in-RAM `00.SAV` array (`[kiu_bss(0x00D6_36C4)] + 0x644`, stride `0xEC`).
+pub fn read_guest_ram_staging_hashes(memory: &mut Memory) -> Option<Vec<String>> {
+    let valid_ptr = |p: u32| (0x00D0_0000..0x2000_0000).contains(&p) && (p & 3) == 0;
+    let save_mgr = memory.peek32(kiu_bss(KIU_SAVE_DATA_MGR_GLOBAL));
+    if !valid_ptr(save_mgr) {
+        return None;
+    }
+    let arr_base = save_mgr.wrapping_add(KIU_SAVE_DATA_MGR_INBOX_OFF);
+    let mut hashes = Vec::new();
+    let mut occ = [0u8; 1];
+    let mut core_raw = [0u8; 232];
+    for i in 0..KIU_SAVE00_INBOX_SLOTS {
+        let slot = arr_base.wrapping_add((i * KIU_SAVE00_INBOX_STRIDE) as u32);
+        memory.read_bytes(slot.wrapping_add(KIU_SAVE00_INBOX_STRIDE as u32), &mut occ);
+        if occ[0] != 0 {
+            memory.read_bytes(slot.wrapping_add(4), &mut core_raw);
+            let norm = normalize_staging_slot_core(&core_raw);
+            hashes.push(core_gem_hash_hex(&norm));
+        }
+    }
+    Some(hashes)
 }
 
 /// Marks the loaded save file as using StreetPass, as the game does when the player creates
@@ -924,6 +980,46 @@ mod tests {
         assert_eq!(saved.canonical_cec, outbox.canonical_cec);
         save_with_gem(&dir, 1, 0x08);
         assert!(read_saved_player_gem(&dir, 1).is_none(), "no file uses StreetPass");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspect_saved_player_gem_distinguishes_present_none_and_unreadable() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_inspect_saved_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let save_path = dir.join("savedata").join(format!("{:016X}", 1u64)).join("00.SAV");
+
+        // Missing file -> Unreadable.
+        assert!(matches!(inspect_saved_player_gem(&dir, 1), SavedPlayerGem::Unreadable));
+
+        // Truncated (partial) file -> Unreadable.
+        fs::create_dir_all(save_path.parent().unwrap()).unwrap();
+        fs::write(&save_path, vec![0u8; KIU_SAVE00_SIZE - 1]).unwrap();
+        assert!(matches!(inspect_saved_player_gem(&dir, 1), SavedPlayerGem::Unreadable));
+
+        // Full-size save with flags = 0x08 -> None.
+        let mut clean = vec![0u8; KIU_SAVE00_SIZE];
+        clean[KIU_SAVE00_OUTBOX_FLAGS_OFF] = 0x08;
+        fs::write(&save_path, &clean).unwrap();
+        assert!(matches!(inspect_saved_player_gem(&dir, 1), SavedPlayerGem::None));
+
+        // Full-size save with flags = 0x1D and occ = 0 -> None.
+        clean[KIU_SAVE00_OUTBOX_FLAGS_OFF] = 0x1D;
+        clean[KIU_SAVE00_OUTBOX_OFF + 0xEC] = 0;
+        fs::write(&save_path, &clean).unwrap();
+        assert!(matches!(inspect_saved_player_gem(&dir, 1), SavedPlayerGem::None));
+
+        // Full-size save with flags = 0x1D and occ = 1 but invalid weapon bytes -> Unreadable.
+        clean[KIU_SAVE00_OUTBOX_OFF + 0xEC] = 1;
+        clean[KIU_SAVE00_OUTBOX_OFF + 0xD0..KIU_SAVE00_OUTBOX_OFF + 0xD4]
+            .copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        fs::write(&save_path, &clean).unwrap();
+        assert!(matches!(inspect_saved_player_gem(&dir, 1), SavedPlayerGem::Unreadable));
+
+        // Valid saved gem -> Present.
+        save_with_gem(&dir, 1, 0x1D);
+        assert!(matches!(inspect_saved_player_gem(&dir, 1), SavedPlayerGem::Present(_)));
+
         let _ = fs::remove_dir_all(&dir);
     }
 

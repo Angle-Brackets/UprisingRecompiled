@@ -10,18 +10,18 @@
 //! - Safe `00.SAV` staging-cap check (50 max) + `cecCecSystem` readiness-gated
 //!   injection into `cecd:u` Inbox + `InfoEvent` wakeup.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kiu_common::streetpass::{
-    activate_guest_streetpass_file,
-    base64_decode, base64_encode, build_synthetic_cec_gem, inspect_00_sav, is_safe_utf16_unit,
-    read_guest_cec_ready_state, read_guest_ram_staging_count, read_saved_player_gem,
-    validate_and_canonicalize_cec_gem, ValidatedGem, GIFT_SENDER, GIFT_SKILLS, GIFT_STARS, GIFT_WEAPON_ID, KIU_CEC_HMAC_KEY, KIU_CEC_PRIVATE_ID,
-    KIU_CEC_PROGRAM_ID, KIU_GEM_BODY_SIZE, KIU_SAVE00_INBOX_CAP,
+    activate_guest_streetpass_file, base64_decode, base64_encode, build_synthetic_cec_gem,
+    inspect_00_sav, inspect_saved_player_gem, is_safe_utf16_unit, read_guest_cec_ready_state,
+    read_guest_ram_staging_hashes, validate_and_canonicalize_cec_gem, SavedPlayerGem,
+    ValidatedGem, GIFT_SENDER, GIFT_SKILLS, GIFT_STARS, GIFT_WEAPON_ID, KIU_CEC_HMAC_KEY,
+    KIU_CEC_PRIVATE_ID, KIU_CEC_PROGRAM_ID, KIU_GEM_BODY_SIZE, KIU_SAVE00_INBOX_CAP,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -72,6 +72,18 @@ fn release_gift_gem() -> Vec<u8> {
 
 /// Toast message prefix matched by `Menus::draw_toast` for the green `STREETPASS` badge.
 pub const STREETPASS_TOAST_PREFIX: &str = "StreetPass: ";
+
+fn startup_waiting_notice_text(count: usize) -> String {
+    if count == 1 {
+        format!(
+            "{STREETPASS_TOAST_PREFIX}You have 1 Weapon Gem waiting! Open StreetPass → View Gems to collect it."
+        )
+    } else {
+        format!(
+            "{STREETPASS_TOAST_PREFIX}You have {count} Weapon Gems waiting! Open StreetPass → View Gems to collect them."
+        )
+    }
+}
 
 /// Payload for a top-right KIU parchment StreetPass Weapon Gem slide-out notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,9 +227,12 @@ struct PersistedState {
     /// Set once the [`GIFT_RELEASE`] gem has been queued, so it is never granted twice.
     #[serde(default)]
     release_gift_granted: bool,
-    /// The gift, once the game has taken it into memory but not yet written it to `00.SAV`.
-    /// Quitting before then loses it, so the next launch delivers it again.
+    /// Gems (gift or relay/Together) the game took from `cecd` Inbox into RAM but has not yet
+    /// saved into `00.SAV`. Quitting before then loses them, so the next launch re-queues them.
     #[serde(default)]
+    unsaved_gems: Vec<PendingGem>,
+    /// Legacy single-gift slot kept for backwards-compatible loading of older state files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     unsaved_gift: Option<PendingGem>,
     /// When the last [`GEM_LIMIT`] gems were received, oldest first.
     #[serde(default)]
@@ -240,6 +255,7 @@ impl Default for PersistedState {
             last_sync_unix: 0,
             last_status: String::new(),
             release_gift_granted: false,
+            unsaved_gems: Vec::new(),
             unsaved_gift: None,
             recent_gems_unix: VecDeque::new(),
             gem_shared_at: None,
@@ -372,6 +388,7 @@ pub struct StreetPassManager {
     /// Not before this to look for a gem to share.
     share_next: Option<Instant>,
     toasts: Vec<StreetPassToastEntry>,
+    startup_waiting_notice: bool,
     full_toast_shown: bool,
     last_outbox_summary: String,
     last_staging_count: usize,
@@ -385,6 +402,8 @@ pub struct StreetPassManager {
     withdraw_slot: Arc<Mutex<Option<bool>>>,
     withdrawing: bool,
     withdraw_next: Option<Instant>,
+    seen_in_ram_staging: HashSet<String>,
+    unsaved_baseline_mtime: HashMap<String, Option<SystemTime>>,
 }
 
 impl StreetPassManager {
@@ -394,15 +413,8 @@ impl StreetPassManager {
             state.sender_token = generate_sender_token();
             save_state(&user_dir, &state);
         }
-        if let Some(mut gift) = state.unsaved_gift.take() {
-            if !inspect_00_sav(&user_dir, program_id).staging_hashes.contains(&gift.gem_hash) {
-                gift.injected_at_unix = None;
-                gift.injected_msg_id = None;
-                gift.last_signal_unix = None;
-                state.pending_gems.push_front(gift);
-            }
-            save_state(&user_dir, &state);
-        }
+        requeue_unsaved_gems(&mut state, &user_dir, program_id);
+        let startup_waiting_notice = has_startup_waiting_gems(&state, &user_dir, program_id);
         Self {
             user_dir,
             program_id,
@@ -416,6 +428,7 @@ impl StreetPassManager {
             exchange_queued: false,
             share_next: None,
             toasts: Vec::new(),
+            startup_waiting_notice,
             full_toast_shown: false,
             last_outbox_summary: "None".to_owned(),
             last_staging_count: 0,
@@ -428,6 +441,8 @@ impl StreetPassManager {
             withdraw_slot: Arc::new(Mutex::new(None)),
             withdrawing: false,
             withdraw_next: None,
+            seen_in_ram_staging: HashSet::new(),
+            unsaved_baseline_mtime: HashMap::new(),
         }
     }
 
@@ -439,6 +454,11 @@ impl StreetPassManager {
                 self.state.sender_token = generate_sender_token();
                 save_state(&self.user_dir, &self.state);
             }
+            requeue_unsaved_gems(&mut self.state, &self.user_dir, self.program_id);
+            self.startup_waiting_notice =
+                has_startup_waiting_gems(&self.state, &self.user_dir, self.program_id);
+            self.seen_in_ram_staging.clear();
+            self.unsaved_baseline_mtime.clear();
             self.last_meta_refresh = 0;
         }
     }
@@ -574,6 +594,26 @@ impl StreetPassManager {
         save_state(&self.user_dir, &self.state);
     }
 
+    /// Emits a one-shot startup notice once the player enters an interactive menu
+    /// if non-gift gems were carried over or re-queued on startup.
+    fn take_startup_waiting_notice(
+        &mut self,
+        enabled: bool,
+        menu_id: Option<u8>,
+        staging_count: usize,
+    ) -> Option<String> {
+        if !self.startup_waiting_notice || !enabled || menu_id == Some(41) {
+            return None;
+        }
+        self.startup_waiting_notice = false;
+        let waiting = self.state.pending_gems.iter().filter(|g| !g.gift).count();
+        if waiting > 0 && staging_count < KIU_SAVE00_INBOX_CAP {
+            Some(startup_waiting_notice_text(waiting))
+        } else {
+            None
+        }
+    }
+
     /// Whether the front of the queue may be delivered now. With the relay off only the
     /// built-in gift may be, so it is moved ahead of any relay gems still waiting.
     fn front_deliverable(&mut self, enabled: bool) -> bool {
@@ -675,9 +715,7 @@ impl StreetPassManager {
         self.gems_traded
     }
 
-    /// With the relay off, takes the player's gem back out of the pool. What is left to do is saved, so it still happens if the switch was flipped
-    /// offline or without a game running.
-    fn withdraw_gem_when_off(&mut self, enabled: bool) {
+    fn poll_withdraw(&mut self) {
         let finished = self.withdraw_slot.lock().ok().and_then(|mut slot| slot.take());
         if let Some(done) = finished {
             self.withdrawing = false;
@@ -686,8 +724,11 @@ impl StreetPassManager {
                 save_state(&self.user_dir, &self.state);
             }
         }
+    }
+
+    fn start_withdraw_if_due(&mut self) {
         // An exchange still under way could put the gem back, so let it finish first.
-        if enabled || self.syncing || self.withdrawing {
+        if self.syncing || self.withdrawing {
             return;
         }
         let Some(base_url) = self.state.gem_shared_at.as_ref() else {
@@ -713,8 +754,18 @@ impl StreetPassManager {
         });
     }
 
-    /// Keeps the pool in step with the relay switch: the player's gem is in it while the relay is
-    /// on, and taken out when it is off. Called every frame, also while paused.
+    /// With the relay off, takes the player's gem back out of the pool. What is left to do is saved, so it still happens if the switch was flipped
+    /// offline or without a game running.
+    fn withdraw_gem_when_off(&mut self, enabled: bool) {
+        self.poll_withdraw();
+        if !enabled {
+            self.start_withdraw_if_due();
+        }
+    }
+
+    /// Keeps the pool in step with the relay switch and save file: the player's gem is in it while
+    /// the relay is on and the save holds one, and withdrawn when the relay is off or a cleanly
+    /// read save no longer has a gem. Called every frame, also while paused.
     pub fn sync_gem(&mut self, enabled: bool, endpoint_override: &str, default_lobby_url: &str) {
         self.finish_exchange();
         self.withdraw_gem_when_off(enabled);
@@ -738,23 +789,73 @@ impl StreetPassManager {
         let Ok(base_url) = relay_base_url(endpoint_override, default_lobby_url) else {
             return;
         };
-        let Some(gem) = self.player_gem() else {
-            return;
-        };
-        if self.state.gem_shared_hash.as_ref() != Some(&gem.gem_hash)
-            || self.state.gem_shared_at.as_ref() != Some(&base_url)
-        {
-            self.send_exchange(base_url, Some(gem), 0);
+        match self.player_gem_state() {
+            SavedPlayerGem::Present(gem) => {
+                self.withdraw_next = None;
+                if self.state.gem_shared_hash.as_ref() != Some(&gem.gem_hash)
+                    || self.state.gem_shared_at.as_ref() != Some(&base_url)
+                {
+                    self.send_exchange(base_url, Some(gem), 0);
+                }
+            }
+            SavedPlayerGem::None => {
+                if self.state.gem_shared_at.is_some() {
+                    self.start_withdraw_if_due();
+                }
+            }
+            SavedPlayerGem::Unreadable => {
+                // Never withdraw on a missing, truncated, corrupt, or unreadable `00.SAV`.
+            }
+        }
+    }
+
+    /// Distinguishes a valid outgoing gem, a cleanly read save with no gem, and an unreadable
+    /// save. When `00.SAV` is cleanly read with no gem, an older Outbox copy is ignored so a
+    /// stale Outbox left behind after erasing the save does not block withdrawal.
+    fn player_gem_state(&self) -> SavedPlayerGem {
+        match inspect_saved_player_gem(&self.user_dir, self.program_id) {
+            SavedPlayerGem::Present(gem) => SavedPlayerGem::Present(gem),
+            SavedPlayerGem::None => {
+                let sav_mtime = save00_mtime(&self.user_dir, self.program_id);
+                if let Some((raw, outbox_mtime)) =
+                    cecd::read_outbox_message_with_mtime(&self.user_dir, KIU_CEC_PROGRAM_ID)
+                {
+                    if let Ok(gem) = validate_and_canonicalize_cec_gem(&raw) {
+                        let is_fresh_unsaved = match (outbox_mtime, sav_mtime) {
+                            (Some(om), Some(sm)) => {
+                                om > sm
+                                    || (om == sm
+                                        && self.state.gem_shared_hash.as_ref()
+                                            != Some(&gem.gem_hash))
+                            }
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if is_fresh_unsaved {
+                            return SavedPlayerGem::Present(gem);
+                        }
+                    }
+                }
+                SavedPlayerGem::None
+            }
+            SavedPlayerGem::Unreadable => {
+                if let Some(raw) = cecd::read_outbox_message(&self.user_dir, KIU_CEC_PROGRAM_ID) {
+                    if let Ok(gem) = validate_and_canonicalize_cec_gem(&raw) {
+                        return SavedPlayerGem::Present(gem);
+                    }
+                }
+                SavedPlayerGem::Unreadable
+            }
         }
     }
 
     /// The gem the player has set for exchange. The save has the one the game shows them; the
     /// Outbox is only needed until the game has saved.
     pub fn player_gem(&self) -> Option<ValidatedGem> {
-        read_saved_player_gem(&self.user_dir, self.program_id).or_else(|| {
-            let raw = cecd::read_outbox_message(&self.user_dir, KIU_CEC_PROGRAM_ID)?;
-            validate_and_canonicalize_cec_gem(&raw).ok()
-        })
+        match self.player_gem_state() {
+            SavedPlayerGem::Present(gem) => Some(gem),
+            SavedPlayerGem::None | SavedPlayerGem::Unreadable => None,
+        }
     }
 
     /// Asks the relay for a gem in the background, unless the gem limit has been reached. The
@@ -964,7 +1065,8 @@ impl StreetPassManager {
                 .player_gem()
                 .map_or_else(|| "None set".to_owned(), |g| format!("{} (Val {})", g.weapon_name(), g.weapon_value));
             let sav = inspect_00_sav(&self.user_dir, self.program_id);
-            let ram_count = read_guest_ram_staging_count(&mut system.memory).unwrap_or(0);
+            let ram_hashes = read_guest_ram_staging_hashes(&mut system.memory);
+            let ram_count = ram_hashes.as_ref().map_or(0, Vec::len);
             self.last_staging_count = sav.occupied_slots.max(ram_count);
 
             // Reconcile previously injected gems already observed inside on-disk `00.SAV`.
@@ -977,15 +1079,52 @@ impl StreetPassManager {
                     save_state(&self.user_dir, &self.state);
                 }
             }
-            if self.state.unsaved_gift.as_ref().is_some_and(|g| sav.staging_hashes.contains(&g.gem_hash)) {
-                self.state.unsaved_gift = None;
-                save_state(&self.user_dir, &self.state);
+            if !self.state.unsaved_gems.is_empty() {
+                if let Some(rh) = &ram_hashes {
+                    for g in &self.state.unsaved_gems {
+                        if rh.contains(&g.gem_hash) {
+                            self.seen_in_ram_staging.insert(g.gem_hash.clone());
+                        }
+                    }
+                }
+                let cur_mtime = save00_mtime(&self.user_dir, self.program_id);
+                let before = self.state.unsaved_gems.len();
+                let seen_in_ram = &self.seen_in_ram_staging;
+                let baselines = &self.unsaved_baseline_mtime;
+                self.state.unsaved_gems.retain(|g| {
+                    if sav.exists && sav.staging_hashes.contains(&g.gem_hash) {
+                        return false;
+                    }
+                    let unboxed_and_saved = sav.exists
+                        && seen_in_ram.contains(&g.gem_hash)
+                        && ram_hashes
+                            .as_ref()
+                            .is_some_and(|rh| !rh.contains(&g.gem_hash))
+                        && cur_mtime.is_some()
+                        && baselines
+                            .get(&g.gem_hash)
+                            .is_some_and(|base| *base != cur_mtime);
+                    !unboxed_and_saved
+                });
+                if self.state.unsaved_gems.len() != before {
+                    let active: HashSet<&str> = self
+                        .state
+                        .unsaved_gems
+                        .iter()
+                        .map(|g| g.gem_hash.as_str())
+                        .collect();
+                    self.seen_in_ram_staging.retain(|h| active.contains(h.as_str()));
+                    self.unsaved_baseline_mtime
+                        .retain(|h, _| active.contains(h.as_str()));
+                    save_state(&self.user_dir, &self.state);
+                }
             }
             disk_sav = Some(sav);
         }
 
         // 3. Reconcile MessageId-tracked delivery: once KIU deletes an injected MessageId
         //    from cecd:u Inbox, it has already been consumed into RAM (never re-inject!).
+        //    Track ALL consumed gems until `00.SAV` persists them (or they are unboxed and saved).
         if !self.state.pending_gems.is_empty() {
             let consumed = self.state.pending_gems.front().and_then(|g| {
                 let id_hex = g.injected_msg_id.as_deref()?;
@@ -994,13 +1133,22 @@ impl StreetPassManager {
                     .then_some(())
             });
             if consumed.is_some() {
-                self.state.unsaved_gift = self
-                    .state
-                    .pending_gems
-                    .pop_front()
-                    .filter(|g| g.gift)
-                    .or(self.state.unsaved_gift.take());
-                save_state(&self.user_dir, &self.state);
+                if let Some(gem) = self.state.pending_gems.pop_front() {
+                    if !self
+                        .state
+                        .unsaved_gems
+                        .iter()
+                        .any(|g| g.gem_hash == gem.gem_hash)
+                        && self.state.unsaved_gems.len() < MAX_PENDING_GEMS
+                    {
+                        self.unsaved_baseline_mtime.insert(
+                            gem.gem_hash.clone(),
+                            save00_mtime(&self.user_dir, self.program_id),
+                        );
+                        self.state.unsaved_gems.push(gem);
+                    }
+                    save_state(&self.user_dir, &self.state);
+                }
             }
         }
 
@@ -1024,6 +1172,12 @@ impl StreetPassManager {
         }
         if kiu_common::read_guest_movie_active(&mut system.memory) {
             return out;
+        }
+        if self.startup_waiting_notice && enabled && menu_id != Some(41) {
+            let ram_count = read_guest_ram_staging_hashes(&mut system.memory).map_or(0, |h| h.len());
+            let sav = disk_sav.get_or_insert_with(|| inspect_00_sav(&self.user_dir, self.program_id));
+            self.last_staging_count = sav.occupied_slots.max(ram_count);
+            out.notice = self.take_startup_waiting_notice(enabled, menu_id, self.last_staging_count);
         }
         if !self.last_box_ready {
             return out;
@@ -1055,7 +1209,7 @@ impl StreetPassManager {
         }
 
         // Check live RAM + on-disk 50-slot staging cap right before injecting.
-        let ram_count = read_guest_ram_staging_count(&mut system.memory).unwrap_or(0);
+        let ram_count = read_guest_ram_staging_hashes(&mut system.memory).map_or(0, |h| h.len());
         let sav = disk_sav.unwrap_or_else(|| inspect_00_sav(&self.user_dir, self.program_id));
         self.last_staging_count = sav.occupied_slots.max(ram_count);
         if self.last_staging_count >= KIU_SAVE00_INBOX_CAP {
@@ -1287,6 +1441,52 @@ async fn run_exchange_http(url: &str, json_body: String) -> ExchangeOutcome {
         gems_traded: parsed.gems_traded,
         next_allowed_sec: parsed.next_allowed_sec.min(86_400),
     }
+}
+
+fn save00_mtime(user_dir: &Path, program_id: u64) -> Option<SystemTime> {
+    let path = user_dir
+        .join("savedata")
+        .join(format!("{program_id:016X}"))
+        .join("00.SAV");
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+fn has_startup_waiting_gems(state: &PersistedState, user_dir: &Path, program_id: u64) -> bool {
+    if !state.pending_gems.iter().any(|g| !g.gift) {
+        return false;
+    }
+    let sav = inspect_00_sav(user_dir, program_id);
+    state
+        .pending_gems
+        .iter()
+        .any(|g| !g.gift && !(sav.exists && sav.staging_hashes.contains(&g.gem_hash)))
+}
+
+fn requeue_unsaved_gems(state: &mut PersistedState, user_dir: &Path, program_id: u64) {
+    let mut unsaved = Vec::new();
+    if let Some(gift) = state.unsaved_gift.take() {
+        unsaved.push(gift);
+    }
+    for gem in std::mem::take(&mut state.unsaved_gems) {
+        if !unsaved.iter().any(|g| g.gem_hash == gem.gem_hash) {
+            unsaved.push(gem);
+        }
+    }
+    if unsaved.is_empty() {
+        return;
+    }
+    let sav = inspect_00_sav(user_dir, program_id);
+    for mut gem in unsaved.into_iter().rev() {
+        if !sav.staging_hashes.contains(&gem.gem_hash)
+            && !state.pending_gems.iter().any(|g| g.gem_hash == gem.gem_hash)
+        {
+            gem.injected_at_unix = None;
+            gem.injected_msg_id = None;
+            gem.last_signal_unix = None;
+            state.pending_gems.push_front(gem);
+        }
+    }
+    save_state(user_dir, state);
 }
 
 fn state_path(user_dir: &Path) -> PathBuf {
@@ -1802,17 +2002,17 @@ mod tests {
         let mut gift = mgr.state.pending_gems.pop_front().unwrap();
         gift.injected_msg_id = Some("0102030405060708".to_owned());
         gift.injected_at_unix = Some(1);
-        mgr.state.unsaved_gift = Some(gift.clone());
+        mgr.state.unsaved_gems.push(gift.clone());
         mgr.flush_state();
         let again = StreetPassManager::new(dir.clone(), program);
-        assert!(again.state.unsaved_gift.is_none());
+        assert!(again.state.unsaved_gems.is_empty());
         assert_eq!(again.state.pending_gems.len(), 1);
         assert!(again.state.pending_gems[0].gift);
         assert!(again.state.pending_gems[0].injected_msg_id.is_none());
 
         // Same again, but this time `00.SAV` has it.
         mgr.state.pending_gems.clear();
-        mgr.state.unsaved_gift = Some(gift);
+        mgr.state.unsaved_gems.push(gift);
         mgr.flush_state();
         let gem = validate_and_canonicalize_cec_gem(&release_gift_gem()).unwrap();
         let body = &gem.canonical_cec[gem.canonical_cec.len() - 0x20 - KIU_GEM_BODY_SIZE..];
@@ -1823,8 +2023,168 @@ mod tests {
         fs::create_dir_all(&sav_dir).unwrap();
         fs::write(sav_dir.join("00.SAV"), sav).unwrap();
         let saved = StreetPassManager::new(dir.clone(), program);
-        assert!(saved.state.unsaved_gift.is_none());
+        assert!(saved.state.unsaved_gems.is_empty());
         assert!(saved.state.pending_gems.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unsaved_relay_gem_is_requeued_on_restart_and_legacy_unsaved_gift_migrates() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_unsaved_relay_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let program = 0x0004_0000_0003_0100;
+
+        let mut mgr = StreetPassManager::new(dir.clone(), program);
+        let peer_raw = build_synthetic_cec_gem("Viridi", 0, &[6, 20], &[4, 86, 130], 50.0);
+        assert!(mgr.enqueue_peer_gem(&peer_raw, "StreetPass").is_some());
+        let mut peer = mgr.state.pending_gems.pop_front().unwrap();
+        peer.injected_msg_id = Some("0a0b0c0d0e0f1011".to_owned());
+        peer.injected_at_unix = Some(10);
+        peer.last_signal_unix = Some(10);
+        mgr.state.unsaved_gems.push(peer.clone());
+        mgr.flush_state();
+
+        // Missing from `00.SAV` -> re-queued cleanly on restart with cleared delivery metadata.
+        let restarted = StreetPassManager::new(dir.clone(), program);
+        assert!(restarted.state.unsaved_gems.is_empty());
+        assert_eq!(restarted.state.pending_gems.len(), 1);
+        assert_eq!(restarted.state.pending_gems[0].gem_hash, peer.gem_hash);
+        assert!(!restarted.state.pending_gems[0].gift);
+        assert!(restarted.state.pending_gems[0].injected_msg_id.is_none());
+        assert!(restarted.state.pending_gems[0].injected_at_unix.is_none());
+
+        // Present in `00.SAV` -> dropped instead of re-queued.
+        let checked = validate_and_canonicalize_cec_gem(&peer_raw).unwrap();
+        let body = &checked.canonical_cec[checked.canonical_cec.len() - 0x20 - KIU_GEM_BODY_SIZE..];
+        let mut sav = vec![0u8; kiu_common::streetpass::KIU_SAVE00_SIZE];
+        let slot = kiu_common::streetpass::KIU_SAVE00_INBOX_OFF;
+        sav[slot + 4..slot + 0xED].copy_from_slice(&body[4..0xED]);
+        let sav_dir = dir.join("savedata").join(format!("{program:016X}"));
+        fs::create_dir_all(&sav_dir).unwrap();
+        fs::write(sav_dir.join("00.SAV"), sav).unwrap();
+        mgr.state.pending_gems.clear();
+        mgr.state.unsaved_gems.push(peer);
+        mgr.flush_state();
+        let saved = StreetPassManager::new(dir.clone(), program);
+        assert!(saved.state.unsaved_gems.is_empty());
+        assert!(saved.state.pending_gems.is_empty());
+
+        // Legacy `unsaved_gift` JSON field migrates cleanly into `pending_gems`.
+        let gift = validate_and_canonicalize_cec_gem(&release_gift_gem()).unwrap();
+        let legacy = serde_json::json!({
+            "sender_token": "1".repeat(64),
+            "exclude_hashes": [gift.gem_hash],
+            "pending_gems": [],
+            "release_gift_granted": true,
+            "unsaved_gift": {
+                "gem_hash": gift.gem_hash,
+                "cec_b64": base64_encode(&gift.canonical_cec),
+                "weapon_name": gift.weapon_name(),
+                "weapon_value": gift.weapon_value,
+                "sender_name": gift.sender_name,
+                "source": "Gift",
+                "injected_at_unix": 1,
+                "injected_msg_id": "0102030405060708",
+                "gift": true,
+                "received_at_unix": 1
+            }
+        });
+        fs::write(state_path(&dir), legacy.to_string()).unwrap();
+        let migrated = StreetPassManager::new(dir.clone(), program);
+        assert!(migrated.state.unsaved_gift.is_none());
+        assert_eq!(migrated.state.pending_gems.len(), 1);
+        assert!(migrated.state.pending_gems[0].gift);
+        assert!(migrated.state.pending_gems[0].injected_msg_id.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn erasing_saved_gem_withdraws_but_unreadable_save_does_not() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("unx_sp_erase_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let program = 0x0004_0000_0003_0100;
+        let sav_path = dir.join("savedata").join(format!("{program:016X}")).join("00.SAV");
+
+        save_player_gem(&dir, program, 0);
+        let gem = kiu_common::streetpass::read_saved_player_gem(&dir, program).unwrap();
+        // Write a stale Outbox file created before the later erased `00.SAV`.
+        cecd::create_box(&dir, KIU_CEC_PROGRAM_ID, KIU_CEC_PRIVATE_ID, &KIU_CEC_HMAC_KEY).unwrap();
+        let outbox_dir = dir
+            .join("cecd")
+            .join(format!("{KIU_CEC_PROGRAM_ID:08x}"))
+            .join("OutBox__");
+        let mut msg = gem.canonical_cec.clone();
+        let msg_id: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+        msg[0x20..0x28].copy_from_slice(&msg_id);
+        fs::write(outbox_dir.join("0102030405060708"), &msg).unwrap();
+        let mut box_info = vec![0u8; cecd::BOX_INFO_HEADER_SIZE + cecd::MSG_HEADER_SIZE];
+        box_info[0x00..0x02].copy_from_slice(&cecd::BOX_INFO_MAGIC.to_le_bytes());
+        let file_size = box_info.len() as u32;
+        box_info[0x04..0x08].copy_from_slice(&file_size.to_le_bytes());
+        box_info[0x0C..0x10].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+        box_info[0x10..0x14].copy_from_slice(&1u32.to_le_bytes());
+        box_info[0x14..0x18].copy_from_slice(&1u32.to_le_bytes());
+        box_info[0x1C..0x20].copy_from_slice(&(msg.len() as u32).to_le_bytes());
+        box_info[cecd::BOX_INFO_HEADER_SIZE..].copy_from_slice(&msg[..cecd::MSG_HEADER_SIZE]);
+        fs::write(outbox_dir.join("BoxInfo_____"), &box_info).unwrap();
+        assert!(cecd::read_outbox_message(&dir, KIU_CEC_PROGRAM_ID).is_some());
+        let mut mgr = StreetPassManager::new(dir.clone(), program);
+        mgr.state.gem_shared_at = Some("http://127.0.0.1:9".to_owned());
+        mgr.state.gem_shared_hash = Some(gem.gem_hash.clone());
+        mgr.flush_state();
+
+        // 1. Truncated (partial) `00.SAV` -> must NOT withdraw.
+        fs::write(&sav_path, vec![0u8; 64]).unwrap();
+        mgr.share_next = None;
+        mgr.sync_gem(true, "http://127.0.0.1:9", "");
+        assert!(!mgr.withdrawing);
+        assert!(mgr.state.gem_shared_at.is_some());
+
+        // 2. Missing `00.SAV` -> must NOT withdraw.
+        fs::remove_file(&sav_path).unwrap();
+        mgr.share_next = None;
+        mgr.sync_gem(true, "http://127.0.0.1:9", "");
+        assert!(!mgr.withdrawing);
+        assert!(mgr.state.gem_shared_at.is_some());
+
+        // 3. Cleanly read full-size `00.SAV` with no gem (flags = 0x08), newer than Outbox -> withdraws!
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        mgr.state.gem_shared_at = Some(url.clone());
+        // Ensure `00.SAV` mtime is strictly >= Outbox mtime.
+        std::thread::sleep(Duration::from_millis(20));
+        let mut erased = vec![0u8; kiu_common::streetpass::KIU_SAVE00_SIZE];
+        erased[kiu_common::streetpass::KIU_SAVE00_OUTBOX_FLAGS_OFF] = 0x08;
+        fs::write(&sav_path, erased).unwrap();
+
+        let relay = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let (mut request, mut buf) = (String::new(), [0u8; 2048]);
+            while !request.contains('}') {
+                let n = conn.read(&mut buf).unwrap();
+                assert!(n > 0);
+                request.push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+            request
+        });
+
+        mgr.share_next = None;
+        mgr.sync_gem(true, &url, "");
+        let started = Instant::now();
+        while mgr.withdrawing && started.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+            mgr.sync_gem(true, &url, "");
+        }
+        let req = relay.join().unwrap();
+        assert!(req.starts_with("POST /v1/streetpass/withdraw "));
+        assert!(req.contains(&mgr.state.sender_token));
+        assert!(mgr.state.gem_shared_at.is_none());
+        assert!(mgr.state.gem_shared_hash.is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1850,6 +2210,83 @@ mod tests {
         mgr.state.pending_gems.pop_front();
         assert!(!mgr.front_deliverable(false));
         assert!(mgr.front_deliverable(true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_waiting_notice_fires_once_for_non_gift_waiting_gems() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_startup_notice_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let program = 0x0004_0000_0003_0100;
+
+        // 1. Fresh/empty state -> no notice.
+        let mut empty = StreetPassManager::new(dir.clone(), program);
+        assert!(!empty.startup_waiting_notice);
+        assert!(empty.take_startup_waiting_notice(true, Some(4), 0).is_none());
+
+        // 2. Gift-only queued/re-queued state -> no notice.
+        empty.grant_release_gift(GIFT_RELEASE);
+        let gift_only = StreetPassManager::new(dir.clone(), program);
+        assert!(!gift_only.startup_waiting_notice);
+
+        // 3. Non-gift gem re-queued from `unsaved_gems` on restart (not in `00.SAV`) -> armed.
+        let mut mgr = StreetPassManager::new(dir.clone(), program);
+        mgr.state.pending_gems.clear();
+        let peer_raw = build_synthetic_cec_gem("Viridi", 0, &[6, 20], &[4, 86, 130], 50.0);
+        assert!(mgr.enqueue_peer_gem(&peer_raw, "StreetPass").is_some());
+        let peer = mgr.state.pending_gems.pop_front().unwrap();
+        mgr.state.unsaved_gems.push(peer.clone());
+        mgr.flush_state();
+
+        let mut restarted = StreetPassManager::new(dir.clone(), program);
+        assert!(restarted.startup_waiting_notice);
+        // Disabled or already inside StreetPass Hub -> suppressed and stays armed.
+        assert!(restarted.take_startup_waiting_notice(false, Some(4), 0).is_none());
+        assert!(restarted.startup_waiting_notice);
+        assert!(restarted.take_startup_waiting_notice(true, Some(41), 0).is_none());
+        assert!(restarted.startup_waiting_notice);
+        // Fires once on ModeSelect (menu_id 4) with singular text for 1 waiting gem.
+        assert_eq!(
+            restarted.take_startup_waiting_notice(true, Some(4), 0).as_deref(),
+            Some("StreetPass: You have 1 Weapon Gem waiting! Open StreetPass → View Gems to collect it.")
+        );
+        assert!(!restarted.startup_waiting_notice);
+        assert!(restarted.take_startup_waiting_notice(true, Some(4), 0).is_none());
+
+        // Plural text for 2 waiting non-gift gems.
+        let mut two_mgr = StreetPassManager::new(dir.clone(), program);
+        let peer_raw_2 = build_synthetic_cec_gem("Pit", 0, &[5, 20], &[4, 86, 130], 60.0);
+        assert!(two_mgr.enqueue_peer_gem(&peer_raw_2, "StreetPass").is_some());
+        two_mgr.startup_waiting_notice = true;
+        assert_eq!(
+            two_mgr.take_startup_waiting_notice(true, Some(4), 0).as_deref(),
+            Some("StreetPass: You have 2 Weapon Gems waiting! Open StreetPass → View Gems to collect them.")
+        );
+        assert!(!two_mgr.startup_waiting_notice);
+        two_mgr.state.pending_gems.pop_back();
+        two_mgr.flush_state();
+
+        // 4. Pouch full (50/50) -> returns None and disarms so box-full notice wins.
+        let mut full = StreetPassManager::new(dir.clone(), program);
+        assert!(full.startup_waiting_notice);
+        assert!(full
+            .take_startup_waiting_notice(true, Some(4), KIU_SAVE00_INBOX_CAP)
+            .is_none());
+        assert!(!full.startup_waiting_notice);
+
+        // 5. Non-gift gem already present in `00.SAV` staging on startup -> not armed.
+        let checked = validate_and_canonicalize_cec_gem(&peer_raw).unwrap();
+        let body = &checked.canonical_cec[checked.canonical_cec.len() - 0x20 - KIU_GEM_BODY_SIZE..];
+        let mut sav = vec![0u8; kiu_common::streetpass::KIU_SAVE00_SIZE];
+        let slot = kiu_common::streetpass::KIU_SAVE00_INBOX_OFF;
+        sav[slot + 4..slot + 0xED].copy_from_slice(&body[4..0xED]);
+        let sav_dir = dir.join("savedata").join(format!("{program:016X}"));
+        fs::create_dir_all(&sav_dir).unwrap();
+        fs::write(sav_dir.join("00.SAV"), sav).unwrap();
+        let already_saved = StreetPassManager::new(dir.clone(), program);
+        assert!(!already_saved.startup_waiting_notice);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
