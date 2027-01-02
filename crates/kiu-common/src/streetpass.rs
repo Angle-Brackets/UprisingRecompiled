@@ -618,6 +618,44 @@ pub fn inspect_00_sav(user_dir: &Path, program_id: u64) -> Save00StreetPassInfo 
     }
 }
 
+/// The gem the player has set for exchange, read from `<user_dir>/savedata/<program_id:016X>/00.SAV`.
+/// The StreetPass menu shows this copy, and a save brought over from a 3DS has only this one: its
+/// Outbox stayed on the console.
+pub fn read_saved_player_gem(user_dir: &Path, program_id: u64) -> Option<ValidatedGem> {
+    let path = user_dir.join("savedata").join(format!("{program_id:016X}")).join("00.SAV");
+    let save = fs::read(path).ok().filter(|b| b.len() >= KIU_SAVE00_SIZE)?;
+    let saved = &save[KIU_SAVE00_OUTBOX_OFF..KIU_SAVE00_OUTBOX_OFF + KIU_GEM_BODY_SIZE];
+    // No save file uses StreetPass, or the one that does has not made a gem.
+    if save[KIU_SAVE00_OUTBOX_FLAGS_OFF] & 0x70 == 0 || saved[0xEC] == 0 {
+        return None;
+    }
+    validate_and_canonicalize_cec_gem(&saved_gem_message(saved)).ok()
+}
+
+/// Builds the message KIU writes to its Outbox from the copy of the gem in `00.SAV`. They hold the
+/// same data, except that the Outbox has the Mii wrapped and without its "favorite" mark.
+fn saved_gem_message(saved: &[u8]) -> Vec<u8> {
+    const MII_SIZE: usize = 96;
+    let mut body = [0u8; KIU_GEM_BODY_SIZE];
+    body[0x98..0xCA].copy_from_slice(&saved[0x98..0xCA]);
+    body[0xD0..0xED].copy_from_slice(&saved[0xD0..0xED]);
+    let mut mii = [0u8; MII_SIZE];
+    mii.copy_from_slice(&saved[0x0C..0x0C + MII_SIZE]);
+    let crc = |mii: &[u8; MII_SIZE]| crc16_ccitt_be(&mii[..94]).to_be_bytes();
+    if mii.iter().any(|&b| b != 0) && mii[94..] == crc(&mii) {
+        mii[0x19] &= !0x40;
+        let sum = crc(&mii);
+        mii[94..].copy_from_slice(&sum);
+        body[0x0C..0x10].copy_from_slice(b"CFPB");
+        body[0x10] = 1;
+        body[0x20] = 1;
+        body[0x24..0x24 + MII_SIZE].copy_from_slice(&mii);
+        let tag = apt_wrap_tag(CFL_WRAP_NONCE_OFFSET, CFL_WRAP_NONCE_SIZE, &mii);
+        body[0x24 + MII_SIZE..0x94].copy_from_slice(&tag);
+    }
+    sign_gem_body(&body)
+}
+
 /// Reads the live occupied StreetPass staging-slot count directly from KIU's
 /// in-RAM `00.SAV` array (`[kiu_bss(0x00D6_36C4)] + 0x644`, stride `0xEC`).
 pub fn read_guest_ram_staging_count(memory: &mut Memory) -> Option<usize> {
@@ -791,7 +829,11 @@ pub fn build_synthetic_cec_gem(
     }
     body[0xEC] = 1;
     body[0x124] = 0x05;
+    sign_gem_body(&body)
+}
 
+/// Wraps a gem body in a minimal signed message.
+fn sign_gem_body(body: &[u8; KIU_GEM_BODY_SIZE]) -> Vec<u8> {
     let mut msg = vec![0u8; KIU_CEC_MIN_MSG_SIZE];
     msg[0x00..0x02].copy_from_slice(&MSG_MAGIC.to_le_bytes());
     msg[0x04..0x08].copy_from_slice(&(KIU_CEC_MIN_MSG_SIZE as u32).to_le_bytes());
@@ -799,8 +841,8 @@ pub fn build_synthetic_cec_gem(
     msg[0x0C..0x10].copy_from_slice(&(KIU_GEM_BODY_SIZE as u32).to_le_bytes());
     msg[0x10..0x14].copy_from_slice(&KIU_CEC_PROGRAM_ID.to_le_bytes());
     msg[0x35] = 3;
-    msg[MSG_HEADER_SIZE..MSG_HEADER_SIZE + KIU_GEM_BODY_SIZE].copy_from_slice(&body);
-    let mac = hmac_sha256(&KIU_CEC_HMAC_KEY, &body);
+    msg[MSG_HEADER_SIZE..MSG_HEADER_SIZE + KIU_GEM_BODY_SIZE].copy_from_slice(body);
+    let mac = hmac_sha256(&KIU_CEC_HMAC_KEY, body);
     msg[MSG_HEADER_SIZE + KIU_GEM_BODY_SIZE..].copy_from_slice(&mac);
     msg
 }
@@ -833,6 +875,56 @@ mod tests {
         assert_eq!(streetpass_flags_activated(0x08, 2), Some(0x48));
         assert_eq!(streetpass_flags_activated(0x1D, 1), None);
         assert_eq!(streetpass_flags_activated(0x08, 3), None);
+    }
+
+    /// Writes a `00.SAV` holding a gem the way the game stores it, and the Outbox copy of it.
+    fn save_with_gem(dir: &Path, program_id: u64, flags: u8) -> Vec<u8> {
+        let mut plain = [0u8; 96];
+        plain[0] = 3;
+        plain[0x19] = 0x44;
+        let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        plain[0x1A..0x20].copy_from_slice(&utf16("Pit"));
+        plain[0x48..0x52].copy_from_slice(&utf16("Maker"));
+        let crc = crc16_ccitt_be(&plain[..94]).to_be_bytes();
+        plain[94..].copy_from_slice(&crc);
+
+        let mut outbox = base_gem();
+        let body = &mut outbox[MSG_HEADER_SIZE..MSG_HEADER_SIZE + KIU_GEM_BODY_SIZE];
+        let mut save = vec![0u8; KIU_SAVE00_SIZE];
+        let saved = &mut save[KIU_SAVE00_OUTBOX_OFF..KIU_SAVE00_OUTBOX_OFF + KIU_GEM_BODY_SIZE];
+        saved.copy_from_slice(body);
+        saved[0x0C..0x6C].copy_from_slice(&plain);
+        saved[0x70..0x74].copy_from_slice(b"junk");
+        saved[0x124] = flags;
+        let folder = dir.join("savedata").join(format!("{program_id:016X}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("00.SAV"), &save).unwrap();
+
+        let mut shared = plain;
+        shared[0x19] = 0x04;
+        let crc = crc16_ccitt_be(&shared[..94]).to_be_bytes();
+        shared[94..].copy_from_slice(&crc);
+        body[0x0C..0x11].copy_from_slice(b"CFPB\x01");
+        body[0x20] = 1;
+        body[0x24..0x84].copy_from_slice(&shared);
+        body[0x84..0x94].copy_from_slice(&apt_wrap_tag(CFL_WRAP_NONCE_OFFSET, CFL_WRAP_NONCE_SIZE, &shared));
+        resign(&mut outbox);
+        outbox
+    }
+
+    #[test]
+    fn gem_in_the_save_matches_the_outbox_copy() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_saved_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(read_saved_player_gem(&dir, 1).is_none(), "no save");
+        let outbox = save_with_gem(&dir, 1, 0x1D);
+        let saved = read_saved_player_gem(&dir, 1).expect("gem in save");
+        let outbox = validate_and_canonicalize_cec_gem(&outbox).unwrap();
+        assert_eq!(saved.gem_hash, outbox.gem_hash);
+        assert_eq!(saved.canonical_cec, outbox.canonical_cec);
+        save_with_gem(&dir, 1, 0x08);
+        assert!(read_saved_player_gem(&dir, 1).is_none(), "no file uses StreetPass");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn base_gem() -> Vec<u8> {

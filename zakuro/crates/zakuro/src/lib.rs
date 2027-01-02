@@ -10304,14 +10304,9 @@ impl App {
                         let match_ended = game.streetpass.observe_together_sub(together_sub);
                         if self.settings.streetpass_enabled && match_ended {
                             if let Some(room) = &self.room {
-                                if let Some(raw_outbox) = zakuro_core::services::cecd::read_outbox_message(
-                                    &game.system.services.fs.user_dir,
-                                    kiu_common::streetpass::KIU_CEC_PROGRAM_ID,
-                                ) {
-                                    if let Ok(checked) = kiu_common::streetpass::validate_and_canonicalize_cec_gem(&raw_outbox) {
-                                        let b64 = kiu_common::streetpass::base64_encode(&checked.canonical_cec);
-                                        room.send_streetpass_gem(&mut game.system, b64, &checked.canonical_cec);
-                                    }
+                                if let Some(gem) = game.streetpass.player_gem() {
+                                    let b64 = kiu_common::streetpass::base64_encode(&gem.canonical_cec);
+                                    room.send_streetpass_gem(&mut game.system, b64, &gem.canonical_cec);
                                 }
                             }
                             game.streetpass.begin_match_gem(self.room.is_some());
@@ -11337,7 +11332,11 @@ impl App {
         let window_fullscreen = self.active_window_mode.is_fullscreen_like();
         #[cfg(not(target_os = "horizon"))]
         if let Some(game) = self.game.as_mut().filter(|g| g.is_kiu) {
-            game.streetpass.withdraw_gem_when_off(self.settings.streetpass_enabled);
+            game.streetpass.sync_gem(
+                self.settings.streetpass_enabled,
+                &self.settings.streetpass_endpoint_url,
+                &self.settings.public_room_server_url,
+            );
         }
         #[cfg(not(target_os = "horizon"))]
         if self.menus.menu_open || self.menus.settings_open {

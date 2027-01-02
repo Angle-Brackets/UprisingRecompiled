@@ -552,6 +552,8 @@ export class StreetPassDO implements DurableObject {
 
     return jsonResp({
       gems: picked,
+      // False if the sender's gem was already in the pool.
+      gem_added: uploadedNewGem,
       pool_size: poolSize,
       gems_traded: this.readTotal("total_gems_traded"),
       next_allowed_sec: Math.max(0, Math.ceil((gemTimes.previous + windowMs - now) / 1000)),

@@ -113,6 +113,7 @@ async function main() {
     assert.equal(rA.status, 200, `rA failed: ${rA.text}`);
     assert.equal(rA.json.pool_size, 1);
     assert.equal(rA.json.gems.length, 0);
+    assert.equal(rA.json.gem_added, true);
     assert.equal(rA.json.gems_traded, 0);
 
     // Replace same token -> still 1 row (no flooding!). Also test want: 0 upload-only!
@@ -120,6 +121,7 @@ async function main() {
     assert.equal(rA2.status, 200);
     assert.equal(rA2.json.pool_size, 1);
     assert.equal(rA2.json.gems.length, 0);
+    assert.equal(rA2.json.gem_added, false, "already in the pool");
 
     // Duplicate gem_hash uploaded by a different token must NOT grow pool_size!
     const rADup = await postExchange(

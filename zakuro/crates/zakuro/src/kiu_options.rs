@@ -7637,7 +7637,7 @@ fn tab_system(ui: &mut Ui, menus: &mut Menus, settings: &mut Settings, actions: 
                 row(
                     ui,
                     "Enable StreetPass Relay",
-                    "Opt-in exchange of Weapon Gems with other players after chapters and Together matches: one gem each time, up to 2 every 15 minutes. Turning it off takes your gem out of the shared pool.",
+                    "Opt-in exchange of Weapon Gems with other players. The gem you create goes into a shared pool, and you get one back after chapters and Together matches, up to 2 every 15 minutes. Turning it off takes your gem out of the pool.",
                     |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -10508,10 +10508,11 @@ pub fn paint_streetpass_toast_at(
     let text_x = rect.min.x + 80.0;
     let text_max_w = (rect.max.x - text_x - 22.0).max(120.0);
 
-    let eyebrow = if frame.entry.from_together {
-        "STREETPASS  ·  TOGETHER"
-    } else {
-        "STREETPASS WEAPON GEM"
+    use crate::streetpass::StreetPassToastKind as Kind;
+    let eyebrow = match frame.entry.kind {
+        Kind::Relay => "STREETPASS WEAPON GEM",
+        Kind::Together => "STREETPASS  ·  TOGETHER",
+        Kind::Shared => "YOUR GEM IS IN THE POOL",
     };
     painter.text(
         pos2(text_x, rect.min.y + 13.0),
@@ -10540,10 +10541,10 @@ pub fn paint_streetpass_toast_at(
         );
     }
 
-    let subtitle = if frame.entry.from_together {
-        format!("From {} · Together swap", frame.entry.sender_name)
-    } else {
-        format!("From {} · Open StreetPass → View Gems", frame.entry.sender_name)
+    let subtitle = match frame.entry.kind {
+        Kind::Relay => format!("From {} · Open StreetPass → View Gems", frame.entry.sender_name),
+        Kind::Together => format!("From {} · Together swap", frame.entry.sender_name),
+        Kind::Shared => "Other players can receive it now".to_owned(),
     };
     let desc_clip = Rect::from_min_max(
         pos2(text_x, rect.min.y + 47.0),
@@ -13370,7 +13371,7 @@ mod tests {
     #[test]
     fn top_right_achievement_and_streetpass_toasts_stack_without_overlap() {
         use crate::achievements::by_event;
-        use crate::streetpass::StreetPassToastEntry;
+        use crate::streetpass::{StreetPassToastEntry, StreetPassToastKind};
         use std::time::{Duration, Instant};
 
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -13385,7 +13386,7 @@ mod tests {
             weapon_name: "Samurai Blade".to_owned(),
             weapon_value: 293,
             sender_name: "Palutena".to_owned(),
-            from_together: false,
+            kind: StreetPassToastKind::Relay,
         });
         let l = menus.layout_top_right_toasts_at(t0, 0.016, screen, false);
         let ach_y = l.ach.expect("ach visible").1;
@@ -13400,7 +13401,7 @@ mod tests {
             weapon_name: "Viridi Palm".to_owned(),
             weapon_value: 282,
             sender_name: "Ankit".to_owned(),
-            from_together: false,
+            kind: StreetPassToastKind::Relay,
         });
         let l1 = menus.layout_top_right_toasts_at(t0, 0.016, screen, false);
         assert!((l1.streetpass[0].1 - 16.0).abs() < 0.01);
@@ -13418,7 +13419,7 @@ mod tests {
                 weapon_name: format!("Weapon {i}"),
                 weapon_value: 220 + i,
                 sender_name: format!("P{i}"),
-                from_together: i == 1,
+                kind: if i == 1 { StreetPassToastKind::Together } else { StreetPassToastKind::Relay },
             });
         }
         let l3 = menus.layout_top_right_toasts_at(t0, 0.016, screen, false);
@@ -13456,7 +13457,7 @@ mod tests {
             weapon_name: "First Blade".to_owned(),
             weapon_value: 200,
             sender_name: "Pit".to_owned(),
-            from_together: true,
+            kind: StreetPassToastKind::Together,
         });
         let ln = menus.layout_top_right_toasts_at(t0, 0.016, narrow, true);
         assert!((ln.streetpass[0].1 - 52.0).abs() < 0.01, "narrow_y={}", ln.streetpass[0].1);
@@ -13468,7 +13469,7 @@ mod tests {
     fn qa_render_stacked_streetpass_toasts() {
         use std::collections::HashMap;
         use crate::achievements::{by_event, ActiveToastFrame, ToastEntry};
-        use crate::streetpass::{ActiveStreetPassToast, StreetPassToastEntry};
+        use crate::streetpass::{ActiveStreetPassToast, StreetPassToastEntry, StreetPassToastKind};
 
         const W: u32 = 960;
         const H: u32 = 400;
@@ -13510,7 +13511,7 @@ mod tests {
                 weapon_name: "Samurai Blade".to_owned(),
                 weapon_value: 293,
                 sender_name: "Palutena".to_owned(),
-                from_together: false,
+                kind: StreetPassToastKind::Relay,
             },
             started: std::time::Instant::now(),
             slide: 1.0,
@@ -13523,7 +13524,7 @@ mod tests {
                 weapon_name: "Viridi Palm".to_owned(),
                 weapon_value: 282,
                 sender_name: "DarkPit".to_owned(),
-                from_together: true,
+                kind: StreetPassToastKind::Together,
             },
             started: std::time::Instant::now(),
             slide: 1.0,
@@ -13531,6 +13532,9 @@ mod tests {
             display_y: Some(208.0),
         };
 
+        let mut sp_shared = sp_relay.clone();
+        sp_shared.id = 3;
+        sp_shared.entry.kind = StreetPassToastKind::Shared;
         let mut textures: HashMap<egui::TextureId, (u32, u32, Vec<[u8; 4]>)> = HashMap::new();
         let mut final_primitives = Vec::new();
         for frame in 0..3 {
@@ -13545,6 +13549,7 @@ mod tests {
                     let _ = paint_achievement_toast_at(c, ach, None, 16.0);
                     let _ = paint_streetpass_toast_at(c, &sp_relay, 112.0);
                     let _ = paint_streetpass_toast_at(c, &sp_together, 208.0);
+                    let _ = paint_streetpass_toast_at(c, &sp_shared, 304.0);
                 },
             );
             for (id, deltas) in std::mem::take(&mut out.textures_delta.set) {

@@ -11,8 +11,8 @@ pub(crate) const WINDOW_ID: &str = "kiu streetpass info";
 const MUTED: Color32 = Color32::from_rgb(84, 74, 66);
 
 const STEPS: [(&str, &str); 3] = [
-    ("Make a gem", "On the main menu, open StreetPass and choose Create Gem. That gem is the one other players can get."),
-    ("Play", "Clear a Solo chapter or finish a Together match. Your gem goes into a shared pool and you get one back from another player."),
+    ("Make a gem", "On the main menu, open StreetPass and choose Create Gem. With the relay on, it goes straight into a pool shared by all players."),
+    ("Play", "Clear a Solo chapter or finish a Together match, and you get a gem from another player."),
     ("Collect it", "Your new gem is in StreetPass, under View Gems. Turning it into a weapon costs hearts, as usual."),
 ];
 
@@ -20,7 +20,7 @@ const NOTES: [&str; 6] = [
     "You get one gem each time, up to 2 every 15 minutes.",
     "Nobody else has to be online. Your gem waits in the pool for up to 30 days.",
     "After a Together match, your gem can come from someone you just played with.",
-    "Your gem shows others its weapon, your in-game name and your StreetPass stats.",
+    "Your gem shows others its weapon, your in-game name, Mii and StreetPass stats.",
     "Turn the relay off and your gem is taken out of the pool.",
     "No internet? You just won't get a gem that time. The game never waits for it.",
 ];

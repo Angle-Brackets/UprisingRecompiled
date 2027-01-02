@@ -19,8 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use kiu_common::streetpass::{
     activate_guest_streetpass_file,
     base64_decode, base64_encode, build_synthetic_cec_gem, inspect_00_sav, is_safe_utf16_unit,
-    read_guest_cec_ready_state, read_guest_ram_staging_count, validate_and_canonicalize_cec_gem,
-    GIFT_SENDER, GIFT_SKILLS, GIFT_STARS, GIFT_WEAPON_ID, KIU_CEC_HMAC_KEY, KIU_CEC_PRIVATE_ID,
+    read_guest_cec_ready_state, read_guest_ram_staging_count, read_saved_player_gem,
+    validate_and_canonicalize_cec_gem, ValidatedGem, GIFT_SENDER, GIFT_SKILLS, GIFT_STARS, GIFT_WEAPON_ID, KIU_CEC_HMAC_KEY, KIU_CEC_PRIVATE_ID,
     KIU_CEC_PROGRAM_ID, KIU_GEM_BODY_SIZE, KIU_SAVE00_INBOX_CAP,
 };
 use serde::{Deserialize, Serialize};
@@ -48,8 +48,10 @@ const MAX_TOAST_QUEUE: usize = 16;
 const TOTAL_REFRESH: Duration = Duration::from_secs(600);
 /// The same, while the relay can't be reached.
 const TOTAL_RETRY: Duration = Duration::from_secs(30);
-/// Pause before trying again to take the player's gem out of the pool.
-const WITHDRAW_RETRY: Duration = Duration::from_secs(300);
+/// How often to look for a gem that is not in the pool yet.
+const SHARE_CHECK: Duration = Duration::from_secs(1);
+/// Pause before trying again to put the player's gem into the pool, or take it out.
+const POOL_RETRY: Duration = Duration::from_secs(300);
 
 /// The only release that hands out the thank-you gem. Later releases no longer grant it,
 /// but still deliver one that was granted here and not collected yet.
@@ -77,7 +79,17 @@ pub struct StreetPassToastEntry {
     pub weapon_name: String,
     pub weapon_value: i32,
     pub sender_name: String,
-    pub from_together: bool,
+    pub kind: StreetPassToastKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreetPassToastKind {
+    /// A gem from the relay, or the built-in gift.
+    Relay,
+    /// A gem from a player in the same Together room.
+    Together,
+    /// The player's own gem is now in the pool.
+    Shared,
 }
 
 /// Active animating StreetPass toast card managed by [`StreetPassToastQueue`].
@@ -213,6 +225,9 @@ struct PersistedState {
     /// URL of the relay that may hold our gem, until it has been withdrawn.
     #[serde(default)]
     gem_shared_at: Option<String>,
+    /// The gem that relay has, so it is sent again only after the player made another one.
+    #[serde(default)]
+    gem_shared_hash: Option<String>,
 }
 
 impl Default for PersistedState {
@@ -228,6 +243,7 @@ impl Default for PersistedState {
             unsaved_gift: None,
             recent_gems_unix: VecDeque::new(),
             gem_shared_at: None,
+            gem_shared_hash: None,
         }
     }
 }
@@ -284,6 +300,9 @@ struct ExchangeGem {
 struct ExchangeResponse {
     #[serde(default)]
     gems: Vec<ExchangeGem>,
+    /// Whether our own gem is new to the pool. Missing from older relays.
+    #[serde(default)]
+    gem_added: Option<bool>,
     #[serde(default)]
     pool_size: usize,
     /// Missing from relays that predate the counter.
@@ -311,6 +330,7 @@ struct ExchangeError {
 enum ExchangeOutcome {
     Ok {
         gems: Vec<(String, Vec<u8>, String, i32, String)>,
+        gem_added: Option<bool>,
         pool_size: usize,
         gems_traded: Option<u64>,
         next_allowed_sec: u64,
@@ -319,6 +339,12 @@ enum ExchangeOutcome {
         retry_after_sec: u64,
     },
     Err(String),
+}
+
+/// The exchange under way.
+struct Sending {
+    gem: Option<ValidatedGem>,
+    want: u8,
 }
 
 struct RoomGem {
@@ -340,6 +366,12 @@ pub struct StreetPassManager {
     total_next: Option<Instant>,
     gems_traded: Option<u64>,
     syncing: bool,
+    sending: Option<Sending>,
+    /// A gem was earned while only our own gem was being sent.
+    exchange_queued: bool,
+    /// Not before this to look for a gem to share.
+    share_next: Option<Instant>,
+    toasts: Vec<StreetPassToastEntry>,
     full_toast_shown: bool,
     last_outbox_summary: String,
     last_staging_count: usize,
@@ -380,6 +412,10 @@ impl StreetPassManager {
             total_next: None,
             gems_traded: None,
             syncing: false,
+            sending: None,
+            exchange_queued: false,
+            share_next: None,
+            toasts: Vec::new(),
             full_toast_shown: false,
             last_outbox_summary: "None".to_owned(),
             last_staging_count: 0,
@@ -607,7 +643,7 @@ impl StreetPassManager {
             weapon_name,
             weapon_value,
             sender_name: from_label,
-            from_together: true,
+            kind: StreetPassToastKind::Together,
         })
     }
 
@@ -639,10 +675,9 @@ impl StreetPassManager {
         self.gems_traded
     }
 
-    /// With the relay off, takes the player's gem back out of the pool. Called every frame, also
-    /// while paused; what is left to do is saved, so it still happens if the switch was flipped
+    /// With the relay off, takes the player's gem back out of the pool. What is left to do is saved, so it still happens if the switch was flipped
     /// offline or without a game running.
-    pub fn withdraw_gem_when_off(&mut self, enabled: bool) {
+    fn withdraw_gem_when_off(&mut self, enabled: bool) {
         let finished = self.withdraw_slot.lock().ok().and_then(|mut slot| slot.take());
         if let Some(done) = finished {
             self.withdrawing = false;
@@ -665,7 +700,11 @@ impl StreetPassManager {
         let body = serde_json::json!({ "v": 1, "sender_token": self.state.sender_token }).to_string();
         let slot = self.withdraw_slot.clone();
         self.withdrawing = true;
-        self.withdraw_next = Some(Instant::now() + WITHDRAW_RETRY);
+        self.withdraw_next = Some(Instant::now() + POOL_RETRY);
+        // Should the answer get lost, the gem is sent again if the relay is turned back on.
+        if self.state.gem_shared_hash.take().is_some() {
+            save_state(&self.user_dir, &self.state);
+        }
         crate::p2p::spawn_p2p(async move {
             let done = withdraw_gem(&url, body).await;
             if let Ok(mut guard) = slot.lock() {
@@ -674,14 +713,61 @@ impl StreetPassManager {
         });
     }
 
-    /// Starts a background exchange with the relay, unless one is running or the gem limit has
-    /// been reached. The caller checks that the relay is enabled.
+    /// Keeps the pool in step with the relay switch: the player's gem is in it while the relay is
+    /// on, and taken out when it is off. Called every frame, also while paused.
+    pub fn sync_gem(&mut self, enabled: bool, endpoint_override: &str, default_lobby_url: &str) {
+        self.finish_exchange();
+        self.withdraw_gem_when_off(enabled);
+        if !enabled {
+            self.share_next = None;
+            self.exchange_queued = false;
+            self.state.last_status.clear();
+            return;
+        }
+        if self.syncing || self.withdrawing {
+            return;
+        }
+        if std::mem::take(&mut self.exchange_queued) {
+            self.trigger_exchange(endpoint_override, default_lobby_url);
+            return;
+        }
+        if self.share_next.is_some_and(|at| Instant::now() < at) {
+            return;
+        }
+        self.share_next = Some(Instant::now() + SHARE_CHECK);
+        let Ok(base_url) = relay_base_url(endpoint_override, default_lobby_url) else {
+            return;
+        };
+        let Some(gem) = self.player_gem() else {
+            return;
+        };
+        if self.state.gem_shared_hash.as_ref() != Some(&gem.gem_hash)
+            || self.state.gem_shared_at.as_ref() != Some(&base_url)
+        {
+            self.send_exchange(base_url, Some(gem), 0);
+        }
+    }
+
+    /// The gem the player has set for exchange. The save has the one the game shows them; the
+    /// Outbox is only needed until the game has saved.
+    pub fn player_gem(&self) -> Option<ValidatedGem> {
+        read_saved_player_gem(&self.user_dir, self.program_id).or_else(|| {
+            let raw = cecd::read_outbox_message(&self.user_dir, KIU_CEC_PROGRAM_ID)?;
+            validate_and_canonicalize_cec_gem(&raw).ok()
+        })
+    }
+
+    /// Asks the relay for a gem in the background, unless the gem limit has been reached. The
+    /// player's own gem goes along, which restarts its 30 days. The caller checks that the relay
+    /// is enabled.
     pub fn trigger_exchange(
         &mut self,
         endpoint_override: &str,
         default_lobby_url: &str,
     ) {
         if self.syncing || self.withdrawing {
+            // Only the player's gem is on its way; ask for the one they earned right after.
+            self.exchange_queued = self.withdrawing || self.sending.as_ref().is_some_and(|s| s.want == 0);
             return;
         }
         let now = now_unix();
@@ -698,21 +784,14 @@ impl StreetPassManager {
         };
 
         let sav = inspect_00_sav(&self.user_dir, self.program_id);
-        let outbox_b64 = cecd::read_outbox_message(&self.user_dir, KIU_CEC_PROGRAM_ID)
-            .and_then(|raw| match validate_and_canonicalize_cec_gem(&raw) {
-                Ok(v) => Some(base64_encode(&v.canonical_cec)),
-                Err(reason) => {
-                    log::warn!("streetpass: local Outbox gem failed validation: {reason}");
-                    None
-                }
-            });
+        let gem = self.player_gem();
 
         // If staging is full (50/50) or pending queue is full, send want=0 (upload-only)
-        // when we have an Outbox gem; otherwise skip requesting gems we cannot deliver.
+        // when we have a gem of our own; otherwise skip requesting gems we cannot deliver.
         let want = if sav.occupied_slots.max(self.last_staging_count) >= KIU_SAVE00_INBOX_CAP
             || self.state.pending_gems.len() >= MAX_PENDING_GEMS
         {
-            if outbox_b64.is_some() {
+            if gem.is_some() {
                 0
             } else {
                 self.state.last_status = "Gem box full (50/50). Unbox gems to receive more.".to_owned();
@@ -721,12 +800,14 @@ impl StreetPassManager {
         } else {
             1
         };
+        self.send_exchange(base_url, gem, want);
+    }
 
-        let sends_gem = outbox_b64.is_some();
+    fn send_exchange(&mut self, base_url: String, gem: Option<ValidatedGem>, want: u8) {
         let req = ExchangeRequest {
             v: 1,
             sender_token: self.state.sender_token.clone(),
-            outbox_b64,
+            outbox_b64: gem.as_ref().map(|g| base64_encode(&g.canonical_cec)),
             want,
             exclude_hashes: self.state.exclude_hashes.iter().cloned().collect(),
         };
@@ -739,10 +820,11 @@ impl StreetPassManager {
         };
         let url = format!("{base_url}/v1/streetpass/exchange");
         let slot = self.result_slot.clone();
-        if sends_gem {
+        if gem.is_some() {
             self.state.gem_shared_at = Some(base_url);
             save_state(&self.user_dir, &self.state);
         }
+        self.sending = Some(Sending { gem, want });
         self.syncing = true;
 
         crate::p2p::spawn_p2p(async move {
@@ -751,6 +833,101 @@ impl StreetPassManager {
                 *guard = Some(outcome);
             }
         });
+    }
+
+    /// Takes in the result of a finished exchange. Popups wait in `toasts` for the next tick.
+    fn finish_exchange(&mut self) {
+        let Some(outcome) = self.result_slot.lock().ok().and_then(|mut g| g.take()) else {
+            return;
+        };
+        let now = now_unix();
+        let sent = self.sending.take();
+        self.syncing = false;
+        self.state.last_sync_unix = now;
+        match outcome {
+            ExchangeOutcome::Ok {
+                gems,
+                gem_added,
+                pool_size,
+                gems_traded,
+                next_allowed_sec,
+            } => {
+                self.gems_traded = gems_traded;
+                self.total_next = Some(Instant::now() + TOTAL_REFRESH);
+                self.state.next_allowed_unix = now.saturating_add(next_allowed_sec);
+                let asked = sent.as_ref().is_none_or(|s| s.want > 0);
+                let mut shared = false;
+                if let Some(gem) = sent.and_then(|s| s.gem) {
+                    // Relays that don't say whether it is new: go by what was sent before.
+                    shared = gem_added
+                        .unwrap_or_else(|| self.state.gem_shared_hash.as_ref() != Some(&gem.gem_hash));
+                    if shared {
+                        log::info!("streetpass: {} gem added to the pool", gem.weapon_name());
+                        self.toasts.push(StreetPassToastEntry {
+                            weapon_name: gem.weapon_name().to_owned(),
+                            weapon_value: gem.weapon_value,
+                            sender_name: sanitize_display_text(&gem.sender_name, 32),
+                            kind: StreetPassToastKind::Shared,
+                        });
+                    }
+                    self.state.gem_shared_hash = Some(gem.gem_hash);
+                }
+                let mut added = 0usize;
+                for (hash, canonical_cec, weapon_name, weapon_value, sender_name) in gems {
+                    if self.is_duplicate_hash(&hash) {
+                        continue;
+                    }
+                    let safe_sender = sanitize_display_text(&sender_name, 32);
+                    let display_sender = if safe_sender.is_empty() {
+                        "Stranger".to_owned()
+                    } else {
+                        safe_sender.clone()
+                    };
+                    if !self.push_pending(
+                        hash,
+                        base64_encode(&canonical_cec),
+                        weapon_name.clone(),
+                        weapon_value,
+                        safe_sender,
+                        "StreetPass".to_owned(),
+                    ) {
+                        break;
+                    }
+                    self.toasts.push(StreetPassToastEntry {
+                        weapon_name,
+                        weapon_value,
+                        sender_name: display_sender,
+                        kind: StreetPassToastKind::Relay,
+                    });
+                    added += 1;
+                }
+                if added > 0 {
+                    self.note_gem_received(now);
+                    self.state.last_status = format!("Received {added} gem(s) (pool: {pool_size}).");
+                } else if shared {
+                    self.state.last_status = format!("Your gem is in the pool ({pool_size} total).");
+                } else if asked {
+                    self.state.last_status = format!("No new gems (pool: {pool_size}).");
+                }
+            }
+            ExchangeOutcome::Cooldown { retry_after_sec } => {
+                self.state.next_allowed_unix = now.saturating_add(retry_after_sec);
+                self.share_next = Some(Instant::now() + Duration::from_secs(retry_after_sec.min(GEM_WINDOW_SECS)));
+                self.state.last_status.clear();
+            }
+            ExchangeOutcome::Err(err) => {
+                // Being offline is not worth telling the player about: log it, show nothing,
+                // and back off briefly without shortening an existing longer cooldown.
+                log::info!("streetpass: exchange failed: {err}");
+                self.state.last_status.clear();
+                self.gems_traded = None;
+                self.total_next = None;
+                self.share_next = Some(Instant::now() + POOL_RETRY);
+                self.state.next_allowed_unix =
+                    self.state.next_allowed_unix.max(now.saturating_add(30));
+            }
+        }
+        save_state(&self.user_dir, &self.state);
     }
 
     /// Polls finished HTTP exchanges, refreshes metadata, reconciles `00.SAV` staging,
@@ -765,78 +942,9 @@ impl StreetPassManager {
         let now = now_unix();
         let mut out = StreetPassTickOutput::default();
 
-        // 1. Drain completed background exchange.
-        let done = self
-            .result_slot
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take());
-        if let Some(outcome) = done {
-            self.syncing = false;
-            self.state.last_sync_unix = now;
-            match outcome {
-                ExchangeOutcome::Ok {
-                    gems,
-                    pool_size,
-                    gems_traded,
-                    next_allowed_sec,
-                } => {
-                    self.gems_traded = gems_traded;
-                    self.total_next = Some(Instant::now() + TOTAL_REFRESH);
-                    self.state.next_allowed_unix = now.saturating_add(next_allowed_sec);
-                    let mut added = 0usize;
-                    for (hash, canonical_cec, weapon_name, weapon_value, sender_name) in gems {
-                        if self.is_duplicate_hash(&hash) {
-                            continue;
-                        }
-                        let safe_sender = sanitize_display_text(&sender_name, 32);
-                        let display_sender = if safe_sender.is_empty() {
-                            "Stranger".to_owned()
-                        } else {
-                            safe_sender.clone()
-                        };
-                        if !self.push_pending(
-                            hash,
-                            base64_encode(&canonical_cec),
-                            weapon_name.clone(),
-                            weapon_value,
-                            safe_sender,
-                            "StreetPass".to_owned(),
-                        ) {
-                            break;
-                        }
-                        out.received_toasts.push(StreetPassToastEntry {
-                            weapon_name,
-                            weapon_value,
-                            sender_name: display_sender,
-                            from_together: false,
-                        });
-                        added += 1;
-                    }
-                    if added > 0 {
-                        self.note_gem_received(now);
-                        self.state.last_status = format!("Received {added} gem(s) (pool: {pool_size}).");
-                    } else {
-                        self.state.last_status = format!("No new gems (pool: {pool_size}).");
-                    }
-                }
-                ExchangeOutcome::Cooldown { retry_after_sec } => {
-                    self.state.next_allowed_unix = now.saturating_add(retry_after_sec);
-                    self.state.last_status.clear();
-                }
-                ExchangeOutcome::Err(err) => {
-                    // Being offline is not worth telling the player about: log it, show nothing,
-                    // and back off briefly without shortening an existing longer cooldown.
-                    log::info!("streetpass: exchange failed: {err}");
-                    self.state.last_status.clear();
-                    self.gems_traded = None;
-                    self.total_next = None;
-                    self.state.next_allowed_unix =
-                        self.state.next_allowed_unix.max(now.saturating_add(30));
-                }
-            }
-            save_state(&self.user_dir, &self.state);
-        }
+        // 1. Popups from finished exchanges.
+        self.finish_exchange();
+        out.received_toasts.append(&mut self.toasts);
 
         // 2. Periodically refresh UI snapshot (Outbox summary + live RAM/disk 00.SAV count).
         let mut disk_sav = None;
@@ -852,13 +960,9 @@ impl StreetPassManager {
                 }
             }
             self.last_box_ready = cecd::has_box(&self.user_dir, KIU_CEC_PROGRAM_ID);
-            self.last_outbox_summary = match cecd::read_outbox_message(&self.user_dir, KIU_CEC_PROGRAM_ID) {
-                Some(raw) => match validate_and_canonicalize_cec_gem(&raw) {
-                    Ok(v) => format!("{} (Val {})", v.weapon_name(), v.weapon_value),
-                    Err(r) => format!("Invalid ({r})"),
-                },
-                None => "None set".to_owned(),
-            };
+            self.last_outbox_summary = self
+                .player_gem()
+                .map_or_else(|| "None set".to_owned(), |g| format!("{} (Val {})", g.weapon_name(), g.weapon_value));
             let sav = inspect_00_sav(&self.user_dir, self.program_id);
             let ram_count = read_guest_ram_staging_count(&mut system.memory).unwrap_or(0);
             self.last_staging_count = sav.occupied_slots.max(ram_count);
@@ -1008,7 +1112,7 @@ impl StreetPassManager {
                         weapon_name: checked.weapon_name().to_owned(),
                         weapon_value: checked.weapon_value,
                         sender_name: checked.sender_name.clone(),
-                        from_together: false,
+                        kind: StreetPassToastKind::Relay,
                     });
                 }
                 cecd::signal_info_event(system);
@@ -1178,6 +1282,7 @@ async fn run_exchange_http(url: &str, json_body: String) -> ExchangeOutcome {
     }
     ExchangeOutcome::Ok {
         gems: validated,
+        gem_added: parsed.gem_added,
         pool_size: parsed.pool_size,
         gems_traded: parsed.gems_traded,
         next_allowed_sec: parsed.next_allowed_sec.min(86_400),
@@ -1312,7 +1417,7 @@ mod tests {
         let entry = mgr.enqueue_peer_gem(&valid, "Alpha").expect("valid gem toast");
         assert_eq!(entry.weapon_name, "First Blade");
         assert_eq!(entry.sender_name, "Palutena");
-        assert!(entry.from_together);
+        assert_eq!(entry.kind, StreetPassToastKind::Together);
         assert_eq!(mgr.state.pending_gems.len(), 1);
         // Duplicate ignored.
         assert!(mgr.enqueue_peer_gem(&valid, "Alpha").is_none());
@@ -1329,7 +1434,7 @@ mod tests {
                 weapon_name: format!("Gem {i}"),
                 weapon_value: 200 + i,
                 sender_name: format!("P{i}"),
-                from_together: i % 2 == 1,
+                kind: if i % 2 == 1 { StreetPassToastKind::Together } else { StreetPassToastKind::Relay },
             });
         }
         let t0 = Instant::now();
@@ -1505,6 +1610,104 @@ mod tests {
         assert!(request.contains(&mgr.state.sender_token));
         assert!(mgr.state.gem_shared_at.is_none());
         assert!(StreetPassManager::new(dir.clone(), program).state.gem_shared_at.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Sets the gem in the player's save, as the game does when they create one.
+    fn save_player_gem(dir: &Path, program: u64, weapon: u8) {
+        let msg = build_synthetic_cec_gem("Pit", weapon, &[6, 20], &[4, 86, 130], 50.0);
+        let mut save = vec![0u8; 0x620C];
+        save[0x4B0..0x4B0 + KIU_GEM_BODY_SIZE]
+            .copy_from_slice(&msg[cecd::MSG_HEADER_SIZE..cecd::MSG_HEADER_SIZE + KIU_GEM_BODY_SIZE]);
+        save[0x5D4] = 0x1D;
+        let folder = dir.join("savedata").join(format!("{program:016X}"));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("00.SAV"), save).unwrap();
+    }
+
+    /// Answers one request per reply, and hands back the requests.
+    fn fake_relay(replies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let relay = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (mut conn, _) = listener.accept().unwrap();
+                let (mut request, mut buf) = (String::new(), [0u8; 4096]);
+                while !request.ends_with('}') {
+                    let n = conn.read(&mut buf).unwrap();
+                    assert!(n > 0);
+                    request.push_str(&String::from_utf8_lossy(&buf[..n]));
+                }
+                let len = reply.len();
+                write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{reply}").unwrap();
+                requests.push(request);
+            }
+            requests
+        });
+        (url, relay)
+    }
+
+    #[test]
+    fn a_new_gem_is_shared_once() {
+        let dir = std::env::temp_dir().join(format!("unx_sp_share_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let program = 0x0004_0000_0003_0100;
+        let other = validate_and_canonicalize_cec_gem(&release_gift_gem()).unwrap();
+        let received = serde_json::json!({
+            "gems": [{ "gem_hash": other.gem_hash, "cec_b64": base64_encode(&other.canonical_cec) }],
+            "gem_added": false,
+        });
+        let added = |new: bool| format!("{{\"gems\":[],\"gem_added\":{new}}}");
+        let (url, relay) =
+            fake_relay(vec![added(true), added(true), received.to_string(), added(false), added(false)]);
+        let settle = |mgr: &mut StreetPassManager, on: bool| {
+            mgr.share_next = None;
+            mgr.sync_gem(on, &url, "");
+            let started = Instant::now();
+            while (mgr.syncing || mgr.withdrawing) && started.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(5));
+                mgr.sync_gem(on, &url, "");
+            }
+            mgr.toasts.drain(..).map(|t| (t.kind, t.weapon_name)).collect::<Vec<_>>()
+        };
+        let shared = |name: &str| vec![(StreetPassToastKind::Shared, name.to_owned())];
+
+        // Nothing to share, or not allowed to.
+        let mut mgr = StreetPassManager::new(dir.clone(), program);
+        assert!(settle(&mut mgr, true).is_empty());
+        save_player_gem(&dir, program, 0);
+        assert!(settle(&mut mgr, false).is_empty());
+
+        // A gem already in the save is picked up, once, also after a restart.
+        assert_eq!(settle(&mut mgr, true), shared("First Blade"));
+        assert!(settle(&mut mgr, true).is_empty());
+        let mut mgr = StreetPassManager::new(dir.clone(), program);
+        assert!(settle(&mut mgr, true).is_empty());
+
+        // Another gem is sent too. A chapter cleared meanwhile still earns its gem.
+        save_player_gem(&dir, program, 12);
+        mgr.share_next = None;
+        mgr.sync_gem(true, &url, "");
+        assert!(mgr.syncing);
+        mgr.trigger_exchange(&url, "");
+        let mut expected = shared("Insight Staff");
+        expected.push((StreetPassToastKind::Relay, other.weapon_name().to_owned()));
+        assert_eq!(settle(&mut mgr, true), expected);
+
+        // Off and on again sends it again. The relay had it all along here: no popup.
+        assert!(settle(&mut mgr, false).is_empty());
+        assert!(mgr.state.gem_shared_at.is_none() && mgr.state.gem_shared_hash.is_none());
+        assert!(settle(&mut mgr, true).is_empty());
+
+        let requests = relay.join().unwrap();
+        let kinds: Vec<_> = requests
+            .iter()
+            .map(|r| (r.contains("/withdraw "), r.contains("\"outbox_b64\""), r.contains("\"want\":1")))
+            .collect();
+        let share = (false, true, false);
+        assert_eq!(kinds, [share, share, (false, true, true), (true, false, false), share]);
         let _ = fs::remove_dir_all(&dir);
     }
 
